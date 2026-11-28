@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Simple — Outlier Lab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Sora:wght@500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <style id="ol-styles">__STYLES_CSS__</style>
+</head>
+<body>
+  <a class="skip-link" href="#app-main">Skip to main content</a>
+  <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- ==================== 2-SPACE LEFT SIDEBAR ==================== -->
+    <aside class="app-sidebar" id="app-sidebar" aria-label="Outlier Lab Navigation">
+      <div class="sidebar-top">
+        <a class="brand-lockup" href="#/dashboard" id="brand-home-link" aria-label="AI Simple Outlier Lab Home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 64 64" fill="none">
+              <path d="M16 48L28.8 18.6C30.1 15.6 33.9 15.6 35.2 18.6L48 48" stroke="#18181b" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="32" cy="44" r="6.8" fill="#18181b"/>
+            </svg>
+          </span>
+          <span class="brand-text">
+            <span class="brand-wordmark">AI SIMPLE</span>
+            <span class="brand-sub">Outlier Lab</span>
+          </span>
+        </a>
+        <button type="button" class="sidebar-collapse-btn" id="sidebar-collapse-btn" title="Collapse sidebar" aria-label="Collapse sidebar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="m15 15-3-3 3-3"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Workspace Switcher -->
+      <div class="ws-wrap">
+        <button type="button" class="ws-trigger" id="ws-trigger" aria-haspopup="menu" aria-expanded="false" aria-controls="ws-menu">
+          <span class="ws-badge" id="ws-active-badge" style="background:#ffc71d;color:#18181b">AS</span>
+          <span class="ws-trigger-meta">
+            <span class="ws-trigger-label">Workspace</span>
+            <span class="ws-trigger-name" id="ws-active-name">AI Simple</span>
+          </span>
+          <svg class="ws-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </button>
+        <div class="ws-menu" id="ws-menu" role="menu" hidden>
+          <div class="ws-menu-title">Workspaces</div>
+          <div id="ws-options"></div>
+          <div class="ws-menu-divider"></div>
+          <button type="button" class="ws-create-btn" id="open-create-ws">
+            <span aria-hidden="true">＋</span> Create workspace
+          </button>
+        </div>
+      </div>
+
+      <!-- 2-Space Mode Switcher -->
+      <div class="space-switcher-wrap">
+        <div class="space-switcher" id="space-switcher" role="tablist" aria-label="Application Space">
+          <button type="button" class="space-pill active" data-space="video" role="tab" aria-selected="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="5 3 19 12 5 21 5 3"/>
+            </svg>
+            <span>Video Studio</span>
+          </button>
+          <button type="button" class="space-pill" data-space="cos" role="tab" aria-selected="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a4 4 0 0 1 4 4v1a3 3 0 0 1 3 3v2a3 3 0 0 1-2 2.83V17a5 5 0 0 1-10 0v-2.17A3 3 0 0 1 5 12v-2a3 3 0 0 1 3-3V6a4 4 0 0 1 4-4z"/>
+            </svg>
+            <span>Chief of Staff</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Space Navigation Mounts -->
+      <nav class="sidebar-nav" aria-label="Space Navigation">
+        <!-- SPACE 1: VIDEO STUDIO -->
+        <div class="nav-space-panel" id="nav-space-video">
+          <button type="button" class="nav-item" data-route="dashboard">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>
+              <span>Dashboard</span>
+            </span>
+          </button>
+
+          <div class="nav-group-label">Research</div>
+          <button type="button" class="nav-item" data-route="videos">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m10 9 5 3-5 3V9z"/></svg></span>
+              <span>Videos</span>
+            </span>
+            <span class="nav-badge" id="nav-count-videos">0</span>
+          </button>
+          <button type="button" class="nav-item" data-route="reports">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg></span>
+              <span>Reports</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="ideas">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg></span>
+              <span>Ideas</span>
+            </span>
+            <span class="nav-badge" id="nav-count-ideas">0</span>
+          </button>
+          <button type="button" class="nav-item" data-route="hooks">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></span>
+              <span>Swipe Hooks</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="collections">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg></span>
+              <span>Collections</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="seo">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+              <span>Keywords &amp; SEO</span>
+            </span>
+          </button>
+
+          <div class="nav-group-label">Create</div>
+          <button type="button" class="nav-item" data-route="scripts">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span>
+              <span>Scripts</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="projects">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M3 10h18"/><path d="M9 22V10"/></svg></span>
+              <span>Projects</span>
+            </span>
+          </button>
+
+          <div class="nav-group-label">Configure</div>
+          <button type="button" class="nav-item" data-route="channels">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+              <span>Channels</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="socials">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>
+              <span>My Socials</span>
+            </span>
+          </button>
+        </div>
+
+        <!-- SPACE 2: CHIEF OF STAFF -->
+        <div class="nav-space-panel" id="nav-space-cos" hidden>
+          <button type="button" class="nav-cta-btn" id="sidebar-new-chat">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+            <span>New Chat</span>
+          </button>
+
+          <button type="button" class="nav-item" data-route="tools">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg></span>
+              <span>Software &amp; Tools</span>
+            </span>
+          </button>
+
+          <div class="nav-group-label">Brain &amp; Context</div>
+          <button type="button" class="nav-item" data-route="brain">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3"/><path d="M12 19v3"/><path d="m4.93 4.93 2.12 2.12"/><path d="m16.95 16.95 2.12 2.12"/><path d="M2 12h3"/><path d="M19 12h3"/><path d="m4.93 19.07 2.12-2.12"/><path d="m16.95 7.05 2.12-2.12"/></svg></span>
+              <span>Manage Brain</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="brain/memories">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span>
+              <span>Memories</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="brain/personas">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
+              <span>Founder Personas</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="brain/avatars">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg></span>
+              <span>Customer Avatars</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="brain/offers">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></span>
+              <span>Products &amp; Offers</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" data-route="brain/assets">
+            <span class="nav-item-left">
+              <span class="nav-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>
+              <span>Asset Library</span>
+            </span>
+          </button>
+
+          <div class="nav-group-label">Recent Chats</div>
+          <div class="recent-chats-list" id="sidebar-recent-chats"></div>
+        </div>
+      </nav>
+
+      <!-- Always-visible Sidebar Footer -->
+      <div class="sidebar-footer">
+        <button type="button" class="sidebar-settings-btn" data-route="settings" id="sidebar-settings-btn">
+          <span class="nav-item-left">
+            <span class="status-dot warn" id="sidebar-ai-status" aria-hidden="true"></span>
+            <span id="sidebar-ai-label">Integrations &amp; Health</span>
+          </span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m9 18 6-6-6-6"/>
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- ==================== VIEWPORT & MINIMAL TOP BAR ==================== -->
+    <div class="app-viewport">
+      <header class="app-topbar" id="app-topbar">
+        <div class="topbar-left">
+          <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Open navigation">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg>
+          </button>
+          <button type="button" class="sidebar-expand-btn" id="sidebar-expand-btn" title="Expand sidebar" aria-label="Expand sidebar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/></svg>
+          </button>
+          <nav class="breadcrumb" id="top-breadcrumb" aria-label="Breadcrumb"></nav>
+        </div>
+
+        <div class="topbar-right">
+          <button type="button" class="btn btn-primary btn-sm" id="topbar-quick-action">＋ Add Video URL</button>
+          <button type="button" class="theme-toggle" id="theme-toggle" title="Toggle light/dark theme" aria-label="Toggle theme">
+            <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+            <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Single Clean Active Route Mount -->
+      <main id="app-main" class="app-main" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <!-- Global Reusable Overlays -->
+  <div id="app-modal-root"></div>
+  <div id="video-breakdown-root"></div>
+  <div id="app-toast-root" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Hydrated Build Data -->
+  <script>
+    window.__DATA__ = __DATA_JSON__;
+    window.__CONFIG__ = __CONFIG_JSON__;
+    window.__META__ = __META_JSON__;
+  </script>
+
+  <!-- Modular UI Scripts -->
+  <script>__CORE_JS__</script>
+  <script>__VIDEO_STUDIO_JS__</script>
+  <script>__CHIEF_OF_STAFF_JS__</script>
+  <script>__TOOLS_JS__</script>
+  <script>
+    if (window.OL && typeof window.OL.boot === "function") {
+      window.OL.boot();
+    }
+  </script>
+</body>
+</html>

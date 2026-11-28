@@ -6709,6 +6709,9 @@ def main():
     def safe_json(obj):
         return json.dumps(obj, default=str).replace("<", "\\u003c")
 
+    def safe_script(js_text):
+        return js_text.replace("</script>", "<\\/script>").replace("</SCRIPT>", "<\\/SCRIPT>")
+
     research = CONFIG.get("research", {})
     roster = []
     for candidate in research.get("candidates", []):
@@ -6720,49 +6723,95 @@ def main():
         })
 
     workspaces = CONFIG.get("workspaces") or DEFAULT_WORKSPACES
+    single_videos_path = DATA / "single_videos.json"
+    try:
+        single_videos = json.loads(single_videos_path.read_text()) if single_videos_path.exists() else []
+    except Exception:
+        single_videos = []
+    if isinstance(single_videos, dict):
+        single_videos = single_videos.get("items") or []
 
-    def creator_chip(c):
-        verified = '<span style="color:var(--yellow-ink);margin-left:3px">✓</span>' if c["verified"] else ""
-        avatar = f'<img src="{escape(c["profile_pic"])}" alt="">' if c["profile_pic"] else '<div class="avatar-fallback"></div>'
-        paused = " · paused" if not c["trackingEnabled"] else ""
-        return (
-            f'<button class="creator-chip" data-creator="{escape(c["handle"])}" type="button">'
-            f'{avatar}'
-            f'<div class="chip-info">'
-            f'<div class="chip-name">@{escape(c["username"])}{verified}</div>'
-            f'<div class="chip-stats">{fmt_num(c["followers"])} · med {fmt_num(c["median_plays"])} · {c["reels_in_window"]} reels{paused}</div>'
-            f'</div></button>'
-        )
+    ui_dir = ROOT / "ui"
+    shell_path = ui_dir / "shell.html"
+    if shell_path.exists():
+        data_bundle = {
+            "creators": creators,
+            "reels": all_rows,
+            "ownSocials": synced_own_socials,
+            "scopes": SCOPES,
+            "collections": CREATIVE_COLLECTIONS,
+            "research": {**research, "candidates": roster},
+            "singleVideos": single_videos,
+        }
+        config_bundle = {
+            "workspaces": workspaces,
+            "singleVideos": single_videos,
+            "connectedSocials": synced_own_socials,
+            "adminUrl": CONFIG.get("adminUrl", "/admin"),
+        }
+        meta_bundle = {
+            "today": today,
+            "builtAt": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "totalReels": len(all_rows),
+            "totalCreators": len(creators),
+            "totalOutliers": len(outliers),
+            "topReelDelta": (
+                f"{all_rows[0]['band_label']} · {all_rows[0]['ratio']:.1f}× median"
+                if all_rows else "No reels yet"
+            ),
+        }
+        html = shell_path.read_text()
+        html = html.replace("__STYLES_CSS__", (ui_dir / "styles.css").read_text())
+        html = html.replace("__DATA_JSON__", safe_json(data_bundle))
+        html = html.replace("__CONFIG_JSON__", safe_json(config_bundle))
+        html = html.replace("__META_JSON__", safe_json(meta_bundle))
+        html = html.replace("__CORE_JS__", safe_script((ui_dir / "core.js").read_text()))
+        html = html.replace("__VIDEO_STUDIO_JS__", safe_script((ui_dir / "video_studio.js").read_text()))
+        html = html.replace("__CHIEF_OF_STAFF_JS__", safe_script((ui_dir / "chief_of_staff.js").read_text()))
+        html = html.replace("__TOOLS_JS__", safe_script((ui_dir / "tools.js").read_text()))
+    else:
+        def creator_chip(c):
+            verified = '<span style="color:var(--yellow-ink);margin-left:3px">✓</span>' if c["verified"] else ""
+            avatar = f'<img src="{escape(c["profile_pic"])}" alt="">' if c["profile_pic"] else '<div class="avatar-fallback"></div>'
+            paused = " · paused" if not c["trackingEnabled"] else ""
+            return (
+                f'<button class="creator-chip" data-creator="{escape(c["handle"])}" type="button">'
+                f'{avatar}'
+                f'<div class="chip-info">'
+                f'<div class="chip-name">@{escape(c["username"])}{verified}</div>'
+                f'<div class="chip-stats">{fmt_num(c["followers"])} · med {fmt_num(c["median_plays"])} · {c["reels_in_window"]} reels{paused}</div>'
+                f'</div></button>'
+            )
 
-    replacements = {
-        "__TODAY__": escape(today),
-        "__BUILT_AT__": escape(datetime.now().strftime("%Y-%m-%d %H:%M")),
-        "__TOTAL_REELS__": str(len(all_rows)),
-        "__TOTAL_CREATORS__": str(len(creators)),
-        "__TOTAL_OUTLIERS__": str(len(outliers)),
-        "__OUTLIER_PCT__": str(round(100 * len(outliers) / len(all_rows)) if all_rows else 0),
-        "__TOP_REEL_PLAYS__": fmt_num(all_rows[0]["plays"] if all_rows else 0),
-        "__TOP_REEL_DELTA__": (
-            f"{all_rows[0]['band_label']} · {all_rows[0]['ratio']:.1f}× median"
-            if all_rows else "No reels yet"
-        ),
-        "__MEDIAN_OVERALL__": fmt_num(median_overall),
-        "__TOTAL_PLAYS__": fmt_num(total_plays),
-        "__TOTAL_TRANSCRIPTS__": f"{transcribed_count}/{len(all_rows)}",
-        "__CREATOR_CHIPS__": "\n          ".join(creator_chip(c) for c in creators),
-        "__REELS_JSON__": safe_json(all_rows),
-        "__CREATORS_JSON__": safe_json(creators),
-        "__SCOPES_JSON__": safe_json(SCOPES),
-        "__RESEARCH_JSON__": safe_json({**research, "candidates": roster}),
-        "__ADMIN_URL_JSON__": safe_json(CONFIG.get("adminUrl", "/admin")),
-        "__WORKSPACES_JSON__": safe_json(workspaces),
-        "__COLLECTIONS_JSON__": safe_json(CREATIVE_COLLECTIONS),
-        "__OWN_SOCIALS_JSON__": safe_json(synced_own_socials),
-    }
+        replacements = {
+            "__TODAY__": escape(today),
+            "__BUILT_AT__": escape(datetime.now().strftime("%Y-%m-%d %H:%M")),
+            "__TOTAL_REELS__": str(len(all_rows)),
+            "__TOTAL_CREATORS__": str(len(creators)),
+            "__TOTAL_OUTLIERS__": str(len(outliers)),
+            "__OUTLIER_PCT__": str(round(100 * len(outliers) / len(all_rows)) if all_rows else 0),
+            "__TOP_REEL_PLAYS__": fmt_num(all_rows[0]["plays"] if all_rows else 0),
+            "__TOP_REEL_DELTA__": (
+                f"{all_rows[0]['band_label']} · {all_rows[0]['ratio']:.1f}× median"
+                if all_rows else "No reels yet"
+            ),
+            "__MEDIAN_OVERALL__": fmt_num(median_overall),
+            "__TOTAL_PLAYS__": fmt_num(total_plays),
+            "__TOTAL_TRANSCRIPTS__": f"{transcribed_count}/{len(all_rows)}",
+            "__CREATOR_CHIPS__": "\n          ".join(creator_chip(c) for c in creators),
+            "__REELS_JSON__": safe_json(all_rows),
+            "__CREATORS_JSON__": safe_json(creators),
+            "__SCOPES_JSON__": safe_json(SCOPES),
+            "__RESEARCH_JSON__": safe_json({**research, "candidates": roster}),
+            "__ADMIN_URL_JSON__": safe_json(CONFIG.get("adminUrl", "/admin")),
+            "__WORKSPACES_JSON__": safe_json(workspaces),
+            "__COLLECTIONS_JSON__": safe_json(CREATIVE_COLLECTIONS),
+            "__OWN_SOCIALS_JSON__": safe_json(synced_own_socials),
+        }
 
-    html = HTML_TEMPLATE
-    for token, val in replacements.items():
-        html = html.replace(token, val)
+        html = HTML_TEMPLATE
+        for token, val in replacements.items():
+            html = html.replace(token, val)
 
     OUT.write_text("\n".join(line.rstrip() for line in html.splitlines()) + "\n")
     print(f"\n✓ Wrote {OUT}")

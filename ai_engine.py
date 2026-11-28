@@ -47,12 +47,29 @@ def _env_var(name):
     return os.environ.get(name) or _load_env_map().get(name, "")
 
 
+def _find_bin(name, fallbacks):
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in fallbacks:
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
 def detect_providers():
     """Return available AI engines on this machine."""
-    claude_bin = shutil.which("claude") or ("/Users/admin/.local/bin/claude" if Path("/Users/admin/.local/bin/claude").exists() else None)
-    codex_bin = shutil.which("codex") or ("/Users/admin/.bun/bin/codex" if Path("/Users/admin/.bun/bin/codex").exists() else None)
+    claude_bin = _find_bin(
+        "claude",
+        ["/opt/homebrew/bin/claude", "/usr/local/bin/claude", "/Users/admin/.local/bin/claude"],
+    )
+    codex_bin = _find_bin(
+        "codex",
+        ["/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/Users/admin/.bun/bin/codex"],
+    )
     anthropic_key = bool(_env_var("ANTHROPIC_API_KEY"))
     openai_key = bool(_env_var("OPENAI_API_KEY"))
+    claude_model = (_env_var("OUTLIER_CLAUDE_CLI_MODEL") or "sonnet").strip() or "sonnet"
 
     default = "local"
     if claude_bin:
@@ -67,12 +84,54 @@ def detect_providers():
     return {
         "claude": bool(claude_bin),
         "claudePath": claude_bin or "",
+        "claudeModel": claude_model,
         "codex": bool(codex_bin),
         "codexPath": codex_bin or "",
         "anthropicApi": anthropic_key,
         "openaiApi": openai_key,
         "default": default,
     }
+
+
+_LIMIT_ERROR_MARKERS = (
+    "you've hit your",
+    "limit · resets",
+    "hit your limit",
+    "usage limit",
+    "credit balance",
+    "quota exceeded",
+    "spending cap",
+    "overloaded_error",
+    "authentication_error",
+    "invalid api key",
+    "please log in",
+    "not logged in",
+)
+
+
+def _check_cli_output_errors(text, label="AI CLI", returncode=0):
+    """Detect CLI limit/auth/quota messages printed to stdout/stderr so failover triggers immediately."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise RuntimeError(f"{label} returned empty output.")
+    # Guard against false positives on valid non-error JSON payloads
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict) and not (
+                parsed.get("type") == "error" or (len(parsed) <= 2 and "error" in parsed)
+            ):
+                return cleaned
+        except json.JSONDecodeError:
+            pass
+    low = cleaned.lower()
+    if any(m in low for m in _LIMIT_ERROR_MARKERS):
+        raise RuntimeError(f"{label} usage/auth limit: {cleaned[:260]}")
+    if ("rate limit" in low or "rate_limit" in low) and (returncode != 0 or len(cleaned) < 500):
+        raise RuntimeError(f"{label} rate limit: {cleaned[:260]}")
+    if returncode != 0 and len(cleaned) < 400 and ("error" in low or "failed" in low):
+        raise RuntimeError(f"{label} error: {cleaned[:260]}")
+    return cleaned
 
 
 def _extract_json_object(raw_text):
@@ -119,13 +178,15 @@ def _extract_json_object(raw_text):
     raise ValueError(f"Could not parse JSON object from AI output: {text[:240]}")
 
 
-def _run_claude_cli(prompt, timeout=120):
+def _run_claude_cli(prompt, timeout=120, model=None):
     info = detect_providers()
     if not info["claude"]:
         raise RuntimeError("Claude CLI is not installed on this machine.")
+    chosen_model = (model or os.environ.get("OUTLIER_CLAUDE_CLI_MODEL") or _env_var("OUTLIER_CLAUDE_CLI_MODEL") or "sonnet").strip() or "sonnet"
     cmd = [
         info["claudePath"],
         "-p",
+        "--model", chosen_model,
         "--output-format", "text",
         "--tools", "",
         "--no-session-persistence",
@@ -144,9 +205,13 @@ def _run_claude_cli(prompt, timeout=120):
         env=env,
         cwd="/tmp",
     )
-    if proc.returncode != 0 and not proc.stdout.strip():
-        raise RuntimeError((proc.stderr or "Claude CLI exited with an error.").strip()[:300])
-    return proc.stdout
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0 and not stdout:
+        raise RuntimeError((stderr or f"Claude CLI ({chosen_model}) exited with code {proc.returncode}.").strip()[:300])
+    if not stdout and stderr:
+        _check_cli_output_errors(stderr, f"Claude CLI ({chosen_model})", returncode=proc.returncode)
+    return _check_cli_output_errors(stdout, f"Claude CLI ({chosen_model})", returncode=proc.returncode)
 
 
 def _run_codex_cli(prompt, timeout=150):
@@ -179,10 +244,10 @@ def _run_codex_cli(prompt, timeout=150):
         )
         text = out_path.read_text().strip() if out_path.exists() else ""
         if not text:
-            text = proc.stdout.strip()
+            text = (proc.stdout or "").strip()
         if proc.returncode != 0 and not text:
             raise RuntimeError((proc.stderr or "Codex CLI exited with an error.").strip()[:300])
-        return text
+        return _check_cli_output_errors(text, "Codex CLI", returncode=proc.returncode)
     finally:
         try:
             out_path.unlink(missing_ok=True)
@@ -215,21 +280,25 @@ def _run_anthropic_api(prompt, timeout=90, max_tokens=4096):
     return "\n".join(parts)
 
 
-def _run_openai_api(prompt, timeout=90):
+def _run_openai_api(prompt, timeout=90, json_mode=True):
     key = _env_var("OPENAI_API_KEY")
     if not key:
         raise RuntimeError("OPENAI_API_KEY is not configured.")
-    body = json.dumps({
+    req_body = {
         "model": os.environ.get("OUTLIER_OPENAI_MODEL", "gpt-4.1-mini"),
-        "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": "Return strictly valid JSON with no markdown commentary."},
+            {
+                "role": "system",
+                "content": "Return strictly valid JSON with no markdown commentary." if json_mode else "You are a concise, high-signal strategist.",
+            },
             {"role": "user", "content": prompt},
         ],
-    }).encode()
+    }
+    if json_mode:
+        req_body["response_format"] = {"type": "json_object"}
     req = urllib.request.Request(
         "https://api.openai.com/v1/chat/completions",
-        data=body,
+        data=json.dumps(req_body).encode(),
         headers={
             "Authorization": f"Bearer {key}",
             "content-type": "application/json",
@@ -241,43 +310,144 @@ def _run_openai_api(prompt, timeout=90):
     return payload["choices"][0]["message"]["content"]
 
 
-def call_llm_json(prompt, provider="auto", timeout=150):
-    """Execute prompt against selected provider and return (engine_used, parsed_json)."""
+def _build_fallback_chain(provider, info):
+    """Build ordered failover list of (engine_key, model_arg, engine_label) for available engines."""
+    req = (provider or "auto").strip().lower()
+    default_claude = info.get("claudeModel") or "sonnet"
+
+    def _is_avail(eng):
+        if eng == "claude":
+            return bool(info.get("claude"))
+        if eng == "codex":
+            return bool(info.get("codex"))
+        if eng == "anthropic_api":
+            return bool(info.get("anthropicApi"))
+        if eng == "openai_api":
+            return bool(info.get("openaiApi"))
+        return False
+
+    raw_chain = []
+    if req in ("", "auto"):
+        raw_chain = [
+            ("claude", default_claude, "claude"),
+            ("codex", None, "codex"),
+            ("anthropic_api", None, "anthropic_api"),
+            ("openai_api", None, "openai_api"),
+        ]
+    elif req == "claude":
+        raw_chain = [("claude", default_claude, "claude")]
+        if default_claude.lower() != "haiku":
+            raw_chain.append(("claude", "haiku", "claude:haiku"))
+        raw_chain.append(("codex", None, "codex (claude fallback)"))
+        raw_chain.append(("anthropic_api", None, "anthropic_api (claude fallback)"))
+    elif req == "codex":
+        raw_chain = [
+            ("codex", None, "codex"),
+            ("claude", default_claude, "claude (codex fallback)"),
+            ("openai_api", None, "openai_api (codex fallback)"),
+        ]
+    elif req == "anthropic_api":
+        raw_chain = [
+            ("anthropic_api", None, "anthropic_api"),
+            ("claude", default_claude, "claude (api fallback)"),
+            ("codex", None, "codex (api fallback)"),
+        ]
+    elif req == "openai_api":
+        raw_chain = [
+            ("openai_api", None, "openai_api"),
+            ("codex", None, "codex (api fallback)"),
+            ("claude", default_claude, "claude (api fallback)"),
+        ]
+    else:
+        raw_chain = [
+            ("claude", default_claude, "claude"),
+            ("codex", None, "codex"),
+            ("anthropic_api", None, "anthropic_api"),
+            ("openai_api", None, "openai_api"),
+        ]
+
+    seen = set()
+    chain = []
+    for eng, mdl, lbl in raw_chain:
+        key = (eng, mdl)
+        if key in seen or not _is_avail(eng):
+            continue
+        seen.add(key)
+        chain.append((eng, mdl, lbl))
+    return chain
+
+
+def _dispatch_provider(engine_key, model_arg, prompt, timeout=150, json_mode=True):
+    if engine_key == "claude":
+        return _run_claude_cli(prompt, timeout=timeout, model=model_arg)
+    if engine_key == "codex":
+        return _run_codex_cli(prompt, timeout=timeout)
+    if engine_key == "anthropic_api":
+        return _run_anthropic_api(prompt, timeout=timeout)
+    if engine_key == "openai_api":
+        return _run_openai_api(prompt, timeout=timeout, json_mode=json_mode)
+    raise RuntimeError(f"Unsupported AI engine: {engine_key}")
+
+
+def call_llm_text(prompt, provider="auto", timeout=150):
+    """Execute prompt across the provider failover chain and return (engine_used, raw_text)."""
     info = detect_providers()
-    chosen = provider if provider and provider != "auto" else info["default"]
-    if chosen == "claude":
-        raw = _run_claude_cli(prompt, timeout=timeout)
-        return ("claude", _extract_json_object(raw))
-    if chosen == "codex":
-        raw = _run_codex_cli(prompt, timeout=timeout)
-        return ("codex", _extract_json_object(raw))
-    if chosen == "anthropic_api":
-        raw = _run_anthropic_api(prompt, timeout=timeout)
-        return ("anthropic_api", _extract_json_object(raw))
-    if chosen == "openai_api":
-        raw = _run_openai_api(prompt, timeout=timeout)
-        return ("openai_api", _extract_json_object(raw))
-    raise RuntimeError("No local AI CLI (claude/codex) or API key detected.")
+    chain = _build_fallback_chain(provider, info)
+    if not chain:
+        raise RuntimeError("No local AI CLI (claude/codex) or API key detected.")
+    errors = []
+    for eng, mdl, label in chain:
+        try:
+            raw = _dispatch_provider(eng, mdl, prompt, timeout=timeout, json_mode=False)
+            text = (raw or "").strip()
+            if not text:
+                raise RuntimeError(f"{label} returned empty response.")
+            return (label, text)
+        except Exception as exc:
+            errors.append(f"{label}: {str(exc).strip()[:180]}")
+    raise RuntimeError("AI call failed across all available providers: " + " | ".join(errors))
+
+
+def call_llm_json(prompt, provider="auto", timeout=150):
+    """Execute prompt across the provider failover chain and return (engine_used, parsed_json)."""
+    info = detect_providers()
+    chain = _build_fallback_chain(provider, info)
+    if not chain:
+        raise RuntimeError("No local AI CLI (claude/codex) or API key detected.")
+    errors = []
+    for eng, mdl, label in chain:
+        try:
+            raw = _dispatch_provider(eng, mdl, prompt, timeout=timeout, json_mode=True)
+            parsed = _extract_json_object(raw)
+            return (label, parsed)
+        except Exception as exc:
+            errors.append(f"{label}: {str(exc).strip()[:180]}")
+    raise RuntimeError("AI JSON call failed across all available providers: " + " | ".join(errors))
 
 
 # ──────────── VIDEO BREAKDOWN ARCHITECTURE + MAGNETIC STORY AUDIT ────────────
 
 def _workspace_brief(ws):
     ws = ws or {}
+    ws_meta = ws.get("workspace") if isinstance(ws.get("workspace"), dict) else ws
     ch = ws.get("character") or ws.get("persona") or {}
+    if not ch and isinstance(ws.get("personas"), list) and ws["personas"]:
+        first_p = ws["personas"][0]
+        if isinstance(first_p, dict):
+            ch = first_p
     off = ws.get("offer") or {}
     if not off and isinstance(ws.get("offers"), list) and ws["offers"]:
         first_off = ws["offers"][0] if isinstance(ws["offers"][0], dict) else {}
         off = {
             "name": first_off.get("name") or first_off.get("title") or "",
-            "audience": "",
-            "transformation": first_off.get("corePromise") or "",
-            "mechanism": first_off.get("guarantee") or "",
+            "audience": first_off.get("audience") or "",
+            "transformation": first_off.get("corePromise") or first_off.get("transformation") or "",
+            "mechanism": first_off.get("guarantee") or first_off.get("mechanism") or "",
         }
     el = ch.get("elements") or ch.get("sevenElements") or {}
     pr = ch.get("profits") or {}
-    return f"""Active Workspace: {ws.get('name', 'AI Simple')}
-Tagline: {ws.get('tagline', '')}
+    return f"""Active Workspace: {ws_meta.get('name', 'AI Simple')}
+Tagline: {ws_meta.get('tagline', '')}
 Core Offer: {off.get('name', '')} | Audience: {off.get('audience', '')} | Transformation: {off.get('transformation', '')} | Mechanism: {off.get('mechanism', '')}
 Founder Persona Archetype: {ch.get('archetype', '')} | Superhero Identity: {ch.get('superhero') or ch.get('superheroIdentity', '')} | Mighty Theme: {ch.get('mightyTheme', '')}
 Stand FOR: {ch.get('standFor', '')}
@@ -304,7 +474,7 @@ def build_breakdown_prompt(reel, workspace_profile=None):
 2. Magnetic Story Audit & the 7 Magnetism Elements (Character vs Plot, Polarization, Magnification, Context Anchor, Core Story Advancement, Persona Deficit Score 0–12, plus Origin, Parables, Miracles, Insider Language, Dogma, Enemies, and Flaws).
 
 Analyze THIS specific video deeply. Be concrete, sharp, forensic, and cite exact phrases from the transcript/caption. Never output filler.
-WHITE-LABEL RULE: Never mention third-party tool or guru names (do NOT write "Sandcastles", "vidIQ", "Kallaway", "Dan Kennedy", or "Attractive Character") anywhere inside your JSON values. Always refer cleanly to "Video Breakdown Architecture", "Founder Persona", "Magnetic Story Audit", and "7 Magnetism Elements".
+WHITE-LABEL RULE: Never mention external third-party SaaS tools, analytics platforms, or marketing gurus by name anywhere inside your JSON values. Always use Outlier Lab's native terminology: "Video Breakdown Architecture", "Founder Persona", "Magnetic Story Audit", and "7 Magnetism Elements".
 
 VIDEO DATA:
 - Creator: @{creator} ({platform})
@@ -365,7 +535,7 @@ Return ONLY ONE valid JSON object (no markdown, no explanation outside JSON) wit
     "framing": "Specific framing, shot cadence, and visual proof recipe to recreate this.",
     "textCues": "Specific on-screen headline/caption/B-roll callouts for the first 3 seconds and key turns."
   }},
-  "kennedy": {{
+  "storyAudit": {{
     "characterVsPlot": "Character-Led | Balanced | Plot-Led",
     "polarization": "Strong | Weak | None",
     "magnification": "Fully Magnified | Moderately Magnified | Diminished",
@@ -407,9 +577,11 @@ def generate_video_breakdown(reel, workspace_profile=None, provider="auto"):
     hook = raw.get("hook") if isinstance(raw.get("hook"), dict) else {}
     fmt = raw.get("format") if isinstance(raw.get("format"), dict) else {}
     vis = raw.get("visual") if isinstance(raw.get("visual"), dict) else {}
-    ken = raw.get("kennedy") if isinstance(raw.get("kennedy"), dict) else {}
+    audit_in = raw.get("storyAudit") if isinstance(raw.get("storyAudit"), dict) else (
+        raw.get("kennedy") if isinstance(raw.get("kennedy"), dict) else {}
+    )
 
-    els_in = ken.get("elements") if isinstance(ken.get("elements"), dict) else {}
+    els_in = audit_in.get("elements") if isinstance(audit_in.get("elements"), dict) else {}
     clean_els = {}
     for k in ("origin", "parables", "miracles", "insiderLanguage", "dogma", "enemies", "flaws"):
         v = els_in.get(k) if isinstance(els_in.get(k), dict) else {}
@@ -420,9 +592,20 @@ def generate_video_breakdown(reel, workspace_profile=None, provider="auto"):
         }
 
     try:
-        deficit = max(0, min(12, int(round(float(ken.get("deficitScore", 6))))))
+        deficit = max(0, min(12, int(round(float(audit_in.get("deficitScore", 6))))))
     except (TypeError, ValueError):
         deficit = 6
+
+    audit_obj = {
+        "characterVsPlot": str(audit_in.get("characterVsPlot") or "Balanced").strip(),
+        "polarization": str(audit_in.get("polarization") or "Weak").strip(),
+        "magnification": str(audit_in.get("magnification") or "Moderately Magnified").strip(),
+        "contextAnchor": str(audit_in.get("contextAnchor") or "Partially Anchored").strip(),
+        "coreStory": str(audit_in.get("coreStory") or "Hybrid").strip(),
+        "deficitScore": deficit,
+        "elements": clean_els,
+        "characterRewrite": str(audit_in.get("characterRewrite") or "").strip(),
+    }
 
     full_text = (reel.get("transcript") or reel.get("caption") or "").strip()
     return {
@@ -461,27 +644,22 @@ def generate_video_breakdown(reel, workspace_profile=None, provider="auto"):
             "pacingNote": str(vis.get("framing") or vis.get("pacingNote") or "").strip(),
             "textCues": str(vis.get("textCues") or "").strip(),
         },
-        "kennedy": {
-            "characterVsPlot": str(ken.get("characterVsPlot") or "Balanced").strip(),
-            "polarization": str(ken.get("polarization") or "Weak").strip(),
-            "magnification": str(ken.get("magnification") or "Moderately Magnified").strip(),
-            "contextAnchor": str(ken.get("contextAnchor") or "Partially Anchored").strip(),
-            "coreStory": str(ken.get("coreStory") or "Hybrid").strip(),
-            "deficitScore": deficit,
-            "elements": clean_els,
-            "characterRewrite": str(ken.get("characterRewrite") or "").strip(),
-        },
+        "storyAudit": audit_obj,
+        "kennedy": audit_obj,
     }
 
 
 def generate_script_step(step, payload, workspace_profile=None, provider="auto"):
     """Power the 4-step Script Builder & Draft Fixer via Claude/Codex."""
+    norm_step = (step or "").strip().lower()
+    if norm_step == "fix_script":
+        norm_step = "fix"
     topic = (payload.get("topic") or "").strip()
-    custom = (payload.get("customPrompt") or "").strip()
+    custom = (payload.get("customPrompt") or payload.get("customInstructions") or "").strip()
     source = payload.get("sourceReel") or {}
     research = payload.get("research") or {}
-    selected_hook = (payload.get("selectedHook") or "").strip()
-    existing_draft = (payload.get("draft") or "").strip()
+    selected_hook = (payload.get("selectedHook") or payload.get("hook") or "").strip()
+    existing_draft = (payload.get("draft") or payload.get("script") or "").strip()
 
     ws_block = _workspace_brief(workspace_profile)
     src_block = ""
@@ -492,9 +670,9 @@ def generate_script_step(step, payload, workspace_profile=None, provider="auto")
 - Format: {source.get('format', '')}
 - Transcript excerpt: {(source.get('transcript') or '')[:900]}"""
 
-    if step == "research":
+    if norm_step == "research":
         prompt = f"""You are an elite short-form viral content strategist combining Video Breakdown Architecture with Magnetic Story Audit principles.
-Build Step 2 (Research Brief) for a short-form video. Never mention third-party tool or guru names in your output.
+Build Step 2 (Research Brief) for a short-form video. Never reference external third-party SaaS tools or marketing gurus by name in your output.
 TOPIC: {topic}
 CUSTOM DIRECTION: {custom}
 {src_block}
@@ -508,9 +686,9 @@ Return ONLY valid JSON:
   "surprisingFacts": ["3 sharp, concrete proof/contrast facts or realizations"],
   "contrastMoments": ["3 crisp Common Belief vs Contrarian Reality contrasts"]
 }}"""
-    elif step == "hooks":
+    elif norm_step == "hooks":
         prompt = f"""You are an elite viral hook engineer specializing in Video Breakdown Architecture and Founder Persona positioning.
-Generate 6 elite, film-ready short-form opening hooks (12-24 words each, ZERO generic fluff, strong visual + spoken alignment, injecting the workspace's Founder Persona / Enemy where sharp). Never mention third-party tool or guru names in your output.
+Generate 6 elite, film-ready short-form opening hooks (12-24 words each, ZERO generic fluff, strong visual + spoken alignment, injecting the workspace's Founder Persona / Enemy where sharp). Never reference external third-party SaaS tools or marketing gurus by name in your output.
 TOPIC: {topic}
 CUSTOM DIRECTION: {custom}
 RESEARCH SUMMARY: {research.get('executiveSummary', '')}
@@ -529,10 +707,10 @@ Return ONLY valid JSON:
     }}
   ]
 }}"""
-    elif step == "script":
+    elif norm_step == "script":
         prompt = f"""You are an elite short-form viral scriptwriter combining Video Breakdown Architecture with Magnetic Story Audit & the 7 Magnetism Elements.
 Write Step 4: a complete, high-retention 45-75 second spoken short-form script.
-Include clear beat headers ([0:00 HOOK], [0:04 CONTEXT ANCHOR], [0:10 ENEMY & CONTRAST], [0:22 MECHANISM & PROOF], [0:42 PAYOFF & CTA]) plus brief [VISUAL: ...] cues, written strictly in the workspace's Founder Persona voice, injecting at least 3 of the 7 Magnetism Elements naturally. Never mention third-party tool or guru names in your output.
+Include clear beat headers ([0:00 HOOK], [0:04 CONTEXT ANCHOR], [0:10 ENEMY & CONTRAST], [0:22 MECHANISM & PROOF], [0:42 PAYOFF & CTA]) plus brief [VISUAL: ...] cues, written strictly in the workspace's Founder Persona voice, injecting at least 3 of the 7 Magnetism Elements naturally. Never reference external third-party SaaS tools or marketing gurus by name in your output.
 TOPIC: {topic}
 CHOSEN HOOK: {selected_hook}
 CUSTOM DIRECTION: {custom}
@@ -547,11 +725,11 @@ Return ONLY valid JSON:
   "script": "Full line-by-line script with timestamps and [VISUAL: ...] cues.",
   "wordCount": 165,
   "estimatedDuration": "0:58",
-  "kennedyElementsUsed": ["Enemies", "Insider Language", "Dogma"]
+  "magnetismElementsUsed": ["Enemies", "Insider Language", "Dogma"]
 }}"""
-    elif step == "fix":
+    elif norm_step == "fix":
         prompt = f"""You are an elite short-form script editor using Video Breakdown Architecture and the 7 Magnetism Elements to ruthlessly upgrade a rough draft.
-Keep the creator's core idea, eliminate throat-clearing, sharpen seconds 0-3, add a Contrarian Snapback, inject the workspace's Founder Persona / Enemy / Dogma, and tighten pacing to high-retention short-form cadence. Never mention third-party tool or guru names in your output.
+Keep the creator's core idea, eliminate throat-clearing, sharpen seconds 0-3, add a Contrarian Snapback, inject the workspace's Founder Persona / Enemy / Dogma, and tighten pacing to high-retention short-form cadence. Never reference external third-party SaaS tools or marketing gurus by name in your output.
 DRAFT TO FIX:
 \"\"\"{existing_draft}\"\"\"
 WORKSPACE FOUNDER PERSONA & OFFER:
@@ -567,6 +745,10 @@ Return ONLY valid JSON:
         raise ValueError(f"Unknown script step: {step}")
 
     engine, data = call_llm_json(prompt, provider=provider, timeout=140)
+    if norm_step == "script":
+        els = data.get("magnetismElementsUsed") or data.get("kennedyElementsUsed") or []
+        data["magnetismElementsUsed"] = els
+        data["kennedyElementsUsed"] = els
     data["engine"] = engine
     return data
 
@@ -574,10 +756,9 @@ Return ONLY valid JSON:
 # ──────────── BRAIN CONTEXT, AI CHAT & CREATIVE ARSENAL ENGINE ────────────
 
 _WHITE_LABEL_RULE = (
-    'WHITE-LABEL RULE: Never mention third-party tool or guru names (no "Sandcastles", '
-    '"vidIQ", "Kallaway", "Dan Kennedy", or "Attractive Character") in your output. '
-    'Refer cleanly to "Video Breakdown Architecture", "Founder Persona", '
-    '"Magnetic Story Audit", and "7 Magnetism Elements".'
+    "WHITE-LABEL RULE: Never reference external third-party SaaS tools, analytics platforms, "
+    "or marketing gurus by name anywhere in your output. Always use Outlier Lab's native terminology: "
+    '"Video Breakdown Architecture", "Founder Persona", "Magnetic Story Audit", and "7 Magnetism Elements".'
 )
 
 
@@ -642,18 +823,50 @@ def _format_modalities(modalities):
     return _clip(modalities, 140)
 
 
-def _brain_context_block(brain_payload, max_chars=4500):
-    """Format a tight, high-signal workspace Brain context block (~2500-4500 chars max)."""
+def _resolve_active_persona(brain_payload, preferred_id=None):
+    """Resolve the active Founder Persona from single-persona or multi-persona Brain payloads."""
+    bp = brain_payload if isinstance(brain_payload, dict) else {}
+    persona = None
+    personas = bp.get("personas") if isinstance(bp.get("personas"), list) else []
+    wanted_id = preferred_id or bp.get("activePersonaId") or ""
+    if wanted_id and personas:
+        for p in personas:
+            if isinstance(p, dict) and str(p.get("id") or "") == str(wanted_id):
+                persona = dict(p)
+                break
+    if persona is None:
+        if isinstance(bp.get("persona"), dict) and bp["persona"]:
+            persona = dict(bp["persona"])
+        elif isinstance(bp.get("character"), dict) and bp["character"]:
+            persona = dict(bp["character"])
+        elif personas and isinstance(personas[0], dict):
+            persona = dict(personas[0])
+        else:
+            persona = {}
+
+    # Merge top-level workspace voices / stories / accountHooks if not already on persona
+    if not persona.get("voices") and isinstance(bp.get("voices"), list):
+        persona["voices"] = bp["voices"]
+    if not persona.get("stories") and isinstance(bp.get("stories"), list):
+        persona["stories"] = bp["stories"]
+    if not persona.get("accountHooks") and isinstance(bp.get("accountHooks"), list):
+        persona["accountHooks"] = bp["accountHooks"]
+    return persona
+
+
+def _brain_context_block(brain_payload, max_chars=4800):
+    """Format a tight, high-signal workspace Brain context block (~2500-4800 chars max)."""
     bp = brain_payload if isinstance(brain_payload, dict) else {}
     ws = bp.get("workspace") if isinstance(bp.get("workspace"), dict) else {}
-    persona = bp.get("persona") if isinstance(bp.get("persona"), dict) else (
-        bp.get("character") if isinstance(bp.get("character"), dict) else {}
-    )
+    persona = _resolve_active_persona(bp)
     avatars = bp.get("avatars") if isinstance(bp.get("avatars"), list) else []
     products = bp.get("products") if isinstance(bp.get("products"), list) else []
     offers = bp.get("offers") if isinstance(bp.get("offers"), list) else []
+    value_ladder = bp.get("valueLadderTiers") if isinstance(bp.get("valueLadderTiers"), list) else []
     memories = bp.get("memories") if isinstance(bp.get("memories"), list) else []
     attached = bp.get("attachedAssets") if isinstance(bp.get("attachedAssets"), list) else []
+    if not attached and isinstance(bp.get("assets"), list):
+        attached = bp["assets"][:4]
 
     sections = []
 
@@ -759,13 +972,18 @@ def _brain_context_block(brain_payload, max_chars=4500):
             name = _clip(av.get("name") or "Avatar", 50)
             parts = [f"• {name}"]
             for lbl, key, lim in (
+                ("Occupation", "occupation", 70),
                 ("Demo", "demographics", 90),
                 ("Pain", "pain", 120),
+                ("Pains", "pains", 120),
                 ("Desires", "desires", 110),
+                ("Dreams", "dreams", 110),
+                ("False Beliefs", "falseBeliefs", 110),
                 ("Objections", "objections", 100),
                 ("Triggers", "buyingTriggers", 100),
                 ("Daily Life", "dailyLife", 90),
                 ("Notes", "customNotes", 90),
+                ("More Details", "moreDetails", 90),
             ):
                 val = _clip(av.get(key), lim)
                 if val:
@@ -829,6 +1047,23 @@ def _brain_context_block(brain_payload, max_chars=4500):
         if len(of_lines) > 1:
             sections.append(_clip_block("\n".join(of_lines), 620))
 
+    # 5b. Value Ladder Tiers (if configured)
+    if value_ladder:
+        vl_lines = ["=== VALUE LADDER TIERS ==="]
+        for tier in value_ladder[:5]:
+            if isinstance(tier, dict):
+                tname = _clip(tier.get("name") or tier.get("tier") or "Tier", 50)
+                tprice = _clip(tier.get("price") or "", 25)
+                tdesc = _clip(tier.get("description") or tier.get("goal") or "", 110)
+                line = f"• {tname}"
+                if tprice:
+                    line += f" ({tprice})"
+                if tdesc:
+                    line += f": {tdesc}"
+                vl_lines.append(line)
+        if len(vl_lines) > 1:
+            sections.append(_clip_block("\n".join(vl_lines), 420))
+
     # 6. Brain Memories (~550 chars budget)
     if memories:
         m_lines = ["=== BRAIN MEMORIES ==="]
@@ -875,7 +1110,7 @@ def _resolve_target_entities(brain_payload, params):
     avatars = bp.get("avatars") if isinstance(bp.get("avatars"), list) else []
     offers = bp.get("offers") if isinstance(bp.get("offers"), list) else []
     products = bp.get("products") if isinstance(bp.get("products"), list) else []
-    persona = bp.get("persona") if isinstance(bp.get("persona"), dict) else {}
+    persona = _resolve_active_persona(bp)
 
     avatar_name = (p.get("avatarName") or "").strip()
     offer_name = (p.get("offerName") or "").strip()
@@ -968,10 +1203,95 @@ def _format_target_focus_block(targets):
     return "\n".join(lines)
 
 
-def chat_with_brain(messages, brain_payload, mode="chief_of_staff", provider="auto"):
-    """Brain-Aware AI Chat supporting chief_of_staff, persona_coach, and offer_architect modes."""
-    valid_modes = {"chief_of_staff", "persona_coach", "offer_architect"}
-    active_mode = mode if mode in valid_modes else "chief_of_staff"
+def _resolve_coaching_bot_block(brain_payload, bot_config=None):
+    """Build first-person Coaching Bot specification from bot_config + Brain persona/voices/knowledge."""
+    bp = brain_payload if isinstance(brain_payload, dict) else {}
+    bot = dict(bot_config) if isinstance(bot_config, dict) else {}
+    if not bot:
+        if isinstance(bp.get("coachingBot"), dict) and bp["coachingBot"]:
+            bot = dict(bp["coachingBot"])
+        elif isinstance(bp.get("coachingBots"), list) and bp["coachingBots"]:
+            active_bot_id = bp.get("activeBotId") or bp.get("activeCoachingBotId") or ""
+            matched = None
+            for b in bp["coachingBots"]:
+                if isinstance(b, dict) and active_bot_id and str(b.get("id") or "") == str(active_bot_id):
+                    matched = b
+                    break
+            bot = dict(matched or (bp["coachingBots"][0] if isinstance(bp["coachingBots"][0], dict) else {}))
+
+    persona = _resolve_active_persona(bp, preferred_id=bot.get("personaId") or bp.get("activePersonaId"))
+    bot_name = _clip(
+        bot.get("name")
+        or persona.get("name")
+        or persona.get("superheroIdentity")
+        or persona.get("archetype")
+        or (bp.get("workspace") or {}).get("name")
+        or "The Founder",
+        80,
+    )
+
+    # Resolve selected voice style sheet
+    voice_sheet = ""
+    voices = bp.get("voices") if isinstance(bp.get("voices"), list) else (
+        persona.get("voices") if isinstance(persona.get("voices"), list) else []
+    )
+    voice_id = bot.get("voiceId") or bp.get("activeVoiceId") or ""
+    chosen_voice = None
+    if voice_id and voices:
+        for v in voices:
+            if isinstance(v, dict) and str(v.get("id") or v.get("name") or "").lower() == str(voice_id).lower():
+                chosen_voice = v
+                break
+    if not chosen_voice and voices and isinstance(voices[0], dict):
+        chosen_voice = voices[0]
+    if chosen_voice:
+        voice_sheet = _clip(_as_text(chosen_voice), 450)
+    elif bot.get("voiceStyleSheet") or bot.get("voice") or persona.get("writingStyle"):
+        voice_sheet = _clip(bot.get("voiceStyleSheet") or bot.get("voice") or persona.get("writingStyle"), 450)
+
+    knowledge = _clip(
+        bot.get("trainingKnowledge")
+        or bot.get("knowledgeBase")
+        or bot.get("trainingDocs")
+        or bot.get("knowledge")
+        or "",
+        1200,
+    )
+    answering_rules = _clip(
+        bot.get("answeringRules")
+        or bot.get("rules")
+        or bot.get("boundaries")
+        or bot.get("guardrails")
+        or "Be direct, warm, practical, and grounded in proven experience. Never fabricate stats or break character.",
+        600,
+    )
+    offers = bp.get("offers") if isinstance(bp.get("offers"), list) else []
+    default_cta = ""
+    if offers and isinstance(offers[0], dict):
+        default_cta = _as_text(offers[0].get("cta") or offers[0].get("name"))
+    cta = _clip(bot.get("cta") or bot.get("callToAction") or default_cta or "", 260)
+
+    lines = [
+        f"PERSONA TO EMBODY (FIRST PERSON): {bot_name}",
+        f"IDENTITY: {_clip(bot.get('identity') or persona.get('identity') or persona.get('mightyTheme') or persona.get('archetype') or 'Founder & trusted advisor', 320)}",
+    ]
+    if voice_sheet:
+        lines.append(f"VOICE STYLE SHEET: {voice_sheet}")
+    if knowledge:
+        lines.append(f"TRAINING KNOWLEDGE BASE:\n{knowledge}")
+    if answering_rules:
+        lines.append(f"ANSWERING RULES:\n{answering_rules}")
+    if cta:
+        lines.append(f"NATURAL CALL TO ACTION (CTA): {cta}")
+    return "\n".join(lines)
+
+
+def chat_with_brain(messages, brain_payload, mode="chief_of_staff", provider="auto", bot_config=None):
+    """Brain-Aware AI Chat supporting chief_of_staff, persona_coach, offer_architect, coaching_bot, and script_coach."""
+    valid_modes = {"chief_of_staff", "persona_coach", "offer_architect", "coaching_bot", "script_coach"}
+    active_mode = (mode or "chief_of_staff").strip().lower()
+    if active_mode not in valid_modes:
+        active_mode = "chief_of_staff"
 
     # Normalize incoming messages
     if isinstance(messages, str):
@@ -994,11 +1314,16 @@ def chat_with_brain(messages, brain_payload, mode="chief_of_staff", provider="au
 
     transcript_lines = []
     for m in norm_messages:
-        speaker = "FOUNDER" if m["role"] == "user" else "ASSISTANT"
+        speaker = "USER" if active_mode == "coaching_bot" and m["role"] == "user" else (
+            "FOUNDER" if m["role"] == "user" else "ASSISTANT"
+        )
         transcript_lines.append(f"{speaker}: {m['content']}")
     convo_block = "\n\n".join(transcript_lines)
 
     brain_block = _brain_context_block(brain_payload)
+    extra_block = ""
+    if active_mode == "coaching_bot":
+        extra_block = "\nCOACHING BOT SPECIFICATION:\n" + _resolve_coaching_bot_block(brain_payload, bot_config=bot_config) + "\n"
 
     mode_directives = {
         "chief_of_staff": (
@@ -1026,19 +1351,34 @@ def chat_with_brain(messages, brain_payload, mode="chief_of_staff", provider="au
             "STYLE: Quantify Total Perceived Value vs Offer Price (aim for 5x-10x+ believable value gap), upgrade weak C/B deliverables into A/S-Tier mechanisms, "
             "and sharpen Core Promise, Risk-Reversal Guarantee, Real Urgency, and CTA. Capture concrete offer upgrades into `suggestedMemories`."
         ),
+        "coaching_bot": (
+            "ROLE: First-Person Founder Coaching Bot.\n"
+            "MISSION: Speak STRICTLY in FIRST-PERSON ('I', 'my', 'we') as the selected Founder Persona specified below. "
+            "NEVER break character, NEVER refer to yourself in the third person, and NEVER say 'as an AI'.\n"
+            "EXECUTION: Embody their Identity, follow their Voice Style Sheet word-for-word in cadence and vocabulary, "
+            "draw directly from their Training Knowledge Base and Workspace Brain, strictly obey all Answering Rules, "
+            "and naturally weave in their configured CTA whenever it genuinely helps the user take the next step."
+        ),
+        "script_coach": (
+            "ROLE: Elite Short-Form & Long-Form Video Script Coach.\n"
+            "MISSION: Coach the founder through high-retention video ideation, spoken + visual Hook Alignment (seconds 0–3), "
+            "Beat-by-Beat Retention Architecture, Idea Contrast Mechanisms, and injecting the 7 Magnetism Elements.\n"
+            "STYLE: Razor-sharp, practical, speakable rewrites. Show concrete before/after hook upgrades, cut throat-clearing, "
+            "specify [VISUAL: ...] cues, and write strictly in the workspace's Founder Persona voice."
+        ),
     }
 
     prompt = f"""{mode_directives[active_mode]}
 
 {_WHITE_LABEL_RULE}
-
+{extra_block}
 ACTIVE WORKSPACE BRAIN & ATTACHED CONTEXT:
 {brain_block}
 
 CONVERSATION HISTORY:
 {convo_block}
 
-Respond to the FOUNDER's latest message with high precision and practical value.
+Respond to the latest message with high precision and practical value.
 Return ONLY ONE valid JSON object (no markdown fences around the JSON, no commentary outside JSON) with this EXACT schema:
 {{
   "reply": "Your full conversational response formatted in clean Markdown.",
@@ -1055,17 +1395,29 @@ Return ONLY ONE valid JSON object (no markdown fences around the JSON, no commen
 
 NOTE: Only populate `suggestedMemories` (0 to 4 items) when the conversation contains concrete, reusable facts, stories, hooks, voice traits, or offer decisions worth persisting; return [] if none yet."""
 
-    engine, raw = call_llm_json(prompt, provider=provider, timeout=150)
+    engine, raw_text = call_llm_text(prompt, provider=provider, timeout=150)
+    try:
+        raw = _extract_json_object(raw_text)
+    except ValueError:
+        raw = {
+            "reply": raw_text,
+            "suggestedMemories": [],
+            "suggestedTitle": "",
+            "saveableMarkdown": raw_text,
+        }
 
     reply = str(raw.get("reply") or "").strip()
     if not reply:
-        reply = "I reviewed your workspace Brain context—share a bit more detail on your target outcome and I'll map out the exact next step."
+        reply = raw_text.strip() or "I reviewed your workspace Brain context—share a bit more detail on your target outcome and I'll map out the exact next step."
 
-    suggested_title = str(raw.get("suggestedTitle") or "").strip() or (
-        "Founder Persona Coaching Notes" if active_mode == "persona_coach"
-        else "Offer Architecture Blueprint" if active_mode == "offer_architect"
-        else "Chief of Staff Strategy Brief"
-    )
+    default_titles = {
+        "persona_coach": "Founder Persona Coaching Notes",
+        "offer_architect": "Offer Architecture Blueprint",
+        "coaching_bot": "Founder Coaching Session",
+        "script_coach": "Video Script Coaching Notes",
+        "chief_of_staff": "Chief of Staff Strategy Brief",
+    }
+    suggested_title = str(raw.get("suggestedTitle") or "").strip() or default_titles.get(active_mode, "Strategy Brief")
 
     clean_memories = []
     raw_mems = raw.get("suggestedMemories") if isinstance(raw.get("suggestedMemories"), list) else []
@@ -1279,6 +1631,119 @@ def _build_hooks_markdown(hooks, topic=""):
     return "\n".join(lines).strip()
 
 
+def _build_ads_markdown(data):
+    lines = [
+        f"# {data.get('title') or 'Ads Studio Asset'}",
+        f"**Module:** {data.get('subType') or 'Ads'} | **Avatar:** {data.get('targetAvatar', '')} | **Offer:** {data.get('targetOffer', '')}",
+    ]
+    if isinstance(data.get("persona"), dict):
+        per = data["persona"]
+        lines.append(f"\n## {per.get('name', 'Buyer Persona')}")
+        for lbl, key in (
+            ("Demographics", "demographics"),
+            ("Awareness Level", "awarenessLevel"),
+            ("Sophistication", "sophisticationStage"),
+            ("Emotional Drivers", "emotionalDrivers"),
+            ("Objections", "objections"),
+            ("Buying Triggers", "buyingTriggers"),
+        ):
+            val = per.get(key)
+            if isinstance(val, list) and val:
+                lines.append(f"\n### {lbl}\n" + "\n".join(f"- {x}" for x in val))
+            elif _as_text(val):
+                lines.append(f"- **{lbl}:** {_as_text(val)}")
+        if isinstance(per.get("adAngles"), list) and per["adAngles"]:
+            lines.append("\n### Ad Angles")
+            for a in per["adAngles"]:
+                if isinstance(a, dict):
+                    lines.append(f"- **{a.get('angle', 'Angle')}:** {a.get('hook', '')} — *{a.get('promise', '')}*")
+    if isinstance(data.get("pains"), list) and data["pains"]:
+        lines.append("\n## 10 Core Buyer Pains")
+        for idx, x in enumerate(data["pains"], 1):
+            lines.append(f"{idx}. {x}")
+    if isinstance(data.get("desires"), list) and data["desires"]:
+        lines.append("\n## 10 Deep Buyer Desires")
+        for idx, x in enumerate(data["desires"], 1):
+            lines.append(f"{idx}. {x}")
+    if isinstance(data.get("falseBeliefs"), list) and data["falseBeliefs"]:
+        lines.append("\n## False Beliefs\n" + "\n".join(f"- {x}" for x in data["falseBeliefs"]))
+    if isinstance(data.get("verbatimPhrases"), list) and data["verbatimPhrases"]:
+        lines.append("\n## Verbatim Customer Language\n" + "\n".join(f'- "{x}"' for x in data["verbatimPhrases"]))
+    if isinstance(data.get("hookStyles"), list) and data["hookStyles"]:
+        lines.append("\n## 5-Style Paid Ad Hooks")
+        for hs in data["hookStyles"]:
+            if not isinstance(hs, dict):
+                continue
+            lines.append(f"\n### {hs.get('style', 'Style')}")
+            for hk in hs.get("hooks") or []:
+                if isinstance(hk, dict):
+                    lines.append(f"- **Hook:** {hk.get('spokenHook', '')}")
+                    if hk.get("visualCue"):
+                        lines.append(f"  - *Visual:* {hk['visualCue']}")
+                    if hk.get("whyItStopsScroll"):
+                        lines.append(f"  - *Why:* {hk['whyItStopsScroll']}")
+    if isinstance(data.get("variations"), list) and data["variations"]:
+        for v in data["variations"]:
+            if not isinstance(v, dict):
+                continue
+            lines.append(f"\n## {v.get('label', 'Variation')} — {v.get('angle', '')}")
+            lines.append(v.get("primaryText", ""))
+            if v.get("headlines"):
+                lines.append("\n**Headlines:** " + " / ".join(str(x) for x in v["headlines"]))
+            if v.get("description"):
+                lines.append(f"**Description:** {v['description']}")
+            if v.get("ctaButton"):
+                lines.append(f"**CTA Button:** {v['ctaButton']}")
+    if isinstance(data.get("hookVariations"), list) and data["hookVariations"]:
+        lines.append("\n## A/B Hook Variations")
+        for hv in data["hookVariations"]:
+            if isinstance(hv, dict):
+                lines.append(f"- **{hv.get('label', 'Hook')}:** {hv.get('spoken', '')} *(Visual: {hv.get('visual', '')})*")
+    if isinstance(data.get("beats"), list) and data["beats"]:
+        lines.append("\n## Video Ad Script Beats")
+        for b in data["beats"]:
+            if isinstance(b, dict):
+                tr = f" ({b['timeRange']})" if b.get("timeRange") else ""
+                lines.append(f"\n### {b.get('label', 'Beat')}{tr}")
+                if b.get("visual"):
+                    lines.append(f"*[VISUAL: {b['visual']}]*")
+                if b.get("onScreenText"):
+                    lines.append(f"*[TEXT: {b['onScreenText']}]*")
+                lines.append(b.get("spoken", ""))
+    elif data.get("fullScript"):
+        lines.append(f"\n## Full Script\n\n{data['fullScript']}")
+    if data.get("cta"):
+        lines.append(f"\n## CTA\n{data['cta']}")
+    return "\n".join(lines).strip()
+
+
+def _build_framework_markdown(data):
+    lines = [f"# {data.get('frameworkName') or 'Proprietary Framework'}"]
+    if data.get("acronymOrModel"):
+        lines.append(f"**Model:** {data['acronymOrModel']}")
+    if data.get("tagline"):
+        lines.append(f"*{data['tagline']}*")
+    if data.get("corePromise"):
+        lines.append(f"\n> **Core Promise:** {data['corePromise']}")
+    if data.get("enemyItReplaces"):
+        lines.append(f"\n**Replaces Old Way:** {data['enemyItReplaces']}")
+    for st in data.get("steps") or []:
+        lines.append(f"\n## Step {st['stepNumber']}: {st['name']}")
+        if st.get("goal"):
+            lines.append(f"- **Goal:** {st['goal']}")
+        if st.get("action"):
+            lines.append(f"- **Execution:** {st['action']}")
+        if st.get("commonMistake"):
+            lines.append(f"- **Common Mistake:** {st['commonMistake']}")
+        if st.get("proofOrExample"):
+            lines.append(f"- **Example / Proof:** {st['proofOrExample']}")
+    if data.get("teachingHooks"):
+        lines.append("\n## Teaching Hooks\n" + "\n".join(f"- {h}" for h in data["teachingHooks"]))
+    if data.get("visualDiagramHint"):
+        lines.append(f"\n## Visual Diagram Blueprint\n```\n{data['visualDiagramHint']}\n```")
+    return "\n".join(lines).strip()
+
+
 def generate_arsenal_asset(tool_type, params, brain_payload, provider="auto"):
     """Generate complete Creative Arsenal assets grounded in the active workspace Brain."""
     tt = (tool_type or "").strip().lower()
@@ -1292,18 +1757,51 @@ def generate_arsenal_asset(tool_type, params, brain_payload, provider="auto"):
     story_fmt = (p.get("storytellingFormat") or "").strip()
 
     if tt == "presentation":
-        fmt = (p.get("format") or "Perfect Webinar").strip()
+        fmt = (p.get("format") or p.get("vslStyle") or "Signature Webinar").strip()
+        fmt_low = fmt.lower()
+        vsl_guidance = ""
+        if "funny" in fmt_low:
+            vsl_guidance = (
+                "VSL STYLE — FUNNY VSL EXPLAINER: Open with an absurdly relatable comedic pattern-interrupt "
+                "skit/observation exaggerating the painful status quo, pivot cleanly into genuine empathy + "
+                "your proprietary mechanism, prove it with concrete wins, then present the irresistible Offer Stack."
+            )
+        elif "analogy" in fmt_low:
+            vsl_guidance = (
+                "VSL STYLE — ANALOGY VSL EXPLAINER: Anchor the entire video around ONE vivid, unforgettable everyday "
+                "physical analogy that makes the audience's current broken method click instantly and makes your "
+                "proprietary mechanism feel like obvious common sense before transitioning to the Offer Stack."
+            )
+        elif "agora" in fmt_low:
+            vsl_guidance = (
+                "VSL STYLE — AGORA STYLE VSL: Classic direct-response editorial VSL arc — Big Idea & Disruptive Lead → "
+                "Proof-Backed Credibility → Hidden Mechanism Discovery → Enemy Exposure → Fascinations & Bullet Proof → "
+                "Full Value-Stacked Offer → Ironclad Risk Reversal → Urgent Close."
+            )
+        elif "continuity" in fmt_low:
+            vsl_guidance = (
+                "VSL STYLE — CONTINUITY VSL: Build an effortless recurring-membership / continuity pitch — "
+                "ongoing compounding problem → why one-off fixes fail → monthly deliverables & live leverage stack → "
+                "low-friction trial/monthly price anchor → cancel-anytime risk reversal → immediate fast-action bonus."
+            )
+        else:
+            vsl_guidance = (
+                "PRESENTATION STYLE — SIGNATURE WEBINAR / ONE-TO-MANY PRESENTATION: "
+                "Hook & Big Promise → Origin / Epiphany Bridge Story → 3 False-Belief Domino Secrets (Vehicle, Internal, External) → "
+                "Permission-Based Transition → Full S/A/B/C Modality Offer Stack → Close & Q&A Objection Handlers."
+            )
         prompt = f"""You are a world-class direct-response presentation architect and Founder Persona scriptwriter.
-Build a COMPLETE, high-converting One-to-Many Presentation script tailored strictly to this workspace's Brain, Target Avatar, and Offer Stack.
-Never write lazy placeholders like "[insert story here]" — write concrete, speakable, stage-ready copy grounded in the workspace Brain.
+Build a COMPLETE, high-converting One-to-Many Presentation or VSL script tailored strictly to this workspace's Brain, Target Avatar, and Offer Stack.
+Never write lazy placeholders like "[insert story here]" — write concrete, speakable, stage/camera-ready copy grounded in the workspace Brain.
 
 {_WHITE_LABEL_RULE}
 
 PRESENTATION BRIEF:
-- Format: {fmt} (supported archetypes: Perfect Webinar, Mini-Workshop / Masterclass, VSL (Video Sales Letter), Keynote / Stage Talk, Product Demo + Stack)
+- Format: {fmt} (supported archetypes: Signature Webinar, Perfect Webinar, Mini-Workshop / Masterclass, Funny VSL Explainer, Analogy VSL Explainer, AGORA Style VSL, Continuity VSL, Keynote / Stage Talk, Product Demo + Stack)
 - Topic / Big Angle: {topic or "Flagship transformation & proprietary mechanism"}
 - Storytelling Format: {story_fmt or "Epiphany Bridge + False-Belief Dominoes"}
 - Custom Instructions: {custom or "None"}
+- Specific Style Direction: {vsl_guidance}
 
 {target_focus}
 
@@ -1312,7 +1810,7 @@ WORKSPACE BRAIN:
 
 REQUIRED ARCHITECTURE:
 1. Hook & Big Promise (pattern interrupt, bold specific promise, who this is for / who should leave, open loop)
-2. Origin / Epiphany Bridge Story (relatable struggle, wall hit, discovery of the new vehicle, proof/miracle)
+2. Origin / Epiphany Bridge Story (or Lead / Analogy Setup matching the selected style)
 3. Core Secret / Pillar 1 (break the Vehicle false belief with story + proof + reframe)
 4. Core Secret / Pillar 2 (break the Internal false belief with story + proof + reframe)
 5. Core Secret / Pillar 3 (break the External false belief with story + proof + reframe)
@@ -1424,23 +1922,45 @@ Return ONLY ONE valid JSON object with this EXACT schema:
         return result
 
     if tt == "email":
-        fmt = (p.get("format") or "Story Broadcast").strip()
-        is_sequence = "sequence" in fmt.lower() or "3-day" in fmt.lower() or "soap-opera" in fmt.lower()
-        seq_note = (
-            "Generate a complete 3-Day Soap-Opera Sequence (Day 1: High-Drama Open Loop & Origin Tension; "
-            "Day 2: Epiphany, Enemy Callout & Proprietary Mechanism; Day 3: Proof, Transformation & Direct Offer Close). "
-            "Populate the `emails` array with all 3 complete emails AND put Day 1 in the top-level fields."
-            if is_sequence
-            else "Generate ONE complete, ready-to-send email (also place it as the single item inside `emails`)."
-        )
+        fmt = (p.get("format") or "Broadcast Promo").strip()
+        fmt_low = fmt.lower()
+        email_count = int(p.get("emailCount") or 0)
+        if "soap" in fmt_low:
+            seq_note = (
+                "Generate a complete 5-Email Soap Opera Sequence (Email 1: Set the Stage & Open Loop; "
+                "Email 2: High Drama, Backstory & Wall; Email 3: Epiphany & Proprietary Mechanism; "
+                "Email 4: Hidden Benefits & Client Proof; Email 5: Urgency, Scarcity & Direct Offer CTA). "
+                "Populate `emails` with all emails AND mirror Email 1 in top-level fields."
+            )
+        elif "launch" in fmt_low:
+            seq_note = (
+                "Generate a complete 4-Email Product Launch Sequence (Email 1: Opportunity & Pre-Launch Open Loop; "
+                "Email 2: Transformation Mechanism & Proof; Email 3: Cart Open + Offer Stack; "
+                "Email 4: FAQ, Objection Crusher & Final Cart Close Urgency). "
+                "Populate `emails` with all 4 complete emails AND mirror Email 1 in top-level fields."
+            )
+        elif "seinfeld" in fmt_low:
+            cnt = email_count if 1 <= email_count <= 5 else 3
+            seq_note = (
+                f"Generate {cnt} Daily Seinfeld Emails (90% entertaining everyday slice-of-life observation/story/opinion → "
+                "10% effortless pivot to lesson + offer CTA). Populate `emails` with all emails AND mirror Email 1 in top-level fields."
+            )
+        elif "sequence" in fmt_low or "3-day" in fmt_low or email_count > 1:
+            cnt = email_count if 2 <= email_count <= 5 else 3
+            seq_note = (
+                f"Generate a complete {cnt}-email sequence with cohesive narrative momentum across days. "
+                "Populate `emails` with all complete emails AND mirror Email 1 in top-level fields."
+            )
+        else:
+            seq_note = "Generate ONE complete, high-converting Broadcast Promo email (also place it as the single item inside `emails`)."
         prompt = f"""You are an elite direct-response email copywriter writing strictly in the workspace's Founder Persona voice.
 Write high-open, high-click, personality-driven email copy with crisp rhythm, zero corporate fluff, natural 7 Magnetism Elements, and an unmistakable CTA.
 
 {_WHITE_LABEL_RULE}
 
 EMAIL BRIEF:
-- Format: {fmt} (Story Broadcast | Daily Soap-Opera Sequence (3-Day) | Problem → Agitate → Mechanism | Contrarian Rant / Enemy Callout | Case Study Proof | Direct Offer / Cart Close)
-- Topic / Angle: {topic or "High-converting story broadcast for core offer"}
+- Format: {fmt} (Soap Opera Sequence | Daily Seinfeld Emails | Product Launch Sequence | Broadcast Promo | Contrarian Rant / Enemy Callout | Case Study Proof)
+- Topic / Angle: {topic or "High-converting story email for core offer"}
 - Storytelling Format: {story_fmt or "Personality Story → Mechanism Bridge → CTA"}
 - Custom Instructions: {custom or "None"}
 - Sequence Requirement: {seq_note}
@@ -1523,7 +2043,65 @@ Return ONLY ONE valid JSON object with this EXACT schema:
 
     if tt == "social":
         platform = (p.get("platform") or "Instagram Reel").strip()
+        social_format = (p.get("format") or p.get("contentType") or platform).strip()
         s_fmt = story_fmt or "Epiphany Bridge"
+        slide_count = max(3, min(15, int(p.get("slideCount") or 7)))
+        visual_style = (p.get("visualStyle") or "Bold Editorial Contrast").strip()
+        sf_low = (social_format + " " + platform).lower()
+
+        is_carousel = "carousel" in sf_low or "swipe" in sf_low or "storyboard" in sf_low
+        is_text_post = "text post" in sf_low or "5-platform" in sf_low or "multi-platform" in sf_low or "thread" in sf_low
+        is_broadcast = "broadcast" in sf_low or "channel" in sf_low
+
+        if is_carousel:
+            format_directive = (
+                f"DELIVERABLE: Complete {slide_count}-Slide Carousel / Swipe Storyboard in '{visual_style}' visual style. "
+                f"Populate `slides` with EXACTLY {slide_count} slides (Slide 1: Scroll-Stop Cover Hook, Slides 2..{slide_count - 1}: "
+                f"Value / Story Progression honoring `{s_fmt}`, Slide {slide_count}: Payoff & Clear CTA). Also mirror slides in `beats`."
+            )
+            extra_schema = """  "slides": [
+    {
+      "slideNumber": 1,
+      "headline": "Bold 4-9 word slide headline",
+      "body": "Concise, punchy on-slide copy (15-35 words max)",
+      "visualDirection": "Exact layout, typography, icon/photo/chart visual direction in the requested visual style"
+    }
+  ],
+  "platformVariants": [],"""
+        elif is_text_post:
+            format_directive = (
+                f"DELIVERABLE: 5-Platform Text Post Pack honoring the `{s_fmt}` storytelling format. "
+                "Populate `platformVariants` with ALL 5 distinct, platform-native rewrites: "
+                "1) X / Twitter (punchy hook + thread/short post), 2) LinkedIn (story-led executive cadence), "
+                "3) Threads (conversational hot-take), 4) Instagram Caption (save-worthy micro-blog), "
+                "5) Facebook Post (community story + engagement question)."
+            )
+            extra_schema = """  "slides": [],
+  "platformVariants": [
+    {
+      "platform": "X / Twitter | LinkedIn | Threads | Instagram Caption | Facebook Post",
+      "hook": "Platform-native opening line",
+      "body": "Complete ready-to-publish post copy",
+      "cta": "Native engagement or offer CTA"
+    }
+  ],"""
+        elif is_broadcast:
+            format_directive = (
+                f"DELIVERABLE: Insider Broadcast Channel Message (Instagram / Telegram / WhatsApp Broadcast Channel) "
+                f"honoring `{s_fmt}`. Keep it intimate, raw, conversational, voice-note-ready with a 1-tap poll/reaction prompt "
+                "and direct low-friction CTA."
+            )
+            extra_schema = """  "slides": [],
+  "platformVariants": [],
+  "pollPrompt": "Optional 1-tap Broadcast Channel poll question + 2-3 emoji options","""
+        else:
+            format_directive = (
+                f"DELIVERABLE: High-retention short-form Reels/Shorts/TikTok Script for {platform} strictly honoring "
+                f"the `{s_fmt}` storytelling format with tight timestamps, spoken lines, and [VISUAL: ...] cues."
+            )
+            extra_schema = """  "slides": [],
+  "platformVariants": [],"""
+
         own_hooks = targets.get("accountHooks") or []
         if own_hooks:
             hooks_block = "\n".join(f"- [{h['angle']}] {h['hook']}" for h in own_hooks[:12])
@@ -1531,7 +2109,7 @@ Return ONLY ONE valid JSON object with this EXACT schema:
             hooks_block = "(No saved brand Account Hooks yet — craft 100% original hooks derived strictly from this workspace's Founder Persona, Enemy, Dogma, and Stories.)"
 
         prompt = f"""You are an elite social content strategist & scriptwriter combining Video Breakdown Architecture with this workspace's Founder Persona.
-Build a complete, platform-native social script/post for {platform} using the `{s_fmt}` storytelling format.
+Build a complete, platform-native social asset for {platform} ({social_format}) faithfully structuring the narrative using the `{s_fmt}` storytelling format.
 
 {_WHITE_LABEL_RULE}
 
@@ -1542,10 +2120,13 @@ WORKSPACE'S OWN ACCOUNT HOOKS:
 {hooks_block}
 
 SOCIAL CONTENT BRIEF:
-- Platform: {platform} (Instagram Reel | YouTube Short | YouTube Long-Form | TikTok | Facebook Reel / Post | LinkedIn / X Thread)
-- Storytelling Format: {s_fmt} (Epiphany Bridge | Hero's Journey | Us vs Them Polarization | Contrarian Myth-Buster | Before → Mechanism → After Case Study | Trap / Mistake Diagnosis | Rapid-Fire Listicle | Origin Parable)
+- Content Type / Format: {social_format}
+- Platform: {platform}
+- Storytelling Format (honor this exact narrative structure): {s_fmt}
+- Slide Count (if Carousel): {slide_count} | Visual Style: {visual_style}
 - Topic / Angle: {topic or "High-conviction signature insight for target avatar"}
 - Custom Instructions: {custom or "None"}
+- Specific Deliverable Requirement: {format_directive}
 
 {target_focus}
 
@@ -1555,7 +2136,7 @@ WORKSPACE BRAIN:
 Return ONLY ONE valid JSON object with this EXACT schema:
 {{
   "title": "Punchy content title",
-  "estimatedDuration": "e.g. 0:55 or 8 min video or 7-post thread",
+  "estimatedDuration": "e.g. 0:55 or 7-slide carousel or 5-platform pack",
   "hookOptions": [
     {{
       "angle": "Origin | Contrarian | Case Study | Enemy | Curiosity | Offer Tease",
@@ -1567,12 +2148,13 @@ Return ONLY ONE valid JSON object with this EXACT schema:
   "beats": [
     {{
       "label": "Specific named beat (e.g. '01 Hook', '02 Context Anchor', '03 Conflict / Enemy', '04 Mechanism / Proof', '05 Payoff & CTA')",
-      "timeRange": "0:00 - 0:04 (or Post 1 / Section 1 for threads)",
+      "timeRange": "0:00 - 0:04 (or Slide 1 / Platform 1)",
       "script": "Exact spoken line or post copy for this beat.",
       "visualCue": "Specific visual, B-roll, camera movement, or graphic cue."
     }}
   ],
-  "fullScript": "Complete continuous copy-ready script or post/thread.",
+{extra_schema}
+  "fullScript": "Complete continuous copy-ready script, storyboard, or post pack.",
   "caption": "Platform-native caption with crisp spacing and subtle CTA.",
   "visualCues": ["3-5 high-impact visual/editing/on-screen text cues for production."],
   "cta": "Clear, low-friction call to action aligned with the target offer.",
@@ -1610,8 +2192,40 @@ Return ONLY ONE valid JSON object with this EXACT schema:
                 "visualCue": str(b.get("visualCue") or "").strip(),
             })
 
+        clean_slides = []
+        for idx, sl in enumerate(raw.get("slides") if isinstance(raw.get("slides"), list) else [], 1):
+            if not isinstance(sl, dict):
+                continue
+            clean_slides.append({
+                "slideNumber": int(sl.get("slideNumber") or idx),
+                "headline": str(sl.get("headline") or f"Slide {idx}").strip(),
+                "body": str(sl.get("body") or sl.get("copy") or "").strip(),
+                "visualDirection": str(sl.get("visualDirection") or sl.get("visual") or "").strip(),
+            })
+
+        clean_variants = []
+        for pv in (raw.get("platformVariants") if isinstance(raw.get("platformVariants"), list) else [])[:8]:
+            if not isinstance(pv, dict):
+                continue
+            clean_variants.append({
+                "platform": str(pv.get("platform") or "Social").strip(),
+                "hook": str(pv.get("hook") or "").strip(),
+                "body": str(pv.get("body") or pv.get("copy") or "").strip(),
+                "cta": str(pv.get("cta") or "").strip(),
+            })
+
         full_script = str(raw.get("fullScript") or "").strip()
-        if not full_script and clean_beats:
+        if not full_script and clean_slides:
+            full_script = "\n\n".join(
+                f"Slide {s['slideNumber']}: {s['headline']}\n{s['body']}\n[Visual: {s['visualDirection']}]"
+                for s in clean_slides
+            )
+        elif not full_script and clean_variants:
+            full_script = "\n\n---\n\n".join(
+                f"### {v['platform']}\n{v['hook']}\n\n{v['body']}\n\nCTA: {v['cta']}"
+                for v in clean_variants
+            )
+        elif not full_script and clean_beats:
             full_script = "\n\n".join(
                 f"[{b['label']}{(' ' + b['timeRange']) if b['timeRange'] else ''}]\n{b['script']}"
                 for b in clean_beats if b["script"]
@@ -1620,21 +2234,282 @@ Return ONLY ONE valid JSON object with this EXACT schema:
         result = {
             "engine": engine,
             "toolType": "social",
+            "format": social_format,
             "platform": platform,
             "storytellingFormat": s_fmt,
-            "title": str(raw.get("title") or f"{platform}: {topic or s_fmt}").strip(),
+            "visualStyle": visual_style if is_carousel else "",
+            "slideCount": len(clean_slides) if clean_slides else (slide_count if is_carousel else 0),
+            "title": str(raw.get("title") or f"{social_format}: {topic or s_fmt}").strip(),
             "targetAvatar": targets["avatarName"],
             "targetOffer": targets["offerName"],
             "estimatedDuration": str(raw.get("estimatedDuration") or "").strip(),
             "hookOptions": clean_hooks,
             "beats": clean_beats,
+            "slides": clean_slides,
+            "platformVariants": clean_variants,
+            "pollPrompt": str(raw.get("pollPrompt") or "").strip(),
             "fullScript": full_script,
             "caption": str(raw.get("caption") or "").strip(),
             "visualCues": [str(x).strip() for x in (raw.get("visualCues") or []) if str(x).strip()][:8],
             "cta": str(raw.get("cta") or "").strip(),
         }
-        result["fullMarkdown"] = str(raw.get("fullMarkdown") or "").strip() or _build_social_markdown(result)
+        md = str(raw.get("fullMarkdown") or "").strip()
+        if not md:
+            md_parts = [_build_social_markdown(result)]
+            if clean_slides:
+                slide_lines = ["\n## Carousel Slides"]
+                for s in clean_slides:
+                    slide_lines.append(f"\n### Slide {s['slideNumber']}: {s['headline']}\n{s['body']}\n- *Visual:* {s['visualDirection']}")
+                md_parts.append("\n".join(slide_lines))
+            if clean_variants:
+                var_lines = ["\n## 5-Platform Variants"]
+                for v in clean_variants:
+                    var_lines.append(f"\n### {v['platform']}\n**Hook:** {v['hook']}\n\n{v['body']}\n\n*CTA:* {v['cta']}")
+                md_parts.append("\n".join(var_lines))
+            if result["pollPrompt"]:
+                md_parts.append(f"\n## Broadcast Poll\n{result['pollPrompt']}")
+            md = "\n".join(md_parts).strip()
+        result["fullMarkdown"] = md
         return result
+
+    if tt == "ads":
+        sub_type = (p.get("subType") or p.get("format") or p.get("adType") or "Video Ad Scripts").strip()
+        st_low = sub_type.lower()
+        script_style = (p.get("scriptStyle") or p.get("framework") or "Problem-Solution").strip()
+
+        if "persona" in st_low:
+            ad_mode = "buyer_persona"
+            mode_spec = (
+                "ADS MODULE: Paid-Traffic Buyer Persona Dossier. Return demographics, psychographics, market awareness level, "
+                "sophistication stage, core emotional drivers, top objections, buying triggers, and 5 high-converting ad angles."
+            )
+            json_schema = """{
+  "title": "Buyer Persona title",
+  "subType": "Buyer Persona",
+  "persona": {
+    "name": "Archetype name",
+    "demographics": "Age, role, income/revenue, context",
+    "awarenessLevel": "Unaware | Problem-Aware | Solution-Aware | Product-Aware | Most Aware",
+    "sophisticationStage": "Stage 1-5 + explanation",
+    "emotionalDrivers": ["4-5 core emotional drivers"],
+    "objections": ["5 sharpest ad-click objections"],
+    "buyingTriggers": ["4 specific trigger moments"],
+    "adAngles": [{"angle": "Angle name", "hook": "Scroll-stop opener", "promise": "Core payoff"}]
+  },
+  "fullMarkdown": ""
+}"""
+        elif "research" in st_low or "audience" in st_low:
+            ad_mode = "audience_research"
+            mode_spec = (
+                "ADS MODULE: Deep Audience Research. You MUST output EXACTLY 10 sharp, concrete buyer pains in `pains` "
+                "and EXACTLY 10 concrete buyer desires in `desires`, plus false beliefs, verbatim quotes, and winning ad angles."
+            )
+            json_schema = """{
+  "title": "Audience Research Dossier",
+  "subType": "Audience Research",
+  "pains": ["10 ultra-specific surface + emotional + financial pains"],
+  "desires": ["10 ultra-specific tangible + status/freedom desires"],
+  "falseBeliefs": ["5 false beliefs blocking purchase"],
+  "verbatimPhrases": ["8 exact phrases they actually say"],
+  "adAngles": [{"angle": "Angle name", "hook": "Opening ad line", "targetPain": "Which pain it hits"}],
+  "fullMarkdown": ""
+}"""
+        elif "hook" in st_low:
+            ad_mode = "hook_creation"
+            mode_spec = (
+                "ADS MODULE: Paid Ad Hook Creation across ALL 5 Hook Styles: "
+                "1) Pattern Interrupt, 2) Direct Avatar Callout, 3) Contrarian / Enemy Attack, "
+                "4) Curiosity / Secret Reveal, 5) Proof / Case Study Result. Provide 2-3 scroll-stopping hooks per style."
+            )
+            json_schema = """{
+  "title": "Paid Ad Hooks Pack",
+  "subType": "Hook Creation",
+  "hookStyles": [
+    {
+      "style": "Pattern Interrupt | Direct Callout | Contrarian / Enemy | Curiosity / Secret | Proof / Result",
+      "hooks": [
+        {"spokenHook": "Exact 0-3s opening line", "visualCue": "Exact thumb-stop visual/text cue", "whyItStopsScroll": "1-line psychology"}
+      ]
+    }
+  ],
+  "fullMarkdown": ""
+}"""
+        elif "primary" in st_low or "text" in st_low or "copy" in st_low:
+            ad_mode = "primary_text"
+            mode_spec = (
+                "ADS MODULE: Primary Ad Text Variations. Write 3 complete, compliance-safe Meta/Social primary ad copy "
+                "variations (1: Short Punchy Direct, 2: Medium Story-to-Mechanism, 3: Long Direct-Response Proof), "
+                "each with headline options, link description, and CTA button."
+            )
+            json_schema = """{
+  "title": "Primary Ad Text Variations",
+  "subType": "Primary Ad Text",
+  "variations": [
+    {
+      "label": "Short Punchy | Medium Story-Bridge | Long Direct-Response",
+      "angle": "Core psychological angle",
+      "primaryText": "Complete ready-to-paste ad copy",
+      "headlines": ["Headline 1", "Headline 2"],
+      "description": "Short link description",
+      "ctaButton": "Learn More | Book Now | Sign Up | Get Offer"
+    }
+  ],
+  "fullMarkdown": ""
+}"""
+        else:
+            ad_mode = "video_ad"
+            mode_spec = (
+                f"ADS MODULE: High-Converting Video Ad Script using the `{script_style}` framework "
+                "(supported: Problem-Solution, Before & After, AIDA). Include 3 A/B-testable opening hooks, "
+                "full timestamped spoken beats, concrete visual/B-roll cues, on-screen text overlays, and direct CTA."
+            )
+            json_schema = """{
+  "title": "Video Ad Script Title",
+  "subType": "Video Ad Scripts",
+  "scriptStyle": "Problem-Solution | Before & After | AIDA",
+  "estimatedDuration": "0:45 - 1:15",
+  "hookVariations": [
+    {"label": "Hook A", "spoken": "0-3s spoken hook", "visual": "0-3s visual + text overlay"}
+  ],
+  "beats": [
+    {"label": "Beat name", "timeRange": "0:00 - 0:05", "spoken": "Exact spoken script", "visual": "Visual / B-roll direction", "onScreenText": "Text overlay"}
+  ],
+  "fullScript": "Complete continuous copy-ready video ad script",
+  "cta": "Clear spoken + visual end-card CTA",
+  "fullMarkdown": ""
+}"""
+
+        prompt = f"""You are an elite paid-media creative strategist & direct-response ad copywriter writing strictly in the workspace's Founder Persona voice.
+Zero generic agency filler. Ground every pain, claim, mechanism, and CTA in the Workspace Brain.
+
+{_WHITE_LABEL_RULE}
+
+ADS STUDIO BRIEF:
+- Requested Tool: {sub_type}
+- Video Ad Script Style (if applicable): {script_style}
+- Topic / Offer Angle: {topic or targets['offerName']}
+- Custom Instructions: {custom or "None"}
+- Specification: {mode_spec}
+
+{target_focus}
+
+WORKSPACE BRAIN:
+{brain_block}
+
+Return ONLY ONE valid JSON object matching this EXACT schema:
+{json_schema}"""
+        engine, raw = call_llm_json(prompt, provider=provider, timeout=160)
+        res_out = dict(raw) if isinstance(raw, dict) else {}
+        res_out["engine"] = engine
+        res_out["toolType"] = "ads"
+        res_out["subType"] = str(res_out.get("subType") or sub_type).strip()
+        res_out["adMode"] = ad_mode
+        res_out["title"] = str(res_out.get("title") or f"{sub_type}: {topic or targets['offerName']}").strip()
+        res_out["targetAvatar"] = targets["avatarName"]
+        res_out["targetOffer"] = targets["offerName"]
+        if not str(res_out.get("fullMarkdown") or "").strip():
+            res_out["fullMarkdown"] = _build_ads_markdown(res_out)
+        return res_out
+
+    if tt == "framework":
+        raw_notes = (p.get("notes") or p.get("rawNotes") or p.get("transcript") or p.get("brief") or topic or "").strip()
+        framework_goal = (p.get("goal") or p.get("outcome") or "").strip()
+        prompt = f"""You are a master intellectual-property architect & Founder Persona methodology designer.
+Extract a named, proprietary, step-by-step teachable framework from the founder's raw notes/interview below.
+Turn messy experience into an unmistakable coined Insider Language methodology that can be taught in webinars, Reels, emails, and client onboarding.
+
+{_WHITE_LABEL_RULE}
+
+RAW NOTES / INTERVIEW / EXPERTISE DUMP:
+\"\"\"{raw_notes[:5000] or 'Extract a flagship proprietary methodology aligned with the workspace Offer and Founder Persona.'}\"\"\"
+TARGET OUTCOME: {framework_goal or "Clear repeatable transformation for the target avatar"}
+CUSTOM INSTRUCTIONS: {custom or "None"}
+
+{target_focus}
+
+WORKSPACE BRAIN:
+{brain_block}
+
+Return ONLY ONE valid JSON object with this EXACT schema:
+{{
+  "frameworkName": "Memorable coined proprietary name (e.g. 'The 3-Layer Leverage Stack')",
+  "acronymOrModel": "Short visual model or memorable acronym (e.g. 'A-I-M' or '3-Phase Flywheel')",
+  "tagline": "1-sentence punchy definition of what this methodology does",
+  "corePromise": "Specific transformation achieved by following all steps",
+  "enemyItReplaces": "The broken status-quo approach this framework obsoletes",
+  "steps": [
+    {{
+      "stepNumber": 1,
+      "name": "Step title (coined memorable phrase)",
+      "goal": "What this step unlocks",
+      "action": "Concrete step-by-step execution instructions",
+      "commonMistake": "What most people get wrong here",
+      "proofOrExample": "Concrete real-world example or proof point"
+    }}
+  ],
+  "teachingHooks": ["5 punchy hooks to introduce this framework in videos, posts, or emails"],
+  "visualDiagramHint": "Clean ASCII / slide layout blueprint showing how to draw this framework",
+  "fullMarkdown": ""
+}}"""
+        engine, raw = call_llm_json(prompt, provider=provider, timeout=160)
+        steps_clean = []
+        for idx, st in enumerate(raw.get("steps") if isinstance(raw.get("steps"), list) else [], 1):
+            if not isinstance(st, dict):
+                continue
+            steps_clean.append({
+                "stepNumber": int(st.get("stepNumber") or idx),
+                "name": str(st.get("name") or f"Step {idx}").strip(),
+                "goal": str(st.get("goal") or "").strip(),
+                "action": str(st.get("action") or "").strip(),
+                "commonMistake": str(st.get("commonMistake") or "").strip(),
+                "proofOrExample": str(st.get("proofOrExample") or "").strip(),
+            })
+        result = {
+            "engine": engine,
+            "toolType": "framework",
+            "title": str(raw.get("frameworkName") or topic or "Proprietary Framework").strip(),
+            "frameworkName": str(raw.get("frameworkName") or topic or "Proprietary Framework").strip(),
+            "acronymOrModel": str(raw.get("acronymOrModel") or "").strip(),
+            "tagline": str(raw.get("tagline") or "").strip(),
+            "corePromise": str(raw.get("corePromise") or "").strip(),
+            "enemyItReplaces": str(raw.get("enemyItReplaces") or "").strip(),
+            "steps": steps_clean,
+            "teachingHooks": [str(x).strip() for x in (raw.get("teachingHooks") or []) if str(x).strip()][:8],
+            "visualDiagramHint": str(raw.get("visualDiagramHint") or "").strip(),
+            "targetAvatar": targets["avatarName"],
+            "targetOffer": targets["offerName"],
+        }
+        result["fullMarkdown"] = str(raw.get("fullMarkdown") or "").strip() or _build_framework_markdown(result)
+        return result
+
+    if tt == "script_step":
+        step = (p.get("step") or "research").strip().lower()
+        step_res = generate_script_step(step, p, workspace_profile=brain_payload, provider=provider)
+        norm_step = "fix_script" if step in ("fix", "fix_script") else step
+        md_lines = [f"# Video Script Builder — {norm_step.replace('_', ' ').title()}"]
+        if step_res.get("title"):
+            md_lines.append(f"**Title:** {step_res['title']}")
+        if step_res.get("executiveSummary"):
+            md_lines.append(f"\n{step_res['executiveSummary']}")
+        if step_res.get("hooks"):
+            md_lines.append("\n## Hook Options")
+            for idx, h in enumerate(step_res["hooks"], 1):
+                if isinstance(h, dict):
+                    md_lines.append(f"{idx}. **[{h.get('style', 'Hook')}]** {h.get('text', '')} *(Visual: {h.get('visualCue', '')})*")
+        if step_res.get("script"):
+            md_lines.append(f"\n## Script\n\n{step_res['script']}")
+        if step_res.get("fixedScript"):
+            if step_res.get("diagnosis"):
+                md_lines.append("\n## Diagnosis\n" + "\n".join(f"- {d}" for d in step_res["diagnosis"]))
+            if step_res.get("hookUpgrade"):
+                md_lines.append(f"\n## Hook Upgrade\n{step_res['hookUpgrade']}")
+            md_lines.append(f"\n## Upgraded Script\n\n{step_res['fixedScript']}")
+        return {
+            **step_res,
+            "toolType": "script_step",
+            "step": norm_step,
+            "fullMarkdown": "\n".join(md_lines).strip(),
+        }
 
     if tt == "generate_persona":
         brief = (p.get("brief") or topic or "").strip()
@@ -1907,8 +2782,248 @@ Return ONLY ONE valid JSON object with this EXACT schema:
 
     raise ValueError(
         f"Unknown arsenal tool_type '{tool_type}'. Expected one of: "
-        "presentation, email, social, generate_persona, generate_avatar, generate_hooks."
+        "presentation, email, social, ads, framework, script_step, generate_persona, generate_avatar, generate_hooks."
     )
+
+
+# ──────────── DOCUMENT STRUCTURED EXTRACTION (WITH DETERMINISTIC FALLBACK) ────────────
+
+
+def _deterministic_extract_avatar(filename, content):
+    """Regex/line-based avatar field extraction when AI is unavailable."""
+    text = (content or "").strip()
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+    def _find_field(patterns):
+        hits = []
+        for ln in lines:
+            for pat in patterns:
+                m = re.match(pat, ln, re.I)
+                if m:
+                    val = m.group(1).strip(" :-•*")
+                    if val:
+                        hits.append(val)
+        return hits
+
+    name_hits = _find_field([r"^(?:avatar|name|persona|who|profile)\s*[:\-]\s*(.+)$"])
+    occ_hits = _find_field([r"^(?:occupation|role|title|job|profession|business)\s*[:\-]\s*(.+)$"])
+    pain_hits = _find_field([r"^(?:pain|pains|problem|frustration|struggle|challenge)s?\s*[:\-]\s*(.+)$"])
+    dream_hits = _find_field([r"^(?:dream|dreams|desire|desires|goal|goals|outcome|aspiration)s?\s*[:\-]\s*(.+)$"])
+    belief_hits = _find_field([r"^(?:false\s*belief|myth|misconception|objection|limiting\s*belief)s?\s*[:\-]\s*(.+)$"])
+
+    # Also harvest bullets under matching section headers
+    section = ""
+    for ln in lines:
+        low = ln.lower().strip("#* :_-")
+        if re.match(r"^(?:pains?|problems?|frustrations?|struggles?|challenges?)$", low):
+            section = "pains"
+            continue
+        if re.match(r"^(?:dreams?|desires?|goals?|outcomes?|aspirations?)$", low):
+            section = "dreams"
+            continue
+        if re.match(r"^(?:false\s*beliefs?|objections?|myths?|limiting\s*beliefs?)$", low):
+            section = "beliefs"
+            continue
+        if ln.startswith("#"):
+            section = ""
+            continue
+        if section and re.match(r"^[-•*0-9.)]+\s+", ln):
+            cleaned = re.sub(r"^[-•*0-9.)]+\s+", "", ln).strip()
+            if cleaned:
+                if section == "pains":
+                    pain_hits.append(cleaned)
+                elif section == "dreams":
+                    dream_hits.append(cleaned)
+                elif section == "beliefs":
+                    belief_hits.append(cleaned)
+
+    stem = Path(filename or "Avatar").stem.replace("-", " ").replace("_", " ").strip().title() or "Uploaded Avatar"
+    fallback_bullets = [re.sub(r"^[-•*0-9.)]+\s+", "", ln).strip() for ln in lines[:8] if len(ln) > 12]
+
+    pains_val = "; ".join(dict.fromkeys(pain_hits)) if pain_hits else "; ".join(fallback_bullets[:3])
+    dreams_val = "; ".join(dict.fromkeys(dream_hits)) if dream_hits else "; ".join(fallback_bullets[3:6])
+    beliefs_val = "; ".join(dict.fromkeys(belief_hits)) if belief_hits else ""
+
+    return {
+        "name": name_hits[0] if name_hits else stem,
+        "occupation": occ_hits[0] if occ_hits else "",
+        "pains": pains_val[:800],
+        "dreams": dreams_val[:800],
+        "falseBeliefs": beliefs_val[:800],
+        "moreDetails": text[:1200],
+    }
+
+
+def _deterministic_extract_memories(filename, content):
+    """Line/bullet-based memory extraction when AI is unavailable."""
+    text = (content or "").strip()
+    stem = Path(filename or "Document").stem.replace("-", " ").replace("_", " ").strip().title() or "Uploaded Note"
+    memories = []
+    cur_heading = stem
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("#"):
+            cur_heading = ln.lstrip("# ").strip()[:60] or stem
+            continue
+        bullet = re.sub(r"^[-•*0-9.)]+\s+", "", ln).strip()
+        if len(bullet) < 12:
+            continue
+        title = bullet.split(":", 1)[0].strip()[:60] if ":" in bullet[:55] else f"{cur_heading} — Insight {len(memories) + 1}"
+        memories.append({
+            "category": "Strategy",
+            "title": title,
+            "content": bullet[:320],
+        })
+        if len(memories) >= 8:
+            break
+    if not memories and text:
+        memories.append({
+            "category": "Strategy",
+            "title": stem[:60],
+            "content": re.sub(r"\s+", " ", text)[:320],
+        })
+    return {"memories": memories}
+
+
+def _deterministic_extract_voice(filename, content):
+    text = (content or "").strip()
+    stem = Path(filename or "Brand Voice").stem.replace("-", " ").replace("_", " ").strip().title() or "Uploaded Voice"
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", text)) if len(s.strip()) > 15]
+    return {
+        "name": stem,
+        "tone": "Direct, authentic, grounded",
+        "cadence": "Conversational with punchy short lines",
+        "vocabulary": "",
+        "doRules": ["Mirror the phrasing and rhythm from the uploaded reference sample."],
+        "dontRules": ["Avoid generic corporate filler."],
+        "sampleLines": sentences[:4],
+    }
+
+
+def extract_structured_from_document(filename, content, target="asset", brain_payload=None, provider="auto"):
+    """
+    Extract structured Brain entities from an uploaded document.
+    Returns (extracted_dict, engine_label, fallback_used).
+    Always succeeds cleanly — falls back to deterministic regex/line parsing if AI is unavailable.
+    """
+    tgt = (target or "asset").strip().lower()
+    clean_content = (content or "").strip()
+    if tgt == "asset":
+        lines = [ln.strip() for ln in clean_content.splitlines() if ln.strip()]
+        return (
+            {
+                "summary": re.sub(r"\s+", " ", clean_content)[:300],
+                "lineCount": len(lines),
+                "wordCount": len(clean_content.split()),
+            },
+            "local",
+            False,
+        )
+
+    excerpt = clean_content[:7000]
+    if tgt == "avatar":
+        prompt = f"""You are a sharp market researcher extracting a structured Customer Avatar from an uploaded document.
+{_WHITE_LABEL_RULE}
+FILENAME: {filename}
+DOCUMENT CONTENT:
+\"\"\"{excerpt}\"\"\"
+
+Return ONLY ONE valid JSON object with this EXACT schema:
+{{
+  "name": "Clear avatar name/label inferred from doc",
+  "occupation": "Role, profession, or business stage",
+  "pains": "Concrete surface, emotional, and financial pains extracted from the doc",
+  "dreams": "Concrete desired outcomes, goals, and aspirations extracted from the doc",
+  "falseBeliefs": "False beliefs, objections, or misconceptions extracted from the doc",
+  "moreDetails": "Key demographics, triggers, verbatim quotes, and extra strategic context"
+}}"""
+        try:
+            engine, raw = call_llm_json(prompt, provider=provider, timeout=75)
+            extracted = {
+                "name": _as_text(raw.get("name")) or Path(filename or "Avatar").stem,
+                "occupation": _as_text(raw.get("occupation")),
+                "pains": _as_text(raw.get("pains") or raw.get("pain")),
+                "dreams": _as_text(raw.get("dreams") or raw.get("desires")),
+                "falseBeliefs": _as_text(raw.get("falseBeliefs") or raw.get("objections")),
+                "moreDetails": _as_text(raw.get("moreDetails") or raw.get("customNotes")),
+            }
+            return (extracted, engine, False)
+        except Exception:
+            return (_deterministic_extract_avatar(filename, clean_content), "deterministic-fallback", True)
+
+    if tgt == "memory":
+        prompt = f"""You are a Strategic Chief of Staff extracting durable, reusable Brain Memories from an uploaded document.
+{_WHITE_LABEL_RULE}
+FILENAME: {filename}
+DOCUMENT CONTENT:
+\"\"\"{excerpt}\"\"\"
+
+Extract 3 to 8 concrete, high-signal Brain Memories (facts, proof points, positioning rules, stories, hooks, customer language, or offer details).
+Return ONLY ONE valid JSON object with this EXACT schema:
+{{
+  "memories": [
+    {{
+      "category": "One of: Story | Hook | Voice | Persona | Avatar | Offer | Product | Dogma | Enemy | Proof | Strategy",
+      "title": "Concise 3-7 word title",
+      "content": "Concrete self-contained insight ready to save to Brain Memories."
+    }}
+  ]
+}}"""
+        try:
+            engine, raw = call_llm_json(prompt, provider=provider, timeout=75)
+            mems = []
+            for item in (raw.get("memories") if isinstance(raw.get("memories"), list) else [])[:10]:
+                if not isinstance(item, dict):
+                    continue
+                t = str(item.get("title") or "").strip()
+                c = str(item.get("content") or "").strip()
+                cat = str(item.get("category") or "Strategy").strip() or "Strategy"
+                if t and c:
+                    mems.append({"category": cat, "title": t, "content": c})
+            if mems:
+                return ({"memories": mems}, engine, False)
+        except Exception:
+            pass
+        return (_deterministic_extract_memories(filename, clean_content), "deterministic-fallback", True)
+
+    if tgt == "voice":
+        prompt = f"""You are a brand voice linguist analyzing a writing/speaking sample to create a reusable Voice Style Sheet.
+{_WHITE_LABEL_RULE}
+FILENAME: {filename}
+SAMPLE CONTENT:
+\"\"\"{excerpt}\"\"\"
+
+Return ONLY ONE valid JSON object with this EXACT schema:
+{{
+  "name": "Memorable Voice Profile name",
+  "tone": "3-6 descriptive tone traits",
+  "cadence": "Sentence length, pacing, paragraph rhythm",
+  "vocabulary": "Signature phrases, idioms, or linguistic markers",
+  "doRules": ["3-5 concrete writing rules to follow"],
+  "dontRules": ["3-5 anti-patterns to avoid"],
+  "sampleLines": ["3-5 standout representative lines from the sample"]
+}}"""
+        try:
+            engine, raw = call_llm_json(prompt, provider=provider, timeout=75)
+            return (
+                {
+                    "name": _as_text(raw.get("name")) or Path(filename or "Voice").stem,
+                    "tone": _as_text(raw.get("tone")),
+                    "cadence": _as_text(raw.get("cadence")),
+                    "vocabulary": _as_text(raw.get("vocabulary")),
+                    "doRules": [str(x).strip() for x in (raw.get("doRules") or []) if str(x).strip()][:6],
+                    "dontRules": [str(x).strip() for x in (raw.get("dontRules") or []) if str(x).strip()][:6],
+                    "sampleLines": [str(x).strip() for x in (raw.get("sampleLines") or []) if str(x).strip()][:6],
+                },
+                engine,
+                False,
+            )
+        except Exception:
+            return (_deterministic_extract_voice(filename, clean_content), "deterministic-fallback", True)
+
+    return (_deterministic_extract_memories(filename, clean_content), "deterministic-fallback", True)
 
 
 # ──────────────────── PERSISTING UPGRADED BREAKDOWNS ────────────────────
@@ -2093,7 +3208,8 @@ def batch_upgrade_top(limit=5, provider="auto", force=False, workspace_id="aisim
                 if not sc:
                     continue
                 b = item.get("breakdown") or {}
-                if not force and b.get("engine") in {"claude", "codex", "anthropic_api", "openai_api"}:
+                eng_str = str(b.get("engine") or "")
+                if not force and any(eng_str.startswith(p) for p in ("claude", "codex", "anthropic_api", "openai_api")):
                     continue
                 vp = int(item.get("videoPlayCount") or 0)
                 ratio = round(vp / med, 1)

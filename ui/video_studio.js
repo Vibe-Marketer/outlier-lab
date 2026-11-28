@@ -1,0 +1,4320 @@
+/* ============================================================================
+   Outlier Lab — Video Studio Module (11 Dedicated Pages + Breakdown Studio)
+   ============================================================================ */
+(function () {
+  "use strict";
+
+  const OL = (window.OL = window.OL || {});
+
+  /* ───────────────────────────── DEFENSIVE HELPERS ───────────────────────── */
+
+  const esc = (s) => {
+    if (typeof OL.esc === "function") return OL.esc(s);
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  };
+
+  const fmtNum = (n) => {
+    if (typeof OL.fmtNum === "function") return OL.fmtNum(n);
+    const v = Number(n || 0);
+    if (!Number.isFinite(v)) return "0";
+    if (v >= 1e9) return (v / 1e9).toFixed(1).replace(/\.0$/, "") + "B";
+    if (v >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+    if (v >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+    return String(Math.round(v));
+  };
+
+  const fmtPct = (n) => {
+    if (typeof OL.fmtPct === "function") return OL.fmtPct(n);
+    const v = Number(n || 0);
+    if (!Number.isFinite(v)) return "0.0%";
+    return v.toFixed(1) + "%";
+  };
+
+  const relDate = (ts) => {
+    if (typeof OL.relDate === "function") return OL.relDate(ts);
+    if (!ts) return "—";
+    const ms = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
+    if (!Number.isFinite(ms)) return String(ts);
+    const diff = Math.max(0, Date.now() - ms);
+    const mins = Math.floor(diff / 60000);
+    if (mins < 60) return mins <= 1 ? "just now" : `${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs}h ago`;
+    const days = Math.floor(hrs / 24);
+    if (days < 30) return `${days}d ago`;
+    const mos = Math.floor(days / 30);
+    if (mos < 12) return `${mos}mo ago`;
+    return `${Math.floor(mos / 12)}y ago`;
+  };
+
+  const fmtDur = (sec) => {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (!s) return "—";
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}:${String(rem).padStart(2, "0")}`;
+  };
+
+  const toast = (msg, type) => {
+    if (typeof OL.toast === "function") return OL.toast(msg, type);
+    const el = document.createElement("div");
+    el.className = "vs-fallback-toast";
+    el.textContent = msg;
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 2800);
+  };
+
+  const copyText = async (text, label) => {
+    if (typeof OL.copyText === "function") return OL.copyText(text, label);
+    try {
+      await navigator.clipboard.writeText(String(text || ""));
+      toast(label || "Copied to clipboard", "success");
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = String(text || "");
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      toast(label || "Copied to clipboard", "success");
+    }
+  };
+
+  const setBreadcrumb = (items) => {
+    if (typeof OL.setBreadcrumb === "function") OL.setBreadcrumb(items);
+  };
+
+  const navigate = (route, params) => {
+    if (typeof OL.navigate === "function") OL.navigate(route, params);
+    else window.location.hash = "#" + route;
+  };
+
+  const openModal = (opts) => {
+    if (typeof OL.openModal === "function") return OL.openModal(opts);
+    closeModal();
+    const wrap = document.createElement("div");
+    wrap.id = "vs-fallback-modal";
+    wrap.className = "vs-modal-backdrop";
+    wrap.innerHTML = `
+      <div class="vs-modal-box" style="max-width:${opts.width || "920px"}">
+        <div class="vs-modal-head">
+          <div>
+            <h3>${esc(opts.title || "")}</h3>
+            ${opts.subtitle ? `<div class="vs-muted-sm">${esc(opts.subtitle)}</div>` : ""}
+          </div>
+          <button type="button" class="vs-icon-btn" data-vs-close-modal aria-label="Close">✕</button>
+        </div>
+        <div class="vs-modal-body">${opts.bodyHtml || ""}</div>
+      </div>`;
+    wrap.addEventListener("click", (e) => {
+      if (e.target === wrap || e.target.closest("[data-vs-close-modal]")) closeModal();
+    });
+    document.body.appendChild(wrap);
+    if (typeof opts.onMount === "function") opts.onMount(wrap);
+  };
+
+  const closeModal = () => {
+    if (typeof OL.closeModal === "function") return OL.closeModal();
+    const existing = document.getElementById("vs-fallback-modal");
+    if (existing) existing.remove();
+  };
+
+  /* White-label sanitizer for any upstream text returned by local backend engines */
+  function sanitizeLabel(text) {
+    if (text == null) return "";
+    return String(text)
+      .replace(/dan\s+kennedy/gi, "Magnetic Story")
+      .replace(/vidiq/gi, "Outlier Lab")
+      .replace(/sandcastles/gi, "Video Studio")
+      .replace(/kallaway/gi, "Hook Architecture")
+      .replace(/attractive\s+character/gi, "Founder Persona");
+  }
+
+  /* ───────────────────────────── API HELPERS ─────────────────────────────── */
+
+  async function apiGet(path) {
+    const res = await fetch(path, { headers: { Accept: "application/json" } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || `Request failed (${res.status})`);
+    return data;
+  }
+
+  async function apiPost(path, payload) {
+    if (typeof OL.api === "function") {
+      try {
+        const res = await OL.api(path, payload);
+        if (res && res.error && !res.ok) throw new Error(res.message || res.error);
+        return res;
+      } catch (err) {
+        throw err;
+      }
+    }
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || `Request failed (${res.status})`);
+    return data;
+  }
+
+  /* ───────────────────────────── WORKSPACE STATE ─────────────────────────── */
+
+  function activeWorkspace() {
+    if (typeof OL.activeWorkspace === "function") {
+      const ws = OL.activeWorkspace();
+      if (ws) return ws;
+    }
+    return { id: "default", name: "Workspace", tagline: "", creators: [], socials: [] };
+  }
+
+  function brainFallbackKey(wsId) {
+    return `ol_vs_brain_${wsId || "default"}`;
+  }
+
+  function getBrain() {
+    const ws = activeWorkspace();
+    let brain = typeof OL.getBrain === "function" ? OL.getBrain() : null;
+    if (!brain || typeof brain !== "object") {
+      try {
+        brain = JSON.parse(localStorage.getItem(brainFallbackKey(ws.id)) || "{}");
+      } catch {
+        brain = {};
+      }
+    }
+    return brain;
+  }
+
+  function saveBrain(patch) {
+    const ws = activeWorkspace();
+    if (typeof OL.saveBrain === "function") {
+      return OL.saveBrain(patch, { silent: true });
+    }
+    const cur = getBrain();
+    const next = { ...cur, ...patch };
+    try {
+      localStorage.setItem(brainFallbackKey(ws.id), JSON.stringify(next));
+    } catch {
+      /* ignore quota */
+    }
+    return next;
+  }
+
+  function getStudioState() {
+    const b = getBrain();
+    const vs = b.videoStudio && typeof b.videoStudio === "object" ? b.videoStudio : {};
+    return {
+      shortlistedIds: Array.isArray(vs.shortlistedIds) ? vs.shortlistedIds : [],
+      discardedIds: Array.isArray(vs.discardedIds) ? vs.discardedIds : [],
+      ideaNotes: vs.ideaNotes && typeof vs.ideaNotes === "object" ? vs.ideaNotes : {},
+      swipeHooks: Array.isArray(vs.swipeHooks) ? vs.swipeHooks : [],
+      projects: Array.isArray(vs.projects) ? vs.projects : [],
+      scripts: Array.isArray(vs.scripts) ? vs.scripts : [],
+      addedVideos: Array.isArray(vs.addedVideos) ? vs.addedVideos : [],
+      watchlistCreators: Array.isArray(vs.watchlistCreators) ? vs.watchlistCreators : [],
+      removedCreators: Array.isArray(vs.removedCreators) ? vs.removedCreators : [],
+      connectedSocials: Array.isArray(vs.connectedSocials) ? vs.connectedSocials : [],
+      syncLogs: Array.isArray(vs.syncLogs) ? vs.syncLogs : [],
+      breakdownOverrides: vs.breakdownOverrides && typeof vs.breakdownOverrides === "object" ? vs.breakdownOverrides : {},
+    };
+  }
+
+  function updateStudioState(patch) {
+    const cur = getStudioState();
+    const next = { ...cur, ...patch };
+    saveBrain({ videoStudio: next });
+    return next;
+  }
+
+  /* ───────────────────────────── DATA NORMALIZATION ──────────────────────── */
+
+  function getEngRate(reel) {
+    const plays = Number(reel.plays || 0);
+    if (!plays) return 0;
+    const eng = Number(reel.engagements != null ? reel.engagements : (reel.likes || 0) + (reel.comments || 0));
+    return (eng / plays) * 100;
+  }
+
+  function getThumbSrc(reel) {
+    if (reel.thumbUrl) return reel.thumbUrl;
+    if (reel.thumb) return reel.thumb.startsWith("http") || reel.thumb.startsWith("thumbs/") ? reel.thumb : `thumbs/${reel.thumb}`;
+    return "";
+  }
+
+  function getPlatform(reel) {
+    const raw = (reel.platform || "").toLowerCase();
+    if (raw) {
+      if (raw.includes("yt") || raw.includes("youtube")) return "youtube";
+      if (raw.includes("tt") || raw.includes("tiktok")) return "tiktok";
+      if (raw.includes("fb") || raw.includes("facebook")) return "facebook";
+      if (raw.includes("ig") || raw.includes("insta")) return "instagram";
+    }
+    const url = (reel.url || "").toLowerCase();
+    if (url.includes("youtube.com") || url.includes("youtu.be")) return "youtube";
+    if (url.includes("tiktok.com")) return "tiktok";
+    if (url.includes("facebook.com") || url.includes("fb.watch")) return "facebook";
+    return "instagram";
+  }
+
+  function platformLabel(p) {
+    const map = { instagram: "Instagram", youtube: "YouTube", tiktok: "TikTok", facebook: "Facebook" };
+    return map[p] || "Instagram";
+  }
+
+  function normalizeRow(raw, overrides) {
+    const sc = raw.shortCode || raw.id || "vid_" + Math.random().toString(36).slice(2, 9);
+    const bdOverride = overrides && overrides[sc];
+    const bd = bdOverride || raw.breakdown || buildFallbackBreakdown(raw);
+    const plays = Number(raw.plays || 0);
+    const likes = Number(raw.likes || 0);
+    const comments = Number(raw.comments || 0);
+    const postedTs = Number(raw.posted_ts || (raw.createdAt ? Math.floor(Date.parse(raw.createdAt) / 1000) : 0) || 0);
+    const hoursOld = postedTs ? Math.max(1, (Date.now() / 1000 - postedTs) / 3600) : 24 * 30;
+    const vph = Number(raw.vph != null ? raw.vph : (plays ? Math.round((plays / hoursOld) * 10) / 10 : 0));
+    const creator = (raw.creator_username || raw.creator_handle || raw.handle || "creator").replace(/^@/, "");
+    return {
+      ...raw,
+      shortCode: sc,
+      platform: getPlatform(raw),
+      plays,
+      likes,
+      comments,
+      engagements: Number(raw.engagements != null ? raw.engagements : likes + comments),
+      ratio: Number(raw.ratio || 1),
+      duration: Number(raw.duration || 0),
+      posted_ts: postedTs,
+      vph,
+      creator_handle: (raw.creator_handle || creator).replace(/^@/, ""),
+      creator_username: creator,
+      hook: raw.hook || (raw.transcript || raw.caption || raw.title || "").split(/(?<=[.!?])\s+/)[0]?.slice(0, 180) || "Untitled video",
+      caption: raw.caption || raw.title || raw.hook || "",
+      transcript: raw.transcript || "",
+      breakdown: bd,
+    };
+  }
+
+  function buildFallbackBreakdown(row) {
+    const text = (row.transcript || row.caption || row.title || "").trim();
+    const hook = (row.hook || text.split(/(?<=[.!?])\s+/)[0] || "").trim();
+    const words = text ? text.split(/\s+/).filter(Boolean).length : 0;
+    const sents = text.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length > 10);
+    return {
+      wordCount: words,
+      summary: hook
+        ? `Short-form video by @${(row.creator_username || "creator").replace(/^@/, "")} opening with "${hook.slice(0, 120)}".`
+        : `Tracked video by @${(row.creator_username || "creator").replace(/^@/, "")}.`,
+      beats: sents.slice(0, 5).map((s, i) => ({
+        label: i === 0 ? "Opening Hook" : i === sents.length - 1 ? "Payoff & CTA" : `Beat ${i + 1}`,
+        time: `${Math.round(i * 10)}s`,
+        text: s,
+      })),
+      idea: {
+        topic: "General Content Strategy",
+        ideaSeed: hook || row.caption || "Core video thesis",
+        uniqueAngle: "Direct, focused angle tailored for short-form retention.",
+        commonBelief: "Most viewers default to the obvious surface approach.",
+        contrarianReality: sents[1] || "Focusing on one high-leverage mechanism creates outsized results.",
+        supportingEvidence: sents.slice(1, 4),
+      },
+      hook: {
+        category: "Authority",
+        formula: "Stop doing [Common Mistake] — do [Specific Mechanism] instead.",
+        spokenHook: hook || "(no spoken hook)",
+        analysis: "Keep the spoken hook under 18 words and align line 1 with a bold 3–5 word on-screen headline.",
+      },
+      format: {
+        category: "Breakdown Explainer",
+        description: "Structured explanation pairing a clear hook with concrete proof and takeaway.",
+        analysis: "Maintains momentum by pairing a fast opener with concrete examples.",
+        tactics: ["Fast Hook Entry", "Concrete Specificity"],
+      },
+      visual: {
+        category: "Studio Set",
+        subCategory: "Direct to Camera",
+        visualHook: "Move In Frame",
+        pacingNote: "Refresh visual energy every 2.5–4 seconds with punch-in cuts or graphic callouts.",
+      },
+    };
+  }
+
+  function getWorkspaceRows() {
+    const st = getStudioState();
+    const base = typeof OL.getWorkspaceRows === "function" ? (OL.getWorkspaceRows() || []) : [];
+    const removed = new Set(st.removedCreators.map((h) => String(h).toLowerCase().replace(/^@/, "")));
+    const map = new Map();
+    [...st.addedVideos, ...base].forEach((r) => {
+      if (!r) return;
+      const norm = normalizeRow(r, st.breakdownOverrides);
+      if (removed.has(norm.creator_handle.toLowerCase())) return;
+      if (!map.has(norm.shortCode)) map.set(norm.shortCode, norm);
+    });
+    return Array.from(map.values());
+  }
+
+  function getWorkspaceCreators() {
+    const st = getStudioState();
+    const base = typeof OL.getWorkspaceCreators === "function" ? (OL.getWorkspaceCreators() || []) : [];
+    const removed = new Set(st.removedCreators.map((h) => String(h).toLowerCase().replace(/^@/, "")));
+    const map = new Map();
+    base.forEach((c) => {
+      const h = String(c.handle || c.username || "").toLowerCase().replace(/^@/, "");
+      if (!h || removed.has(h)) return;
+      map.set(h, { ...c, handle: h, username: (c.username || h).replace(/^@/, ""), platform: c.platform || "instagram" });
+    });
+    st.watchlistCreators.forEach((c) => {
+      const h = String(c.handle || c.username || "").toLowerCase().replace(/^@/, "");
+      if (!h || removed.has(h)) return;
+      if (!map.has(h)) {
+        map.set(h, { ...c, handle: h, username: (c.username || h).replace(/^@/, ""), platform: c.platform || "youtube" });
+      }
+    });
+    return Array.from(map.values());
+  }
+
+  function getWorkspaceSocials() {
+    const ws = activeWorkspace();
+    const st = getStudioState();
+    const scopedOwn = typeof OL.getWorkspaceOwnSocials === "function"
+      ? (OL.getWorkspaceOwnSocials(ws) || [])
+      : (Array.isArray(window.__OWN_SOCIALS__) ? window.__OWN_SOCIALS__.filter((s) => (s.workspaceId || "aisimple") === ws.id) : []);
+    const map = new Map();
+    const keyOf = (s) => `${(s.platform || "instagram").toLowerCase()}:${String(s.handle || "").toLowerCase().replace(/^@/, "")}`;
+    [...scopedOwn, ...st.connectedSocials].forEach((s) => {
+      if (!s || !s.handle) return;
+      const k = keyOf(s);
+      const prev = map.get(k) || {};
+      map.set(k, { ...prev, ...s, platform: (s.platform || prev.platform || "instagram").toLowerCase() });
+    });
+    return Array.from(map.values());
+  }
+
+  function isAiAnalyzed(reel) {
+    const eng = (reel?.breakdown?.engine || "").toLowerCase();
+    return ["claude", "codex", "anthropic_api", "openai_api"].includes(eng);
+  }
+
+  /* ───────────────────────────── COLLECTIONS TAXONOMY ────────────────────── */
+
+  const DEFAULT_COLLECTIONS = [
+    {
+      group: "Visual Hooks",
+      tag: "Visual Hooks",
+      tone: "butter",
+      description: "What happens visually in seconds 0–3 to arrest the scroll before the viewer processes your words.",
+      items: [
+        { id: "vh-move-in-frame", name: "Move In Frame", sub: "Subject Motion", desc: "Walk into frame or lean toward lens right as line 1 lands to create kinetic momentum." },
+        { id: "vh-write-on-screen", name: "Write On Screen", sub: "Subject Motion", desc: "Write a bold claim or number on a whiteboard, glass, or tablet while delivering the hook." },
+        { id: "vh-holding-prop", name: "Holding Prop", sub: "Subject Motion", desc: "Hold a concrete physical object (phone, receipt, book, dollar bill) that anchors the hook." },
+        { id: "vh-a-vs-b-split", name: "A vs B Split", sub: "Graphic / Text Overlay", desc: "Split the screen immediately comparing the broken old way vs. the winning new way." },
+        { id: "vh-image-overlay-motion", name: "Image Overlay Motion", sub: "Graphic / Text Overlay", desc: "Pop a screenshot, chart, or post onto screen in sync with the first concrete number." },
+        { id: "vh-beat-match", name: "Beat Match Visual Switch", sub: "Pattern Interrupt", desc: "Cut camera angle, zoom, or B-roll on the stressed word of sentence 1." },
+        { id: "vh-yap-cold-open", name: "Yap Cold Open", sub: "Subject Motion", desc: "Mid-thought, zero throat-clearing direct-to-camera opener as if messaging one friend." },
+        { id: "vh-high-motion-broll", name: "High Motion Base B-Roll", sub: "Visual Selection", desc: "Fast screen recording or real-world action underneath tight voiceover pacing." },
+      ],
+    },
+    {
+      group: "Formats",
+      tag: "Formats",
+      tone: "lavender",
+      description: "Proven narrative skeletons that hold retention from second 3 through the final payoff.",
+      items: [
+        { id: "fmt-breakdown-explainer", name: "Breakdown Explainer", sub: "Authority & Teaching", desc: "Dissect a real example, system, or phenomenon step-by-step with proof." },
+        { id: "fmt-trap-mistake", name: "Common Trap / Mistake", sub: "Diagnosis", desc: "Call out a recognizable mistake viewers know they make, reveal why it fails, give the fix." },
+        { id: "fmt-comparison", name: "A vs B Comparison", sub: "Contrast", desc: "Contrast the amateur approach against the pro mechanism to create an instant curiosity gap." },
+        { id: "fmt-listicle", name: "Listicle", sub: "High-Value Compression", desc: "Pack 3–7 specific, concrete points with a named time cap." },
+        { id: "fmt-case-study", name: "Case Study", sub: "Proof-Led", desc: "Walk through a specific before → mechanism → after transformation with exact numbers." },
+        { id: "fmt-personal-learning", name: "Personal Learning / Epiphany", sub: "Character & Parable", desc: "Real incident + hard lesson + perspective shift." },
+        { id: "fmt-problem-solution", name: "Problem → Solution", sub: "Direct Utility", desc: "Name the live pain in line 1, deliver the first useful step by second 8." },
+        { id: "fmt-hot-take", name: "Yap / Hot Take", sub: "Polarization", desc: "Unfiltered contrarian stance against a named industry convention that sparks debate." },
+      ],
+    },
+    {
+      group: "Editing Styles",
+      tag: "Editing Styles",
+      tone: "sage",
+      description: "Production layouts and visual rhythm patterns that match your recording environment.",
+      items: [
+        { id: "ed-office-yap", name: "Office Room Yap", sub: "Studio / Set", desc: "Clean desk/office frame with tight jump cuts and subtle punch-in zooms on key beats." },
+        { id: "ed-screen-demo", name: "Screen Demo + Face Cam", sub: "Full Screen / Hybrid", desc: "Live tool or workflow walkthrough with circular or split talking-head overlay." },
+        { id: "ed-greenscreen", name: "Notes / Article Greenscreen", sub: "Greenscreen", desc: "Creator keyed over a real post, headline, chart, or doc pointing to specifics." },
+        { id: "ed-whiteboard", name: "Whiteboard Breakdown", sub: "Studio / Set", desc: "Hand-drawn 3-box diagram or equation built live as the explanation unfolds." },
+        { id: "ed-walk-talk", name: "Car Yap / Walk-and-Talk", sub: "In-World", desc: "Raw, unpolished candid energy that disarms ad resistance immediately." },
+        { id: "ed-faceless", name: "Faceless Visual Explainer", sub: "Faceless", desc: "Kinetic text, motion graphics, and screen captures narrated with zero dead air." },
+      ],
+    },
+    {
+      group: "Signature Series",
+      tag: "Signature Series",
+      tone: "cream",
+      description: "Repeatable show concepts that turn one-off viewers into binge-watching subscribers.",
+      items: [
+        { id: "ser-case-teardown", name: "Case Study Teardown Series", sub: "Recurring Authority", desc: "Break down one real business, funnel, or campaign every week with receipts." },
+        { id: "ser-countdown", name: "Numbered Countdown / Challenge", sub: "Episodic Stakes", desc: "'Day X of building Y' anchored to one concrete, verifiable outcome." },
+        { id: "ser-live-audit", name: "Live Roast / Free Audit", sub: "Demonstrated Care", desc: "Take real audience submissions and fix their hook, offer, or workflow live." },
+        { id: "ser-build-public", name: "Docuseries / Build in Public", sub: "Character Evolution", desc: "Follow an ongoing mission with real wins, flaws, and candid milestones." },
+      ],
+    },
+  ];
+
+  function allCollectionCards(rows) {
+    const cards = [];
+    DEFAULT_COLLECTIONS.forEach((grp) => {
+      grp.items.forEach((item) => {
+        const matched = matchCollectionVideos(item, grp.tag, rows);
+        cards.push({
+          ...item,
+          tag: grp.tag,
+          tone: grp.tone,
+          groupDesc: grp.description,
+          videos: matched,
+          count: matched.length,
+        });
+      });
+    });
+    return cards;
+  }
+
+  function matchCollectionVideos(item, tag, rows) {
+    const nm = item.name.toLowerCase();
+    const tokens = nm.split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
+    return rows.filter((r) => {
+      const bd = r.breakdown || {};
+      if (tag === "Visual Hooks") {
+        const vh = (bd.visual?.visualHook || "").toLowerCase();
+        if (vh && (vh === nm || vh.includes(nm) || nm.includes(vh))) return true;
+      }
+      if (tag === "Formats") {
+        const fc = (bd.format?.category || "").toLowerCase();
+        if (fc && (fc === nm || fc.includes(nm) || nm.includes(fc) || tokens.some((t) => fc.includes(t)))) return true;
+      }
+      if (tag === "Editing Styles") {
+        const vs = `${bd.visual?.category || ""} ${bd.visual?.subCategory || ""}`.toLowerCase();
+        if (vs && (vs.includes(nm) || tokens.filter((t) => vs.includes(t)).length >= 2)) return true;
+      }
+      if (tag === "Signature Series") {
+        const hay = `${bd.format?.category || ""} ${r.hook || ""} ${r.caption || ""}`.toLowerCase();
+        if (nm.includes("teardown") && (hay.includes("case study") || hay.includes("breakdown") || hay.includes("teardown"))) return true;
+        if (nm.includes("countdown") && /\b(day\s*\d+|challenge|30 days|7 days)\b/.test(hay)) return true;
+        if (nm.includes("audit") && /\b(audit|roast|review|fix|critique)\b/.test(hay)) return true;
+        if (nm.includes("docuseries") && /\b(build in public|journey|behind the scenes|episode|part \d+)\b/.test(hay)) return true;
+      }
+      return false;
+    });
+  }
+
+  /* ───────────────────────────── CLIENT-SIDE SEO SCORER ──────────────────── */
+
+  const POWER_WORDS = new Set([
+    "stop", "secret", "nobody", "mistake", "wrong", "never", "exact", "free", "simple",
+    "fast", "actually", "truth", "hidden", "killed", "replaced", "insane", "scientifically",
+    "proven", "framework", "system", "hours", "minutes", "days", "million", "blueprint",
+    "trap", "without", "before", "instead", "tested", "honest", "brutal", "weird", "only",
+  ]);
+
+  function computeLocalSeoScore(title, keyword, description, tags, thumbText) {
+    const t = (title || "").trim();
+    const tl = t.toLowerCase();
+    const kw = (keyword || "").trim().toLowerCase();
+    const desc = (description || "").trim();
+    const dl = desc.toLowerCase();
+    const tagList = (Array.isArray(tags) ? tags : String(tags || "").split(",")).map((x) => String(x).trim()).filter(Boolean);
+    const tt = (thumbText || "").trim();
+
+    const charLen = t.length;
+    const words = t ? t.split(/\s+/) : [];
+    const wc = words.length;
+    const hasNum = /\b\d+[\d,.%kKmMxX]*\b/.test(t);
+    const powerHits = (tl.match(/[a-z]+/g) || []).filter((w) => POWER_WORDS.has(w));
+    const hasContrast = /\b(vs\.?|instead of|without|stop|never|not|why most|actually|before you)\b/.test(tl);
+    const hasCuriosity = /(\?|here's|this one|the real reason|nobody|secret|what happened|i tested|i tried)/.test(tl);
+
+    const sparksIntrigue = Boolean(powerHits.length || hasContrast || hasCuriosity || hasNum);
+    const clearTopic = wc >= 4 && (!kw || kw.split(/\s+/).some((tok) => tok.length > 2 && tl.includes(tok)));
+    const easyToRead = wc >= 5 && wc <= 14 && !(t === t.toUpperCase() && charLen > 25);
+    const fitsMobile = charLen >= 22 && charLen <= 62;
+    const polarityEdge = hasContrast || /\b(stop|lie|trap|wrong|truth|never|kill|myth)\b/.test(tl);
+
+    let score = 38;
+    if (sparksIntrigue) score += 18;
+    if (hasNum) score += 8;
+    if (hasContrast) score += 8;
+    if (clearTopic) score += 12;
+    if (easyToRead) score += 8;
+    if (fitsMobile) score += 8;
+    else if (charLen > 75) score -= 10;
+    else if (charLen < 18) score -= 12;
+    const titleScore = Math.max(12, Math.min(99, score));
+
+    const titleChecks = [
+      { label: "Sparks intrigue", pass: sparksIntrigue, detail: sparksIntrigue ? `Curiosity/power signals detected (${powerHits.slice(0, 3).join(", ") || "contrast/number"}).` : "Add a tension word, concrete number, or contrarian hook." },
+      { label: "Clear topic", pass: clearTopic, detail: clearTopic ? "Viewer immediately understands the promised value." : "Name the concrete topic or target keyword in the first 5 words." },
+      { label: "Easy to read", pass: easyToRead, detail: easyToRead ? `${wc} words — crisp scannable phrasing.` : `${wc} words — aim for 6–12 punchy words.` },
+      { label: "Fits on mobile", pass: fitsMobile, detail: fitsMobile ? `${charLen}/60 chars — safe from mobile truncation.` : `${charLen} chars — target 35–60 characters.` },
+      { label: "Polarity & contrast", pass: polarityEdge, detail: polarityEdge ? "Creates clear old-way vs. new-way tension." : "Add contrast ('without X', 'stop doing Y') to lift CTR." },
+    ];
+
+    const tagsCharCount = tagList.reduce((acc, x) => acc + x.length + 1, 0);
+    const scoredTags = tagList.map((tag) => {
+      const l = tag.toLowerCase();
+      const tw = l.split(/\s+/).length;
+      let ts = 46;
+      if (kw && (l.includes(kw) || kw.includes(l))) ts += 22;
+      if (l.split(/\s+/).some((w) => w.length > 3 && tl.includes(w))) ts += 12;
+      if (tw >= 2 && tw <= 4) ts += 10;
+      else if (tw === 1) ts -= 10;
+      else if (tw >= 6) ts -= 14;
+      if (dl && dl.includes(l)) ts += 6;
+      return { tag, score: Math.max(14, Math.min(96, ts)) };
+    });
+
+    const kwInTitle = Boolean(kw && tl.includes(kw));
+    const kwInDesc = Boolean(kw && dl.slice(0, 180).includes(kw));
+    const kwInTags = Boolean(kw && tagList.some((x) => x.toLowerCase().includes(kw)));
+    const tripled = kwInTitle && kwInDesc && kwInTags;
+    const tagBudgetOk = tagList.length >= 8 && tagList.length <= 20 && tagsCharCount <= 500;
+    const descOk = desc.length >= 200;
+
+    const seoChecklist = [
+      { item: "Primary keyword in Title", pass: kw ? kwInTitle : Boolean(t), weight: 20 },
+      { item: "Primary keyword in first 180 chars of Description", pass: kw ? kwInDesc : descOk, weight: 20 },
+      { item: "Primary keyword in Tags", pass: kw ? kwInTags : tagList.length >= 5, weight: 15 },
+      { item: "Tripled Keyword (Title + Description + Tags)", pass: tripled, weight: 20 },
+      { item: `Tag budget optimized (${tagList.length} tags · ${tagsCharCount}/500 chars)`, pass: tagBudgetOk, weight: 15 },
+      { item: `Description depth (${desc.length} chars, target 250+)`, pass: descOk, weight: 10 },
+    ];
+    const seoScore = seoChecklist.reduce((s, c) => s + (c.pass ? c.weight : 0), 0);
+
+    const ttWords = tt ? tt.split(/\s+/).length : 0;
+    const ttRepeat = Boolean(tt && t && tl.includes(tt.toLowerCase()));
+    let thumbScore = 72;
+    const thumbnailNotes = [];
+    if (tt) {
+      if (ttWords <= 4) { thumbScore += 14; thumbnailNotes.push(`Crisp mobile legibility (${ttWords} words — ideal is 2–4 words).`); }
+      else { thumbScore -= 16; thumbnailNotes.push(`Too much text (${ttWords} words) — trim to 2–4 bold words max.`); }
+      if (ttRepeat) { thumbScore -= 12; thumbnailNotes.push("Thumbnail text repeats the title verbatim — complement the title instead."); }
+      else { thumbScore += 8; thumbnailNotes.push("Complements the title without repeating it verbatim."); }
+    } else {
+      thumbnailNotes.push("Use 2–4 high-contrast overlay words + 1 unmistakable visual focal point.");
+    }
+
+    return {
+      titleScore,
+      charCount: charLen,
+      wordCount: wc,
+      titleChecks,
+      seoScore,
+      seoChecklist,
+      scoredTags,
+      tagsCharCount,
+      thumbnailScore: Math.max(15, Math.min(98, thumbScore)),
+      thumbnailNotes,
+    };
+  }
+
+  function extractAutoTags(reel) {
+    const bd = reel.breakdown || {};
+    const raw = [
+      bd.idea?.topic,
+      bd.hook?.category,
+      bd.format?.category,
+      ...(bd.format?.tactics || []),
+      ...((reel.caption || "").match(/#[a-z0-9_]+/gi) || []).map((h) => h.slice(1)),
+    ].filter(Boolean);
+    const seen = new Set();
+    return raw.filter((t) => {
+      const k = String(t).toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    }).slice(0, 12);
+  }
+
+  /* ───────────────────────────── ANALYTICS ENGINE ────────────────────────── */
+
+  function computeDimensionMetrics(rows, dimension) {
+    const buckets = new Map();
+    const add = (label, r) => {
+      const k = (label || "Other").trim() || "Other";
+      if (!buckets.has(k)) buckets.set(k, { label: k, videos: [], sumRatio: 0, sumViews: 0 });
+      const b = buckets.get(k);
+      b.videos.push(r);
+      b.sumRatio += Number(r.ratio || 1);
+      b.sumViews += Number(r.plays || 0);
+    };
+
+    rows.forEach((r) => {
+      const bd = r.breakdown || {};
+      if (dimension === "Topics") {
+        add(bd.idea?.topic || "General Strategy", r);
+      } else if (dimension === "Hooks") {
+        add(bd.hook?.category || "Authority", r);
+      } else if (dimension === "Formats") {
+        add(bd.format?.category || "Breakdown Explainer", r);
+      } else {
+        const tactics = Array.isArray(bd.format?.tactics) && bd.format.tactics.length ? bd.format.tactics : ["Direct Framing"];
+        tactics.forEach((t) => add(t, r));
+      }
+    });
+
+    return Array.from(buckets.values())
+      .map((b) => ({
+        label: b.label,
+        count: b.videos.length,
+        avgRatio: b.videos.length ? b.sumRatio / b.videos.length : 0,
+        avgViews: b.videos.length ? b.sumViews / b.videos.length : 0,
+        videos: b.videos.sort((a, b2) => b2.ratio - a.ratio),
+      }))
+      .sort((a, b) => b.avgRatio - a.avgRatio || b.count - a.count);
+  }
+
+  /* ───────────────────────────── SHARED UI PIECES ────────────────────────── */
+
+  function renderVideoCardHtml(reel, opts = {}) {
+    const thumb = getThumbSrc(reel);
+    const plat = getPlatform(reel);
+    const eng = getEngRate(reel);
+    const ai = isAiAnalyzed(reel);
+    const age = reel.posted_ts ? relDate(reel.posted_ts) : (reel.posted_human || "—");
+    const snippet = reel.caption || reel.hook || "Untitled video";
+    return `
+      <article class="vs-video-card" data-open-video="${esc(reel.shortCode)}" tabindex="0" role="button" aria-label="Open breakdown for ${esc(snippet.slice(0, 60))}">
+        <div class="vs-thumb-wrap">
+          ${thumb
+            ? `<img src="${esc(thumb)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">`
+            : ""}
+          <div class="vs-thumb-fallback" style="${thumb ? "display:none" : "display:flex"}">
+            <span class="vs-thumb-fallback-icon">▶</span>
+            <span>@${esc(reel.creator_username)}</span>
+          </div>
+          <span class="vs-plat-pill vs-plat-${esc(plat)}">${esc(platformLabel(plat))}</span>
+          ${ai ? `<span class="vs-ai-badge">✦ AI Analyzed</span>` : ""}
+          ${reel.duration ? `<span class="vs-dur-pill">${esc(fmtDur(reel.duration))}</span>` : ""}
+          ${opts.removeBtn ? `<button type="button" class="vs-card-remove" data-remove-from-project="${esc(reel.shortCode)}" title="Remove from folder">✕</button>` : ""}
+        </div>
+        <div class="vs-card-body">
+          <div class="vs-card-caption">${esc(snippet)}</div>
+          <div class="vs-card-meta">@${esc(reel.creator_username)} · ${esc(age)}</div>
+          <div class="vs-metric-row">
+            <span class="vs-pill vs-pill-green" title="Outlier score vs channel median">${Number(reel.ratio || 1).toFixed(1)}×</span>
+            <span class="vs-pill vs-pill-blue" title="Total views">${esc(fmtNum(reel.plays))}</span>
+            <span class="vs-pill vs-pill-amber" title="Engagement rate">${esc(fmtPct(eng))}</span>
+          </div>
+        </div>
+      </article>`;
+  }
+
+  function bindVideoCardClicks(rootEl, list) {
+    const byCode = new Map(list.map((r) => [r.shortCode, r]));
+    rootEl.querySelectorAll("[data-open-video]").forEach((card) => {
+      const open = (e) => {
+        if (e.target.closest("[data-remove-from-project]")) return;
+        const sc = card.getAttribute("data-open-video");
+        const reel = byCode.get(sc);
+        if (reel) openVideoBreakdown(reel, list);
+      };
+      card.addEventListener("click", open);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          open(e);
+        }
+      });
+    });
+  }
+
+  /* ───────────────────────────── EXPORT & ADD-URL MODALS ─────────────────── */
+
+  function downloadFile(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function openExportModal(rows, filenamePrefix) {
+    const ws = activeWorkspace();
+    const slug = (filenamePrefix || ws.id || "videos").replace(/[^a-z0-9_-]+/gi, "-").toLowerCase();
+    openModal({
+      title: "Export Videos",
+      subtitle: `${rows.length} video${rows.length === 1 ? "" : "s"} ready to export from ${ws.name}`,
+      width: "480px",
+      bodyHtml: `
+        <div class="vs-export-grid">
+          <button type="button" class="vs-export-card" id="vs-dl-csv">
+            <div class="vs-export-icon">CSV</div>
+            <div>
+              <strong>Spreadsheet (.csv)</strong>
+              <div class="vs-muted-sm">Opens in Excel, Google Sheets, or Airtable with all metrics, hooks, and topics.</div>
+            </div>
+          </button>
+          <button type="button" class="vs-export-card" id="vs-dl-json">
+            <div class="vs-export-icon">JSON</div>
+            <div>
+              <strong>Full Structured Data (.json)</strong>
+              <div class="vs-muted-sm">Complete transcripts, hook formulas, formats, and breakdowns for LLM workflows.</div>
+            </div>
+          </button>
+        </div>`,
+      onMount: (modal) => {
+        modal.querySelector("#vs-dl-csv")?.addEventListener("click", () => {
+          const cols = ["shortCode", "platform", "creator_username", "ratio", "plays", "likes", "comments", "engagement_pct", "topic", "hook_category", "format_category", "hook", "caption", "url"];
+          const csvCell = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""').replace(/\r?\n/g, " ")}"`;
+          const lines = [cols.join(",")];
+          rows.forEach((r) => {
+            lines.push([
+              r.shortCode, r.platform, r.creator_username, Number(r.ratio || 0).toFixed(2),
+              r.plays, r.likes, r.comments, getEngRate(r).toFixed(2),
+              r.breakdown?.idea?.topic || "", r.breakdown?.hook?.category || "",
+              r.breakdown?.format?.category || "", r.hook || "", r.caption || "", r.url || "",
+            ].map(csvCell).join(","));
+          });
+          downloadFile(`${slug}-${new Date().toISOString().slice(0, 10)}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
+          toast(`Exported ${rows.length} videos as CSV`, "success");
+          closeModal();
+        });
+        modal.querySelector("#vs-dl-json")?.addEventListener("click", () => {
+          downloadFile(`${slug}-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(rows, null, 2), "application/json;charset=utf-8");
+          toast(`Exported ${rows.length} videos as JSON`, "success");
+          closeModal();
+        });
+      },
+    });
+  }
+
+  function openAddVideoUrlModal(onAdded) {
+    const ws = activeWorkspace();
+    openModal({
+      title: "Add a Video URL",
+      subtitle: `Analyze an Instagram, TikTok, YouTube, or Facebook video and save it to ${ws.name}`,
+      width: "560px",
+      bodyHtml: `
+        <form id="vs-add-url-form" class="vs-form">
+          <label class="vs-field">
+            <span>Video URL</span>
+            <input type="url" id="vs-url-input" required placeholder="https://www.instagram.com/reel/... or https://www.youtube.com/shorts/..." />
+          </label>
+          <div class="vs-form-row-2">
+            <label class="vs-field">
+              <span>Creator Handle (optional)</span>
+              <input type="text" id="vs-url-handle" placeholder="@creator" />
+            </label>
+            <label class="vs-field">
+              <span>AI Deep Breakdown</span>
+              <select id="vs-url-provider">
+                <option value="">Fast Metadata + Instant Breakdown</option>
+                <option value="claude">Run Claude Deep Breakdown</option>
+                <option value="codex">Run Codex Deep Breakdown</option>
+              </select>
+            </label>
+          </div>
+          <label class="vs-field">
+            <span>Transcript Override (optional — leave blank to auto-fetch)</span>
+            <textarea id="vs-url-transcript" rows="4" placeholder="Paste spoken transcript if the video has no captions..."></textarea>
+          </label>
+          <div id="vs-url-status" class="vs-muted-sm"></div>
+          <div class="vs-modal-actions">
+            <button type="button" class="vs-btn vs-btn-ghost" data-vs-cancel>Cancel</button>
+            <button type="submit" class="vs-btn vs-btn-primary" id="vs-url-submit">Analyze &amp; Add Video</button>
+          </div>
+        </form>`,
+      onMount: (modal) => {
+        modal.querySelector("[data-vs-cancel]")?.addEventListener("click", closeModal);
+        modal.querySelector("#vs-add-url-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const url = modal.querySelector("#vs-url-input").value.trim();
+          const handle = modal.querySelector("#vs-url-handle").value.trim().replace(/^@/, "");
+          const provider = modal.querySelector("#vs-url-provider").value;
+          const transcript = modal.querySelector("#vs-url-transcript").value.trim();
+          const btn = modal.querySelector("#vs-url-submit");
+          const status = modal.querySelector("#vs-url-status");
+          btn.disabled = true;
+          btn.textContent = "Fetching & analyzing…";
+          status.textContent = "Pulling live metadata and captions…";
+          try {
+            const res = await apiPost("/api/videos/analyze", {
+              url,
+              workspace: ws.id,
+              tag: handle,
+              transcript,
+              autoFetch: true,
+              provider,
+              workspaceProfile: ws,
+            });
+            const v = res.video || {
+              shortCode: "vid_" + Date.now(),
+              url,
+              creator_username: handle || "custom",
+              caption: url,
+              transcript,
+              plays: 0,
+              ratio: 1,
+            };
+            const st = getStudioState();
+            const norm = normalizeRow(v, st.breakdownOverrides);
+            if (typeof OL.addSingleVideo === "function") OL.addSingleVideo(norm);
+            updateStudioState({ addedVideos: [norm, ...st.addedVideos.filter((x) => x.shortCode !== norm.shortCode)] });
+            toast("Video added to workspace library", "success");
+            closeModal();
+            if (typeof onAdded === "function") onAdded(norm);
+            else if (typeof OL.renderCurrentRoute === "function") OL.renderCurrentRoute();
+          } catch (err) {
+            status.innerHTML = `<span class="vs-err">${esc(err.message || "Could not analyze URL. Is the local server running on :4747?")}</span>`;
+            btn.disabled = false;
+            btn.textContent = "Analyze & Add Video";
+          }
+        });
+      },
+    });
+  }
+
+  function openSaveToProjectModal(reel) {
+    const st = getStudioState();
+    const renderBody = (projects) => `
+      <div class="vs-stack-sm">
+        ${projects.length ? `
+          <div class="vs-proj-pick-list">
+            ${projects.map((p) => {
+              const has = (p.videoIds || []).includes(reel.shortCode);
+              return `
+                <button type="button" class="vs-proj-pick-row ${has ? "is-saved" : ""}" data-toggle-proj="${esc(p.id)}">
+                  <div>
+                    <strong>${esc(p.name)}</strong>
+                    <div class="vs-muted-sm">${(p.videoIds || []).length} video${(p.videoIds || []).length === 1 ? "" : "s"}</div>
+                  </div>
+                  <span class="vs-pill ${has ? "vs-pill-green" : "vs-pill-neutral"}">${has ? "✓ Saved" : "+ Add"}</span>
+                </button>`;
+            }).join("")}
+          </div>
+        ` : `<div class="vs-empty-inline">No project folders in this workspace yet. Create your first one below.</div>`}
+        <form id="vs-quick-proj-form" class="vs-inline-form">
+          <input type="text" id="vs-quick-proj-name" placeholder="New project folder name (e.g. Q2 Hook Swipes)…" required />
+          <button type="submit" class="vs-btn vs-btn-primary">Create &amp; Save</button>
+        </form>
+      </div>`;
+
+    openModal({
+      title: "Save video to project",
+      subtitle: `@${reel.creator_username} · ${(reel.caption || reel.hook || "").slice(0, 72)}`,
+      width: "480px",
+      bodyHtml: renderBody(st.projects),
+      onMount: (modal) => {
+        const bind = () => {
+          modal.querySelectorAll("[data-toggle-proj]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const pid = btn.getAttribute("data-toggle-proj");
+              const cur = getStudioState();
+              const next = cur.projects.map((p) => {
+                if (p.id !== pid) return p;
+                const set = new Set(p.videoIds || []);
+                if (set.has(reel.shortCode)) set.delete(reel.shortCode);
+                else set.add(reel.shortCode);
+                return { ...p, videoIds: Array.from(set), updatedAt: new Date().toISOString() };
+              });
+              updateStudioState({ projects: next });
+              const body = modal.querySelector(".vs-modal-body") || modal;
+              if (body.classList.contains("vs-modal-body")) {
+                body.innerHTML = renderBody(next);
+                bind();
+              } else {
+                openSaveToProjectModal(reel);
+              }
+              toast("Updated project folder", "success");
+            });
+          });
+          modal.querySelector("#vs-quick-proj-form")?.addEventListener("submit", (e) => {
+            e.preventDefault();
+            const name = modal.querySelector("#vs-quick-proj-name").value.trim();
+            if (!name) return;
+            const cur = getStudioState();
+            const proj = {
+              id: "proj_" + Date.now(),
+              name,
+              notes: "",
+              videoIds: [reel.shortCode],
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            };
+            updateStudioState({ projects: [proj, ...cur.projects] });
+            toast(`Saved to "${name}"`, "success");
+            closeModal();
+          });
+        };
+        bind();
+      },
+    });
+  }
+
+  /* ───────────────────────────── BREAKDOWN STUDIO OVERLAY ────────────────── */
+
+  let pendingScriptSeed = null;
+  let breakdownKeyHandler = null;
+
+  function buildMarkdownBreakdown(reel) {
+    const bd = reel.breakdown || {};
+    const beats = (bd.beats || []).map((b) => `- **${b.label || "Beat"} (${b.time || "—"}):** ${b.text || ""}`).join("\n");
+    const ev = (bd.idea?.supportingEvidence || []).map((x) => `- ${x}`).join("\n");
+    return [
+      `# Video Breakdown — @${reel.creator_username}`,
+      `**URL:** ${reel.url || "N/A"}`,
+      `**Platform:** ${platformLabel(getPlatform(reel))} | **Outlier:** ${Number(reel.ratio || 1).toFixed(1)}× | **Views:** ${fmtNum(reel.plays)} | **Engagement:** ${fmtPct(getEngRate(reel))}`,
+      ``,
+      `## Executive Summary`,
+      sanitizeLabel(bd.summary || ""),
+      ``,
+      `## Idea Analysis`,
+      `- **Topic:** ${sanitizeLabel(bd.idea?.topic || "")}`,
+      `- **Idea Seed:** ${sanitizeLabel(bd.idea?.ideaSeed || "")}`,
+      `- **Unique Angle:** ${sanitizeLabel(bd.idea?.uniqueAngle || "")}`,
+      `- **Common Belief:** ${sanitizeLabel(bd.idea?.commonBelief || "")}`,
+      `- **Contrarian Reality:** ${sanitizeLabel(bd.idea?.contrarianReality || "")}`,
+      ev ? `\n**Supporting Evidence:**\n${ev}` : "",
+      ``,
+      `## Hook Architecture`,
+      `- **Category:** ${sanitizeLabel(bd.hook?.category || "")}`,
+      `- **Formula:** ${sanitizeLabel(bd.hook?.formula || "")}`,
+      `- **Spoken Hook:** "${bd.hook?.spokenHook || reel.hook || ""}"`,
+      `- **Alignment Analysis:** ${sanitizeLabel(bd.hook?.analysis || "")}`,
+      ``,
+      `## Storytelling Format`,
+      `- **Format:** ${sanitizeLabel(bd.format?.category || "")}`,
+      `- **Description:** ${sanitizeLabel(bd.format?.description || "")}`,
+      `- **Craft Tactics:** ${(bd.format?.tactics || []).join(", ")}`,
+      ``,
+      `## Visual Layout`,
+      `- **Category:** ${sanitizeLabel(bd.visual?.category || "")} (${sanitizeLabel(bd.visual?.subCategory || "")})`,
+      `- **Visual Hook:** ${sanitizeLabel(bd.visual?.visualHook || "")}`,
+      `- **Pacing Note:** ${sanitizeLabel(bd.visual?.pacingNote || "")}`,
+      ``,
+      `## Transcript`,
+      reel.transcript || "(No transcript available)",
+      beats ? `\n### Beat-by-Beat\n${beats}` : "",
+    ].filter(Boolean).join("\n");
+  }
+
+  function openVideoBreakdown(reelInput, listContext) {
+    const allRows = Array.isArray(listContext) && listContext.length ? listContext : getWorkspaceRows();
+    const stInit = getStudioState();
+    const resolved = typeof reelInput === "string"
+      ? (allRows.find((r) => r.shortCode === reelInput) || { shortCode: reelInput })
+      : reelInput;
+    if (!resolved) return;
+    let current = normalizeRow(resolved, stInit.breakdownOverrides);
+    let idx = allRows.findIndex((r) => r.shortCode === current.shortCode);
+    if (idx < 0) idx = 0;
+
+    let activeTab = "transcript";
+    let transcriptMode = "paragraph";
+    let liveSeoData = null;
+
+    const cleanupKeys = () => {
+      if (breakdownKeyHandler) {
+        document.removeEventListener("keydown", breakdownKeyHandler);
+        breakdownKeyHandler = null;
+      }
+    };
+
+    const renderOverlay = () => {
+      cleanupKeys();
+      const existing = document.getElementById("vs-breakdown-overlay");
+      if (existing) existing.remove();
+
+      const st = getStudioState();
+      current = normalizeRow(current, st.breakdownOverrides);
+      const bd = current.breakdown || {};
+      const isShort = st.shortlistedIds.includes(current.shortCode);
+      const thumb = getThumbSrc(current);
+      const eng = getEngRate(current);
+      const age = current.posted_ts ? relDate(current.posted_ts) : (current.posted_human || "—");
+      const autoTags = extractAutoTags(current);
+      const seoEval = liveSeoData || computeLocalSeoScore(current.hook || current.caption, bd.idea?.topic || "", current.caption || "", autoTags, (bd.hook?.spokenHook || "").split(/\s+/).slice(0, 4).join(" "));
+
+      const overlay = document.createElement("div");
+      overlay.id = "vs-breakdown-overlay";
+      overlay.className = "vs-bd-backdrop";
+      overlay.innerHTML = `
+        <div class="vs-bd-shell" role="dialog" aria-modal="true" aria-label="Video Breakdown Studio">
+          <header class="vs-bd-header">
+            <div class="vs-bd-title-wrap">
+              <span class="vs-plat-pill vs-plat-${esc(getPlatform(current))}">${esc(platformLabel(getPlatform(current)))}</span>
+              ${isAiAnalyzed(current) ? `<span class="vs-pill vs-pill-yellow">✦ AI Analyzed</span>` : ""}
+              <h2 class="vs-bd-title">${esc((current.caption || current.hook || "Video Breakdown").slice(0, 110))}</h2>
+            </div>
+            <div class="vs-bd-nav">
+              <button type="button" class="vs-icon-btn" id="vs-bd-prev" ${allRows.length <= 1 ? "disabled" : ""} title="Previous video (←)">←</button>
+              <span class="vs-muted-sm">${idx + 1} / ${Math.max(1, allRows.length)}</span>
+              <button type="button" class="vs-icon-btn" id="vs-bd-next" ${allRows.length <= 1 ? "disabled" : ""} title="Next video (→)">→</button>
+              <button type="button" class="vs-icon-btn" id="vs-bd-close" title="Close (Esc)">✕</button>
+            </div>
+          </header>
+
+          <div class="vs-bd-grid">
+            <aside class="vs-bd-left">
+              <div class="vs-bd-media">
+                ${current.hasClip
+                  ? `<video controls playsinline preload="metadata" poster="${esc(thumb)}" src="clips/${esc(current.shortCode)}.mp4"></video>`
+                  : thumb
+                    ? `<img src="${esc(thumb)}" alt="" />`
+                    : `<div class="vs-thumb-fallback" style="display:flex"><span class="vs-thumb-fallback-icon">▶</span><span>@${esc(current.creator_username)}</span></div>`
+                }
+              </div>
+
+              <div class="vs-bd-creator-row">
+                <div>
+                  <strong>@${esc(current.creator_username)}</strong>
+                  <div class="vs-muted-sm">${esc(age)}${current.duration ? ` · ${esc(fmtDur(current.duration))}` : ""}</div>
+                </div>
+                ${current.url ? `<a href="${esc(current.url)}" target="_blank" rel="noopener noreferrer" class="vs-link-sm">Source ↗</a>` : ""}
+              </div>
+
+              <div class="vs-metric-row">
+                <span class="vs-pill vs-pill-green">${Number(current.ratio || 1).toFixed(1)}× outlier</span>
+                <span class="vs-pill vs-pill-blue">${esc(fmtNum(current.plays))} views</span>
+                <span class="vs-pill vs-pill-amber">${esc(fmtPct(eng))} eng</span>
+              </div>
+
+              <div class="vs-bd-actions">
+                <button type="button" class="vs-action-btn vs-action-primary" id="vs-act-script">
+                  <span>✦ Create Script</span><kbd>C</kbd>
+                </button>
+                <button type="button" class="vs-action-btn ${isShort ? "is-active" : ""}" id="vs-act-shortlist">
+                  <span>${isShort ? "★ Shortlisted Idea" : "☆ Shortlist Idea"}</span><kbd>S</kbd>
+                </button>
+                <button type="button" class="vs-action-btn" id="vs-act-project">
+                  <span>📁 Add to Project</span><kbd>A</kbd>
+                </button>
+                <button type="button" class="vs-action-btn" id="vs-act-hook">
+                  <span>🪝 Save Swipe Hook</span><kbd>H</kbd>
+                </button>
+                <button type="button" class="vs-action-btn" id="vs-act-export">
+                  <span>📋 Export for LLM</span><kbd>E</kbd>
+                </button>
+                <button type="button" class="vs-action-btn vs-action-ai" id="vs-act-ai">
+                  <span>⚡ Run Deep AI Breakdown</span>
+                </button>
+                <button type="button" class="vs-action-btn" id="vs-act-open" ${current.url ? "" : "disabled"}>
+                  <span>↗ Open Original</span><kbd>O</kbd>
+                </button>
+              </div>
+            </aside>
+
+            <section class="vs-bd-right">
+              <div class="vs-summary-card">
+                <div class="vs-eyebrow">Executive Summary</div>
+                <p>${esc(sanitizeLabel(bd.summary || "No summary generated yet."))}</p>
+              </div>
+
+              <div class="vs-tabs" role="tablist">
+                ${[
+                  ["transcript", "Transcript"],
+                  ["idea", "Idea Analysis"],
+                  ["hook", "Hook"],
+                  ["format", "Storytelling Format"],
+                  ["visual", "Visual Layout"],
+                  ["seo", "SEO & Title Score"],
+                ].map(([k, lbl]) => `
+                  <button type="button" role="tab" class="vs-tab ${activeTab === k ? "active" : ""}" data-bd-tab="${k}" aria-selected="${activeTab === k}">${lbl}</button>
+                `).join("")}
+              </div>
+
+              <div class="vs-bd-tab-body" id="vs-bd-tab-body">
+                ${renderBreakdownTabContent(activeTab, current, bd, transcriptMode, seoEval, autoTags)}
+              </div>
+            </section>
+          </div>
+        </div>`;
+
+      const close = () => {
+        cleanupKeys();
+        overlay.remove();
+      };
+
+      const stepVideo = (delta) => {
+        if (allRows.length <= 1) return;
+        idx = (idx + delta + allRows.length) % allRows.length;
+        current = allRows[idx];
+        liveSeoData = null;
+        renderOverlay();
+      };
+
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) close();
+      });
+      overlay.querySelector("#vs-bd-close").addEventListener("click", close);
+      overlay.querySelector("#vs-bd-prev").addEventListener("click", () => stepVideo(-1));
+      overlay.querySelector("#vs-bd-next").addEventListener("click", () => stepVideo(1));
+
+      /* 7 Action Handlers */
+      const doCreateScript = () => {
+        pendingScriptSeed = {
+          topic: bd.idea?.ideaSeed || current.hook || current.caption || "",
+          sourceReel: current,
+          hook: bd.hook?.spokenHook || current.hook || "",
+        };
+        close();
+        navigate("scripts/new");
+      };
+
+      const doShortlist = () => {
+        const cur = getStudioState();
+        const set = new Set(cur.shortlistedIds);
+        const disc = new Set(cur.discardedIds);
+        if (set.has(current.shortCode)) {
+          set.delete(current.shortCode);
+          toast("Removed from Shortlist");
+        } else {
+          set.add(current.shortCode);
+          disc.delete(current.shortCode);
+          toast("Added to Idea Shortlist", "success");
+        }
+        updateStudioState({ shortlistedIds: Array.from(set), discardedIds: Array.from(disc) });
+        renderOverlay();
+      };
+
+      const doAddProject = () => openSaveToProjectModal(current);
+
+      const doSaveHook = () => {
+        const cur = getStudioState();
+        const formula = sanitizeLabel(bd.hook?.formula || current.hook || "");
+        const item = {
+          id: "sh_" + Date.now(),
+          shortCode: current.shortCode,
+          category: sanitizeLabel(bd.hook?.category || "Authority"),
+          formula,
+          spokenHook: bd.hook?.spokenHook || current.hook || "",
+          creator: current.creator_username,
+          ratio: current.ratio,
+          plays: current.plays,
+          savedAt: new Date().toISOString(),
+        };
+        const exists = cur.swipeHooks.some((h) => h.shortCode === current.shortCode && h.formula === formula);
+        if (!exists) {
+          updateStudioState({ swipeHooks: [item, ...cur.swipeHooks] });
+          toast("Saved hook formula to Swipe Hook Vault", "success");
+        } else {
+          toast("Already saved in Swipe Hook Vault");
+        }
+      };
+
+      const doExportLlm = () => copyText(buildMarkdownBreakdown(current), "Full Markdown breakdown copied for LLM");
+
+      const doDeepAi = async () => {
+        const btn = overlay.querySelector("#vs-act-ai");
+        btn.disabled = true;
+        btn.innerHTML = `<span>⏳ Running Deep AI Breakdown…</span>`;
+        try {
+          const ws = activeWorkspace();
+          const res = await apiPost("/api/ai/breakdown", {
+            shortCode: current.shortCode,
+            provider: "auto",
+            workspaceProfile: ws,
+            reel: current,
+          });
+          if (res && res.breakdown) {
+            const cur = getStudioState();
+            updateStudioState({
+              breakdownOverrides: { ...cur.breakdownOverrides, [current.shortCode]: res.breakdown },
+            });
+            current = { ...current, breakdown: res.breakdown };
+            toast(`Deep AI breakdown complete (${res.breakdown.engine || "AI"})`, "success");
+            renderOverlay();
+          } else {
+            throw new Error("No breakdown returned");
+          }
+        } catch (err) {
+          toast(err.message || "AI breakdown failed — check local server", "error");
+          btn.disabled = false;
+          btn.innerHTML = `<span>⚡ Run Deep AI Breakdown</span>`;
+        }
+      };
+
+      const doOpenOriginal = () => {
+        if (current.url) window.open(current.url, "_blank", "noopener,noreferrer");
+      };
+
+      overlay.querySelector("#vs-act-script").addEventListener("click", doCreateScript);
+      overlay.querySelector("#vs-act-shortlist").addEventListener("click", doShortlist);
+      overlay.querySelector("#vs-act-project").addEventListener("click", doAddProject);
+      overlay.querySelector("#vs-act-hook").addEventListener("click", doSaveHook);
+      overlay.querySelector("#vs-act-export").addEventListener("click", doExportLlm);
+      overlay.querySelector("#vs-act-ai").addEventListener("click", doDeepAi);
+      overlay.querySelector("#vs-act-open").addEventListener("click", doOpenOriginal);
+
+      /* Tab Switching */
+      overlay.querySelectorAll("[data-bd-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          activeTab = btn.getAttribute("data-bd-tab");
+          renderOverlay();
+        });
+      });
+
+      /* Tab-internal interactions */
+      overlay.querySelectorAll("[data-tr-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          transcriptMode = btn.getAttribute("data-tr-mode");
+          renderOverlay();
+        });
+      });
+      overlay.querySelector("#vs-copy-transcript")?.addEventListener("click", () => {
+        copyText(current.transcript || current.caption || "", "Transcript copied");
+      });
+      overlay.querySelector("#vs-bd-live-seo")?.addEventListener("click", async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true;
+        b.textContent = "Scoring…";
+        try {
+          const res = await apiPost("/api/seo/score", {
+            title: current.hook || current.caption || "",
+            keyword: bd.idea?.topic || "",
+            description: current.caption || "",
+            tags: autoTags,
+            thumbnailText: (bd.hook?.spokenHook || "").split(/\s+/).slice(0, 4).join(" "),
+          });
+          liveSeoData = res;
+          toast("Live SEO score updated", "success");
+          renderOverlay();
+        } catch (err) {
+          toast(err.message || "Live SEO scoring unavailable offline", "error");
+          b.disabled = false;
+          b.textContent = "Refresh Live Score";
+        }
+      });
+
+      /* Keyboard shortcuts */
+      breakdownKeyHandler = (e) => {
+        const tag = (e.target && e.target.tagName) || "";
+        if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+        if (document.getElementById("vs-fallback-modal")) return;
+        if (e.key === "Escape") { e.preventDefault(); close(); }
+        else if (e.key === "ArrowLeft") { e.preventDefault(); stepVideo(-1); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); stepVideo(1); }
+        else if (e.key.toLowerCase() === "c") { e.preventDefault(); doCreateScript(); }
+        else if (e.key.toLowerCase() === "s") { e.preventDefault(); doShortlist(); }
+        else if (e.key.toLowerCase() === "a") { e.preventDefault(); doAddProject(); }
+        else if (e.key.toLowerCase() === "h") { e.preventDefault(); doSaveHook(); }
+        else if (e.key.toLowerCase() === "e") { e.preventDefault(); doExportLlm(); }
+        else if (e.key.toLowerCase() === "o") { e.preventDefault(); doOpenOriginal(); }
+      };
+      document.addEventListener("keydown", breakdownKeyHandler);
+
+      document.body.appendChild(overlay);
+    };
+
+    renderOverlay();
+  }
+
+  function renderBreakdownTabContent(tab, reel, bd, transcriptMode, seoEval, autoTags) {
+    if (tab === "transcript") {
+      const tr = (reel.transcript || "").trim();
+      const words = tr ? tr.split(/\s+/).filter(Boolean).length : 0;
+      const beats = Array.isArray(bd.beats) && bd.beats.length ? bd.beats : [];
+      return `
+        <div class="vs-card-box">
+          <div class="vs-row-between vs-mb-12">
+            <div class="vs-row-gap">
+              <span class="vs-pill vs-pill-neutral">${words} words</span>
+              <div class="vs-seg">
+                <button type="button" class="${transcriptMode === "paragraph" ? "active" : ""}" data-tr-mode="paragraph">Paragraph View</button>
+                <button type="button" class="${transcriptMode === "beats" ? "active" : ""}" data-tr-mode="beats">Beat-by-Beat View</button>
+              </div>
+            </div>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-copy-transcript">Copy Transcript</button>
+          </div>
+          ${transcriptMode === "beats" && beats.length
+            ? `<div class="vs-beats-list">
+                ${beats.map((b) => `
+                  <div class="vs-beat-item">
+                    <div class="vs-beat-head">
+                      <strong>${esc(sanitizeLabel(b.label || "Beat"))}</strong>
+                      <span class="vs-mono-chip">${esc(b.time || "—")}</span>
+                    </div>
+                    <p>${esc(b.text || "")}</p>
+                  </div>`).join("")}
+              </div>`
+            : `<div class="vs-transcript-text">${tr ? esc(tr) : `<span class="vs-muted-sm">No spoken transcript captured yet for this video.</span>`}</div>`
+          }
+        </div>
+        <div class="vs-card-box vs-mt-12">
+          <div class="vs-eyebrow">Original Caption</div>
+          <p class="vs-pre-wrap">${esc(reel.caption || "No caption available.")}</p>
+        </div>`;
+    }
+
+    if (tab === "idea") {
+      const idea = bd.idea || {};
+      const evidence = Array.isArray(idea.supportingEvidence) ? idea.supportingEvidence : [];
+      return `
+        <div class="vs-detail-grid">
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Topic</div>
+            <div class="vs-val-lg">${esc(sanitizeLabel(idea.topic || "General"))}</div>
+          </div>
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Idea Seed</div>
+            <p>${esc(sanitizeLabel(idea.ideaSeed || reel.hook || ""))}</p>
+          </div>
+          <div class="vs-card-box vs-span-2">
+            <div class="vs-eyebrow">Unique Angle</div>
+            <p>${esc(sanitizeLabel(idea.uniqueAngle || ""))}</p>
+          </div>
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Common Belief to Challenge</div>
+            <p>${esc(sanitizeLabel(idea.commonBelief || ""))}</p>
+          </div>
+          <div class="vs-card-box vs-tint-sage">
+            <div class="vs-eyebrow">Contrarian Reality</div>
+            <p>${esc(sanitizeLabel(idea.contrarianReality || ""))}</p>
+          </div>
+          <div class="vs-card-box vs-span-2">
+            <div class="vs-eyebrow">Supporting Evidence</div>
+            ${evidence.length
+              ? `<ul class="vs-bullet-list">${evidence.map((e) => `<li>${esc(sanitizeLabel(e))}</li>`).join("")}</ul>`
+              : `<p class="vs-muted-sm">Run Deep AI Breakdown to extract specific proof points.</p>`}
+          </div>
+        </div>`;
+    }
+
+    if (tab === "hook") {
+      const hk = bd.hook || {};
+      return `
+        <div class="vs-stack-md">
+          <div class="vs-card-box">
+            <div class="vs-row-between">
+              <div>
+                <div class="vs-eyebrow">Hook Category</div>
+                <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(hk.category || "Authority"))}</span>
+              </div>
+            </div>
+            <div class="vs-eyebrow vs-mt-14">Reusable Mad-Lib Formula</div>
+            <div class="vs-formula-box">${esc(sanitizeLabel(hk.formula || reel.hook || ""))}</div>
+          </div>
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Spoken Hook</div>
+            <blockquote class="vs-quote">"${esc(hk.spokenHook || reel.hook || "")}"</blockquote>
+          </div>
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Spoken · Visual · Text Alignment Analysis</div>
+            <p>${esc(sanitizeLabel(hk.analysis || ""))}</p>
+          </div>
+        </div>`;
+    }
+
+    if (tab === "format") {
+      const fmt = bd.format || {};
+      const tactics = Array.isArray(fmt.tactics) ? fmt.tactics : [];
+      return `
+        <div class="vs-stack-md">
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Storytelling Format Category</div>
+            <div class="vs-val-lg">${esc(sanitizeLabel(fmt.category || "Breakdown Explainer"))}</div>
+            <p class="vs-mt-8">${esc(sanitizeLabel(fmt.description || ""))}</p>
+          </div>
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Why It Works</div>
+            <p>${esc(sanitizeLabel(fmt.analysis || ""))}</p>
+            ${tactics.length ? `
+              <div class="vs-eyebrow vs-mt-14">Craft Tactics</div>
+              <div class="vs-chip-row">
+                ${tactics.map((t) => `<span class="vs-pill vs-pill-neutral">${esc(sanitizeLabel(t))}</span>`).join("")}
+              </div>` : ""}
+          </div>
+        </div>`;
+    }
+
+    if (tab === "visual") {
+      const vis = bd.visual || {};
+      return `
+        <div class="vs-detail-grid">
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Visual Layout Category</div>
+            <div class="vs-val-lg">${esc(sanitizeLabel(vis.category || "Studio Set"))}</div>
+          </div>
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Sub-Category</div>
+            <div class="vs-val-lg">${esc(sanitizeLabel(vis.subCategory || "Direct to Camera"))}</div>
+          </div>
+          <div class="vs-card-box vs-span-2">
+            <div class="vs-eyebrow">Visual Hook Trigger</div>
+            <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(vis.visualHook || "Move In Frame"))}</span>
+            <div class="vs-eyebrow vs-mt-14">Pacing &amp; Shot Notes</div>
+            <p>${esc(sanitizeLabel(vis.pacingNote || ""))}</p>
+          </div>
+        </div>`;
+    }
+
+    /* SEO & Title Score */
+    const score = Number(seoEval.titleScore || 0);
+    const tone = score >= 75 ? "vs-score-high" : score >= 55 ? "vs-score-mid" : "vs-score-low";
+    return `
+      <div class="vs-stack-md">
+        <div class="vs-card-box vs-row-between">
+          <div>
+            <div class="vs-eyebrow">Title &amp; Packaging Score</div>
+            <div class="vs-row-gap vs-mt-4">
+              <span class="vs-score-badge ${tone}">${score} / 100</span>
+              <span class="vs-muted-sm">${seoEval.charCount || 0} chars · ${seoEval.wordCount || 0} words</span>
+            </div>
+          </div>
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-bd-live-seo">Refresh Live Score</button>
+        </div>
+        <div class="vs-card-box">
+          <div class="vs-eyebrow">Packaging Checks</div>
+          <div class="vs-check-list">
+            ${(seoEval.titleChecks || []).map((c) => `
+              <div class="vs-check-row">
+                <span class="vs-check-dot ${c.pass ? "pass" : "fail"}">${c.pass ? "✓" : "!"}</span>
+                <div>
+                  <strong>${esc(sanitizeLabel(c.label))}</strong>
+                  <div class="vs-muted-sm">${esc(sanitizeLabel(c.detail))}</div>
+                </div>
+              </div>`).join("")}
+          </div>
+        </div>
+        <div class="vs-card-box">
+          <div class="vs-eyebrow">Extracted Keywords &amp; Tags</div>
+          <div class="vs-chip-row">
+            ${(seoEval.scoredTags || autoTags.map((t) => ({ tag: t, score: 68 }))).map((t) => `
+              <span class="vs-tag-pill">${esc(t.tag)} <strong>${t.score}</strong></span>
+            `).join("")}
+          </div>
+        </div>
+        <div class="vs-card-box">
+          <div class="vs-eyebrow">Thumbnail Glanceability</div>
+          <div class="vs-muted-sm vs-mb-6">Score: <strong>${seoEval.thumbnailScore || 75}/100</strong></div>
+          <ul class="vs-bullet-list">
+            ${(seoEval.thumbnailNotes || []).map((n) => `<li>${esc(sanitizeLabel(n))}</li>`).join("")}
+          </ul>
+        </div>
+      </div>`;
+  }
+
+  OL.openVideoBreakdown = openVideoBreakdown;
+  OL.openAddVideoModal = openAddVideoUrlModal;
+
+  /* ───────────────────────────── 1. DASHBOARD ────────────────────────────── */
+
+  const dashState = { channel: "all", range: "all", auditDim: "Topics" };
+
+  function renderDashboard(container) {
+    const ws = activeWorkspace();
+    setBreadcrumb([{ label: "Dashboard", route: "dashboard" }]);
+    const allRows = getWorkspaceRows();
+    const creators = getWorkspaceCreators();
+    const socials = getWorkspaceSocials();
+
+    if (!allRows.length) {
+      container.innerHTML = `
+        <div class="vs-page">
+          <header class="vs-page-head">
+            <div>
+              <h1 class="vs-h1">Welcome back, ${esc(ws.name)}</h1>
+              <p class="vs-sub">Your isolated Video Studio is ready. Pull real creator data or connect your own channels to begin.</p>
+            </div>
+          </header>
+          <section class="vs-empty-hero">
+            <div class="vs-empty-badge">Fresh Workspace · 0 Tracked Videos</div>
+            <h2>Start building your outlier library</h2>
+            <p>Every metric, hook formula, and content audit in ${esc(ws.name)} is calculated exclusively from real videos tracked inside this workspace.</p>
+            <div class="vs-cta-grid-3">
+              <button type="button" class="vs-cta-card" id="vs-empty-channels">
+                <div class="vs-cta-ico">🔍</div>
+                <strong>Discover &amp; Track Channels</strong>
+                <span>Search YouTube, TikTok, Instagram, or Facebook creators to populate your outlier feed.</span>
+              </button>
+              <button type="button" class="vs-cta-card" id="vs-empty-socials">
+                <div class="vs-cta-ico">📡</div>
+                <strong>Connect My Socials</strong>
+                <span>Link your own accounts for live verified follower counts, median views, and performance sync.</span>
+              </button>
+              <button type="button" class="vs-cta-card" id="vs-empty-url">
+                <div class="vs-cta-ico">🔗</div>
+                <strong>Add a Video URL</strong>
+                <span>Paste any single Reel, Short, or TikTok URL for an instant transcript and 6-tab breakdown.</span>
+              </button>
+            </div>
+          </section>
+        </div>`;
+      container.querySelector("#vs-empty-channels")?.addEventListener("click", () => navigate("channels"));
+      container.querySelector("#vs-empty-socials")?.addEventListener("click", () => navigate("socials"));
+      container.querySelector("#vs-empty-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderDashboard(container)));
+      return;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const filtered = allRows.filter((r) => {
+      if (dashState.channel !== "all" && r.creator_handle.toLowerCase() !== dashState.channel.toLowerCase()) return false;
+      if (dashState.range === "7d" && r.posted_ts && (nowSec - r.posted_ts) > 7 * 86400) return false;
+      if (dashState.range === "30d" && r.posted_ts && (nowSec - r.posted_ts) > 30 * 86400) return false;
+      return true;
+    });
+
+    const outliersCount = filtered.filter((r) => Number(r.ratio || 0) >= 2).length;
+    const totalViews = filtered.reduce((acc, r) => acc + Number(r.plays || 0), 0);
+    const top8 = [...filtered].sort((a, b) => b.ratio - a.ratio || b.plays - a.plays).slice(0, 8);
+    const auditBars = computeDimensionMetrics(filtered, dashState.auditDim).slice(0, 5);
+    const maxBar = Math.max(1, ...auditBars.map((b) => b.avgRatio));
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Welcome back · ${esc(ws.name)}</h1>
+            <p class="vs-sub">Live performance snapshot across ${filtered.length} tracked videos in this workspace.</p>
+          </div>
+          <div class="vs-head-controls">
+            <select id="vs-dash-channel" class="vs-select" aria-label="Filter by channel">
+              <option value="all">All channels (${creators.length})</option>
+              ${creators.map((c) => `<option value="${esc(c.handle)}" ${dashState.channel === c.handle ? "selected" : ""}>@${esc(c.username)}</option>`).join("")}
+            </select>
+            <select id="vs-dash-range" class="vs-select" aria-label="Date range">
+              <option value="all" ${dashState.range === "all" ? "selected" : ""}>All time</option>
+              <option value="30d" ${dashState.range === "30d" ? "selected" : ""}>Last 30 days</option>
+              <option value="7d" ${dashState.range === "7d" ? "selected" : ""}>Last 7 days</option>
+            </select>
+            <button type="button" class="vs-btn vs-btn-primary" id="vs-dash-refresh">↻ Refresh Socials</button>
+          </div>
+        </header>
+
+        <section class="vs-kpi-grid">
+          <div class="vs-kpi-card">
+            <div class="vs-kpi-label">Tracked Videos</div>
+            <div class="vs-kpi-val">${esc(fmtNum(filtered.length))}</div>
+            <div class="vs-kpi-sub">${creators.length} tracked channel${creators.length === 1 ? "" : "s"}</div>
+          </div>
+          <div class="vs-kpi-card">
+            <div class="vs-kpi-label">Outliers (≥2×)</div>
+            <div class="vs-kpi-val">${esc(fmtNum(outliersCount))}</div>
+            <div class="vs-kpi-sub">${filtered.length ? Math.round((outliersCount / filtered.length) * 100) : 0}% breakout rate</div>
+          </div>
+          <div class="vs-kpi-card">
+            <div class="vs-kpi-label">Total Views</div>
+            <div class="vs-kpi-val">${esc(fmtNum(totalViews))}</div>
+            <div class="vs-kpi-sub">Avg ${esc(fmtNum(filtered.length ? totalViews / filtered.length : 0))} per video</div>
+          </div>
+          <div class="vs-kpi-card vs-kpi-clickable" id="vs-kpi-socials">
+            <div class="vs-kpi-label">Connected Socials</div>
+            <div class="vs-kpi-val">${socials.length}</div>
+            <div class="vs-kpi-sub">${socials.length ? socials.map((s) => platformLabel(s.platform)).slice(0, 3).join(" · ") : "Click to connect"}</div>
+          </div>
+        </section>
+
+        <section class="vs-section">
+          <div class="vs-section-head">
+            <div>
+              <h2 class="vs-h2">Recent Top Videos</h2>
+              <p class="vs-muted-sm">Highest outlier multiples matching your current filter. Click any card for the full 6-tab breakdown.</p>
+            </div>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-dash-all-videos">Browse All Videos →</button>
+          </div>
+          <div class="vs-video-grid-4">
+            ${top8.map((r) => renderVideoCardHtml(r)).join("")}
+          </div>
+        </section>
+
+        <section class="vs-section vs-card-box">
+          <div class="vs-section-head">
+            <div class="vs-row-gap">
+              <h2 class="vs-h2">Content Strategy Audit Preview</h2>
+              <select id="vs-dash-audit-dim" class="vs-select vs-select-sm" aria-label="Performance dimension">
+                ${["Topics", "Hooks", "Formats", "Scriptwriting Tactics"].map((d) => `<option value="${d}" ${dashState.auditDim === d ? "selected" : ""}>Performance by ${d}</option>`).join("")}
+              </select>
+            </div>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-dash-open-report">Open Full Report →</button>
+          </div>
+          <div class="vs-bars-list">
+            ${auditBars.map((b) => `
+              <div class="vs-bar-row">
+                <div class="vs-bar-label">
+                  <strong>${esc(sanitizeLabel(b.label))}</strong>
+                  <span class="vs-muted-sm">${b.count} video${b.count === 1 ? "" : "s"}</span>
+                </div>
+                <div class="vs-bar-track">
+                  <div class="vs-bar-fill" style="width:${Math.max(8, Math.round((b.avgRatio / maxBar) * 100))}%"></div>
+                </div>
+                <div class="vs-bar-val">${b.avgRatio.toFixed(1)}×</div>
+              </div>`).join("")}
+          </div>
+        </section>
+      </div>`;
+
+    bindVideoCardClicks(container, top8);
+    container.querySelector("#vs-dash-channel")?.addEventListener("change", (e) => { dashState.channel = e.target.value; renderDashboard(container); });
+    container.querySelector("#vs-dash-range")?.addEventListener("change", (e) => { dashState.range = e.target.value; renderDashboard(container); });
+    container.querySelector("#vs-dash-audit-dim")?.addEventListener("change", (e) => { dashState.auditDim = e.target.value; renderDashboard(container); });
+    container.querySelector("#vs-dash-all-videos")?.addEventListener("click", () => navigate("videos"));
+    container.querySelector("#vs-dash-open-report")?.addEventListener("click", () => navigate("reports"));
+    container.querySelector("#vs-kpi-socials")?.addEventListener("click", () => navigate("socials"));
+
+    container.querySelector("#vs-dash-refresh")?.addEventListener("click", async (e) => {
+      if (!socials.length) {
+        navigate("socials");
+        return;
+      }
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Syncing…";
+      let synced = 0;
+      for (const acc of socials) {
+        try {
+          const res = await apiPost("/api/socials/sync", {
+            platform: acc.platform,
+            handle: acc.handle,
+            workspaceId: ws.id,
+            role: "owned",
+          });
+          if (res?.account) {
+            persistSyncedSocial(res.account, res.items || []);
+            synced++;
+          }
+        } catch {
+          /* continue */
+        }
+      }
+      toast(synced ? `Synced ${synced} social account${synced === 1 ? "" : "s"}` : "Could not reach local sync server", synced ? "success" : "error");
+      renderDashboard(container);
+    });
+  }
+
+  /* ───────────────────────────── 2. VIDEOS (OUTLIER FINDER) ──────────────── */
+
+  const videoFilterState = {
+    open: true,
+    channel: "all",
+    keywords: "",
+    minOutlier: "",
+    maxOutlier: "",
+    minViews: "",
+    maxViews: "",
+    minEng: "",
+    maxEng: "",
+    postedNum: "",
+    postedUnit: "any",
+    platform: "all",
+    sort: "outlier",
+  };
+
+  function filterAndSortVideos(rows) {
+    const f = videoFilterState;
+    const kw = f.keywords.trim().toLowerCase();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const unitSec = { days: 86400, weeks: 7 * 86400, months: 30 * 86400 }[f.postedUnit] || 0;
+    const maxAgeSec = f.postedNum && unitSec ? Number(f.postedNum) * unitSec : 0;
+
+    const list = rows.filter((r) => {
+      if (f.channel !== "all" && r.creator_handle.toLowerCase() !== f.channel.toLowerCase()) return false;
+      if (f.platform !== "all" && getPlatform(r) !== f.platform) return false;
+      if (kw) {
+        const hay = `${r.caption} ${r.transcript} ${r.hook} ${r.creator_username} ${r.breakdown?.idea?.topic || ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      const ratio = Number(r.ratio || 0);
+      if (f.minOutlier !== "" && ratio < Number(f.minOutlier)) return false;
+      if (f.maxOutlier !== "" && ratio > Number(f.maxOutlier)) return false;
+      const views = Number(r.plays || 0);
+      if (f.minViews !== "" && views < Number(f.minViews)) return false;
+      if (f.maxViews !== "" && views > Number(f.maxViews)) return false;
+      const eng = getEngRate(r);
+      if (f.minEng !== "" && eng < Number(f.minEng)) return false;
+      if (f.maxEng !== "" && eng > Number(f.maxEng)) return false;
+      if (maxAgeSec > 0 && r.posted_ts && (nowSec - r.posted_ts) > maxAgeSec) return false;
+      return true;
+    });
+
+    list.sort((a, b) => {
+      if (f.sort === "views") return b.plays - a.plays;
+      if (f.sort === "engagement") return getEngRate(b) - getEngRate(a);
+      if (f.sort === "newest") return (b.posted_ts || 0) - (a.posted_ts || 0);
+      if (f.sort === "oldest") return (a.posted_ts || 0) - (b.posted_ts || 0);
+      return b.ratio - a.ratio || b.plays - a.plays;
+    });
+    return list;
+  }
+
+  function renderVideos(container) {
+    setBreadcrumb([{ label: "Outlier Finder", route: "videos" }]);
+    const allRows = getWorkspaceRows();
+    const creators = getWorkspaceCreators();
+    const filtered = filterAndSortVideos(allRows);
+    const f = videoFilterState;
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-toolbar">
+          <div class="vs-row-gap">
+            <h1 class="vs-h1">Videos</h1>
+            <span class="vs-pill vs-pill-neutral" id="vs-vid-count">Showing ${filtered.length} of ${allRows.length} videos</span>
+          </div>
+          <div class="vs-head-controls">
+            <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-vid-add-url">+ Add Video URL</button>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-channels">Manage Channels</button>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-toggle-filters">${f.open ? "Hide Filters" : "Show Filters"}</button>
+            <select id="vs-vid-sort" class="vs-select vs-select-sm" aria-label="Sort videos">
+              <option value="outlier" ${f.sort === "outlier" ? "selected" : ""}>Sort: Outlier score</option>
+              <option value="views" ${f.sort === "views" ? "selected" : ""}>Sort: Views</option>
+              <option value="engagement" ${f.sort === "engagement" ? "selected" : ""}>Sort: Engagement rate</option>
+              <option value="newest" ${f.sort === "newest" ? "selected" : ""}>Sort: Newest</option>
+              <option value="oldest" ${f.sort === "oldest" ? "selected" : ""}>Sort: Oldest</option>
+            </select>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-export">Export</button>
+          </div>
+        </header>
+
+        <div class="vs-finder-layout ${f.open ? "" : "filters-hidden"}">
+          <aside class="vs-filter-rail" ${f.open ? "" : "hidden"}>
+            <div class="vs-filter-head">
+              <span class="vs-eyebrow">FILTERS</span>
+              <button type="button" class="vs-link-sm" id="vs-f-reset">Reset</button>
+            </div>
+
+            <label class="vs-field">
+              <span>Channels</span>
+              <select id="vs-f-channel">
+                <option value="all">All workspace channels</option>
+                ${creators.map((c) => `<option value="${esc(c.handle)}" ${f.channel === c.handle ? "selected" : ""}>@${esc(c.username)}</option>`).join("")}
+              </select>
+            </label>
+
+            <label class="vs-field">
+              <span>Keywords</span>
+              <input type="search" id="vs-f-keywords" value="${esc(f.keywords)}" placeholder="Search caption or transcript…" />
+            </label>
+
+            <div class="vs-field">
+              <span>Outlier Score (0× – 100×)</span>
+              <div class="vs-minmax">
+                <input type="number" step="0.5" min="0" max="100" id="vs-f-min-out" value="${esc(f.minOutlier)}" placeholder="Min ×" />
+                <input type="number" step="0.5" min="0" max="100" id="vs-f-max-out" value="${esc(f.maxOutlier)}" placeholder="Max ×" />
+              </div>
+            </div>
+
+            <div class="vs-field">
+              <span>Views</span>
+              <div class="vs-minmax">
+                <input type="number" min="0" id="vs-f-min-views" value="${esc(f.minViews)}" placeholder="Min" />
+                <input type="number" min="0" id="vs-f-max-views" value="${esc(f.maxViews)}" placeholder="Max" />
+              </div>
+            </div>
+
+            <div class="vs-field">
+              <span>Engagement %</span>
+              <div class="vs-minmax">
+                <input type="number" step="0.1" min="0" id="vs-f-min-eng" value="${esc(f.minEng)}" placeholder="Min %" />
+                <input type="number" step="0.1" min="0" id="vs-f-max-eng" value="${esc(f.maxEng)}" placeholder="Max %" />
+              </div>
+            </div>
+
+            <div class="vs-field">
+              <span>Posted in last</span>
+              <div class="vs-minmax">
+                <input type="number" min="1" id="vs-f-post-num" value="${esc(f.postedNum)}" placeholder="#" />
+                <select id="vs-f-post-unit">
+                  <option value="any" ${f.postedUnit === "any" ? "selected" : ""}>Any</option>
+                  <option value="days" ${f.postedUnit === "days" ? "selected" : ""}>Days</option>
+                  <option value="weeks" ${f.postedUnit === "weeks" ? "selected" : ""}>Weeks</option>
+                  <option value="months" ${f.postedUnit === "months" ? "selected" : ""}>Months</option>
+                </select>
+              </div>
+            </div>
+
+            <label class="vs-field">
+              <span>Platform</span>
+              <select id="vs-f-platform">
+                <option value="all" ${f.platform === "all" ? "selected" : ""}>All platforms</option>
+                <option value="instagram" ${f.platform === "instagram" ? "selected" : ""}>Instagram</option>
+                <option value="youtube" ${f.platform === "youtube" ? "selected" : ""}>YouTube</option>
+                <option value="tiktok" ${f.platform === "tiktok" ? "selected" : ""}>TikTok</option>
+                <option value="facebook" ${f.platform === "facebook" ? "selected" : ""}>Facebook</option>
+              </select>
+            </label>
+
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-full" id="vs-f-reset-bottom">Reset Filters</button>
+          </aside>
+
+          <section class="vs-finder-grid-wrap">
+            <div id="vs-videos-grid" class="vs-video-grid-auto">
+              ${filtered.length
+                ? filtered.map((r) => renderVideoCardHtml(r)).join("")
+                : `<div class="vs-empty-box">
+                    <strong>No videos match these filters</strong>
+                    <p class="vs-muted-sm">${allRows.length ? "Try broadening your score, view, or keyword filters." : "Add a video URL or track channels to fill your library."}</p>
+                  </div>`}
+            </div>
+          </section>
+        </div>
+      </div>`;
+
+    const refreshGridOnly = () => {
+      const next = filterAndSortVideos(getWorkspaceRows());
+      const cnt = container.querySelector("#vs-vid-count");
+      if (cnt) cnt.textContent = `Showing ${next.length} of ${allRows.length} videos`;
+      const grid = container.querySelector("#vs-videos-grid");
+      if (!grid) return;
+      grid.innerHTML = next.length
+        ? next.map((r) => renderVideoCardHtml(r)).join("")
+        : `<div class="vs-empty-box"><strong>No videos match these filters</strong><p class="vs-muted-sm">Adjust or reset your filters to view videos.</p></div>`;
+      bindVideoCardClicks(grid, next);
+    };
+
+    bindVideoCardClicks(container, filtered);
+
+    container.querySelector("#vs-vid-add-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderVideos(container)));
+    container.querySelector("#vs-vid-channels")?.addEventListener("click", () => navigate("channels"));
+    container.querySelector("#vs-vid-toggle-filters")?.addEventListener("click", () => { f.open = !f.open; renderVideos(container); });
+    container.querySelector("#vs-vid-sort")?.addEventListener("change", (e) => { f.sort = e.target.value; refreshGridOnly(); });
+    container.querySelector("#vs-vid-export")?.addEventListener("click", () => openExportModal(filterAndSortVideos(getWorkspaceRows()), "outlier-videos"));
+
+    const bindVal = (sel, key, ev = "input") => {
+      container.querySelector(sel)?.addEventListener(ev, (e) => {
+        f[key] = e.target.value;
+        refreshGridOnly();
+      });
+    };
+    bindVal("#vs-f-channel", "channel", "change");
+    bindVal("#vs-f-keywords", "keywords", "input");
+    bindVal("#vs-f-min-out", "minOutlier", "input");
+    bindVal("#vs-f-max-out", "maxOutlier", "input");
+    bindVal("#vs-f-min-views", "minViews", "input");
+    bindVal("#vs-f-max-views", "maxViews", "input");
+    bindVal("#vs-f-min-eng", "minEng", "input");
+    bindVal("#vs-f-max-eng", "maxEng", "input");
+    bindVal("#vs-f-post-num", "postedNum", "input");
+    bindVal("#vs-f-post-unit", "postedUnit", "change");
+    bindVal("#vs-f-platform", "platform", "change");
+
+    const doReset = () => {
+      Object.assign(f, {
+        channel: "all", keywords: "", minOutlier: "", maxOutlier: "",
+        minViews: "", maxViews: "", minEng: "", maxEng: "",
+        postedNum: "", postedUnit: "any", platform: "all",
+      });
+      renderVideos(container);
+    };
+    container.querySelector("#vs-f-reset")?.addEventListener("click", doReset);
+    container.querySelector("#vs-f-reset-bottom")?.addEventListener("click", doReset);
+  }
+
+  /* ───────────────────────────── 3. REPORTS (STRATEGY AUDIT) ─────────────── */
+
+  const reportState = { channel: "all", dim: "Topics", selectedLabel: null, formulaIdx: 0 };
+
+  function renderReports(container) {
+    setBreadcrumb([{ label: "Content Strategy Audit", route: "reports" }]);
+    const allRows = getWorkspaceRows();
+    const creators = getWorkspaceCreators();
+    const rows = reportState.channel === "all"
+      ? allRows
+      : allRows.filter((r) => r.creator_handle.toLowerCase() === reportState.channel.toLowerCase());
+
+    if (!rows.length) {
+      container.innerHTML = `
+        <div class="vs-page">
+          <header class="vs-page-head"><div><h1 class="vs-h1">Content Strategy Audit</h1><p class="vs-sub">Track channels or add videos to compute topic, hook, and format outlier multiples.</p></div></header>
+          <div class="vs-empty-box"><strong>No videos available to audit yet</strong><div class="vs-mt-12"><button type="button" class="vs-btn vs-btn-primary" id="vs-rep-go-ch">Discover Channels</button></div></div>
+        </div>`;
+      container.querySelector("#vs-rep-go-ch")?.addEventListener("click", () => navigate("channels"));
+      return;
+    }
+
+    const metrics = computeDimensionMetrics(rows, reportState.dim);
+    const maxAvg = Math.max(1, ...metrics.map((m) => m.avgRatio));
+    const selected = metrics.find((m) => m.label === reportState.selectedLabel) || metrics[0];
+    reportState.selectedLabel = selected?.label || null;
+
+    /* Success Formula computation */
+    const topics = computeDimensionMetrics(rows, "Topics");
+    const formats = computeDimensionMetrics(rows, "Formats");
+    const hooks = computeDimensionMetrics(rows, "Hooks");
+    const wsMedianRatio = rows.map((r) => r.ratio).sort((a, b) => a - b)[Math.floor(rows.length / 2)] || 1;
+
+    const pick = (arr, offset) => arr.length ? arr[(reportState.formulaIdx + offset) % Math.min(arr.length, 5)] : { label: "Core Pillar", avgRatio: wsMedianRatio };
+    const fTopic = pick(topics, 0);
+    const fFormat = pick(formats, 1);
+    const fHook = pick(hooks, 2);
+    const uplift = (item) => Math.round(((item.avgRatio - wsMedianRatio) / Math.max(0.1, wsMedianRatio)) * 100);
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Content Strategy Audit</h1>
+            <p class="vs-sub">Real outlier performance broken down by creative dimension across ${rows.length} video${rows.length === 1 ? "" : "s"}.</p>
+          </div>
+          <div class="vs-head-controls">
+            <select id="vs-rep-channel" class="vs-select">
+              <option value="all">All Channels (${rows.length})</option>
+              ${creators.map((c) => `<option value="${esc(c.handle)}" ${reportState.channel === c.handle ? "selected" : ""}>@${esc(c.username)}</option>`).join("")}
+            </select>
+            <div class="vs-seg">
+              ${["Topics", "Hooks", "Formats", "Scriptwriting Tactics"].map((d) => `
+                <button type="button" class="${reportState.dim === d ? "active" : ""}" data-rep-dim="${d}">${d}</button>
+              `).join("")}
+            </div>
+          </div>
+        </header>
+
+        <div class="vs-split-2">
+          <section class="vs-card-box">
+            <div class="vs-row-between vs-mb-12">
+              <h2 class="vs-h2">Performance by ${esc(reportState.dim)}</h2>
+              <span class="vs-muted-sm">Click any bar to inspect</span>
+            </div>
+            <div class="vs-bars-list">
+              ${metrics.map((m) => `
+                <button type="button" class="vs-bar-row vs-bar-btn ${selected && m.label === selected.label ? "active" : ""}" data-rep-bar="${esc(m.label)}">
+                  <div class="vs-bar-label">
+                    <strong>${esc(sanitizeLabel(m.label))}</strong>
+                    <span class="vs-muted-sm">${m.count} video${m.count === 1 ? "" : "s"} · avg ${esc(fmtNum(m.avgViews))}</span>
+                  </div>
+                  <div class="vs-bar-track">
+                    <div class="vs-bar-fill" style="width:${Math.max(8, Math.round((m.avgRatio / maxAvg) * 100))}%"></div>
+                  </div>
+                  <div class="vs-bar-val">${m.avgRatio.toFixed(1)}×</div>
+                </button>`).join("")}
+            </div>
+          </section>
+
+          <section class="vs-card-box">
+            ${selected ? `
+              <div class="vs-eyebrow">Diagnostic Drill-Down</div>
+              <h2 class="vs-h2 vs-mt-4">${esc(sanitizeLabel(selected.label))}</h2>
+              <div class="vs-metric-row vs-mt-8">
+                <span class="vs-pill vs-pill-green">${selected.avgRatio.toFixed(1)}× avg outlier</span>
+                <span class="vs-pill vs-pill-blue">${esc(fmtNum(selected.avgViews))} avg views</span>
+                <span class="vs-pill vs-pill-neutral">${selected.count} supporting video${selected.count === 1 ? "" : "s"}</span>
+              </div>
+              <p class="vs-mt-12 vs-muted-body">
+                Videos using <strong>${esc(sanitizeLabel(selected.label))}</strong> outperform the workspace median (${wsMedianRatio.toFixed(1)}×) by
+                <strong>${uplift(selected) >= 0 ? "+" : ""}${uplift(selected)}%</strong>. Study the top supporting clips below to replicate the exact opening cadence.
+              </p>
+              <div class="vs-eyebrow vs-mt-16">Supporting Videos</div>
+              <div class="vs-video-grid-2 vs-mt-8">
+                ${selected.videos.slice(0, 4).map((r) => renderVideoCardHtml(r)).join("")}
+              </div>
+            ` : ""}
+          </section>
+        </div>
+
+        <section class="vs-formula-banner">
+          <div class="vs-row-between vs-mb-12">
+            <div>
+              <div class="vs-eyebrow">Data-Backed Recipe</div>
+              <h2 class="vs-h2">The Success Formula</h2>
+            </div>
+            <div class="vs-row-gap">
+              <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-formula-shuffle">↻ Shuffle</button>
+              <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-formula-script">Turn Formula into Script →</button>
+            </div>
+          </div>
+          <div class="vs-recipe-grid">
+            <div class="vs-recipe-step">
+              <span class="vs-recipe-kicker">Make a video about</span>
+              <strong>${esc(sanitizeLabel(fTopic.label))}</strong>
+              <span class="vs-pill vs-pill-green">${uplift(fTopic) >= 0 ? "+" : ""}${uplift(fTopic)}% vs median (${fTopic.avgRatio.toFixed(1)}×)</span>
+            </div>
+            <div class="vs-recipe-plus">+</div>
+            <div class="vs-recipe-step">
+              <span class="vs-recipe-kicker">Using format</span>
+              <strong>${esc(sanitizeLabel(fFormat.label))}</strong>
+              <span class="vs-pill vs-pill-blue">${uplift(fFormat) >= 0 ? "+" : ""}${uplift(fFormat)}% vs median (${fFormat.avgRatio.toFixed(1)}×)</span>
+            </div>
+            <div class="vs-recipe-plus">+</div>
+            <div class="vs-recipe-step">
+              <span class="vs-recipe-kicker">And hook framework</span>
+              <strong>${esc(sanitizeLabel(fHook.label))}</strong>
+              <span class="vs-pill vs-pill-amber">${uplift(fHook) >= 0 ? "+" : ""}${uplift(fHook)}% vs median (${fHook.avgRatio.toFixed(1)}×)</span>
+            </div>
+          </div>
+        </section>
+      </div>`;
+
+    if (selected) bindVideoCardClicks(container, selected.videos);
+    container.querySelector("#vs-rep-channel")?.addEventListener("change", (e) => { reportState.channel = e.target.value; reportState.selectedLabel = null; renderReports(container); });
+    container.querySelectorAll("[data-rep-dim]").forEach((b) => b.addEventListener("click", () => { reportState.dim = b.getAttribute("data-rep-dim"); reportState.selectedLabel = null; renderReports(container); }));
+    container.querySelectorAll("[data-rep-bar]").forEach((b) => b.addEventListener("click", () => { reportState.selectedLabel = b.getAttribute("data-rep-bar"); renderReports(container); }));
+    container.querySelector("#vs-formula-shuffle")?.addEventListener("click", () => { reportState.formulaIdx++; renderReports(container); });
+    container.querySelector("#vs-formula-script")?.addEventListener("click", () => {
+      pendingScriptSeed = {
+        topic: `${sanitizeLabel(fTopic.label)} using ${sanitizeLabel(fFormat.label)} with a ${sanitizeLabel(fHook.label)} hook`,
+        sourceReel: fTopic.videos?.[0] || null,
+        hook: fHook.videos?.[0]?.breakdown?.hook?.formula || "",
+      };
+      navigate("scripts/new");
+    });
+  }
+
+  /* ───────────────────────────── 4. IDEAS (INBOX & SHORTLIST) ────────────── */
+
+  const ideaState = { bucket: "inbox", q: "", sort: "outlier", selectedCode: null };
+
+  function buildNicheRemixes(reel) {
+    const ws = activeWorkspace();
+    const brain = getBrain();
+    const avatar = (brain.avatars && brain.avatars[0]?.name) || ws.name || "your audience";
+    const offer = (brain.offers && brain.offers[0]?.name) || ws.tagline || "your core offer";
+    const bd = reel.breakdown || {};
+    const fmt = sanitizeLabel(bd.format?.category || "Breakdown Explainer");
+    const topic = sanitizeLabel(bd.idea?.topic || "Strategy");
+    return [
+      `Direct-to-${avatar}: Adapt this ${fmt.toLowerCase()} angle to expose the #1 mistake blocking ${avatar} before they try ${offer}.`,
+      `Contrarian Proof Remix: Flip "${sanitizeLabel(bd.idea?.commonBelief || "the standard advice")}" using a real result from ${ws.name}.`,
+      `Fast 45s Demo: Turn this ${topic.toLowerCase()} insight into a live step-by-step teardown tailored for ${avatar}.`,
+    ];
+  }
+
+  function renderIdeas(container) {
+    setBreadcrumb([{ label: "Idea Inbox & Shortlist", route: "ideas" }]);
+    const st = getStudioState();
+    const rows = getWorkspaceRows();
+    const shortSet = new Set(st.shortlistedIds);
+    const discSet = new Set(st.discardedIds);
+
+    const inBucket = rows.filter((r) => {
+      if (ideaState.bucket === "shortlist") return shortSet.has(r.shortCode);
+      if (ideaState.bucket === "discarded") return discSet.has(r.shortCode);
+      return !shortSet.has(r.shortCode) && !discSet.has(r.shortCode);
+    });
+
+    const q = ideaState.q.trim().toLowerCase();
+    const filtered = inBucket.filter((r) => {
+      if (!q) return true;
+      const bd = r.breakdown || {};
+      return `${bd.idea?.ideaSeed || ""} ${bd.idea?.topic || ""} ${r.hook || ""} ${r.creator_username}`.toLowerCase().includes(q);
+    }).sort((a, b) => ideaState.sort === "views" ? b.plays - a.plays : b.ratio - a.ratio);
+
+    const active = filtered.find((r) => r.shortCode === ideaState.selectedCode) || filtered[0] || null;
+    ideaState.selectedCode = active?.shortCode || null;
+
+    const counts = {
+      inbox: rows.filter((r) => !shortSet.has(r.shortCode) && !discSet.has(r.shortCode)).length,
+      shortlist: rows.filter((r) => shortSet.has(r.shortCode)).length,
+      discarded: rows.filter((r) => discSet.has(r.shortCode)).length,
+    };
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Ideas</h1>
+            <p class="vs-sub">AI-extracted concepts from your workspace outliers — triage into your Shortlist and remix for your Founder Persona.</p>
+          </div>
+          <div class="vs-head-controls">
+            <div class="vs-seg">
+              <button type="button" class="${ideaState.bucket === "inbox" ? "active" : ""}" data-idea-bucket="inbox">Inbox (${counts.inbox})</button>
+              <button type="button" class="${ideaState.bucket === "shortlist" ? "active" : ""}" data-idea-bucket="shortlist">Shortlist (${counts.shortlist})</button>
+              <button type="button" class="${ideaState.bucket === "discarded" ? "active" : ""}" data-idea-bucket="discarded">Discarded (${counts.discarded})</button>
+            </div>
+            <input type="search" id="vs-idea-q" class="vs-input vs-input-sm" value="${esc(ideaState.q)}" placeholder="Search ideas…" />
+            <select id="vs-idea-sort" class="vs-select vs-select-sm">
+              <option value="outlier" ${ideaState.sort === "outlier" ? "selected" : ""}>Sort: Outlier ×</option>
+              <option value="views" ${ideaState.sort === "views" ? "selected" : ""}>Sort: Views</option>
+            </select>
+          </div>
+        </header>
+
+        <div class="vs-master-detail">
+          <div class="vs-idea-list">
+            ${filtered.length ? filtered.map((r) => {
+              const bd = r.breakdown || {};
+              return `
+                <button type="button" class="vs-idea-item ${active && r.shortCode === active.shortCode ? "active" : ""}" data-pick-idea="${esc(r.shortCode)}">
+                  <div class="vs-row-between">
+                    <span class="vs-pill vs-pill-neutral">${esc(sanitizeLabel(bd.idea?.topic || "Idea"))}</span>
+                    <span class="vs-pill vs-pill-green">${Number(r.ratio || 1).toFixed(1)}×</span>
+                  </div>
+                  <div class="vs-idea-seed">${esc(sanitizeLabel(bd.idea?.ideaSeed || r.hook || ""))}</div>
+                  <div class="vs-muted-sm">@${esc(r.creator_username)} · ${esc(fmtNum(r.plays))} views</div>
+                </button>`;
+            }).join("") : `<div class="vs-empty-box"><strong>No ideas in ${esc(ideaState.bucket)}</strong><p class="vs-muted-sm">Shortlist outliers or switch tabs to review other ideas.</p></div>`}
+          </div>
+
+          <section class="vs-idea-detail">
+            ${active ? renderIdeaDetailHtml(active, shortSet.has(active.shortCode), discSet.has(active.shortCode), st.ideaNotes[active.shortCode] || "") : `<div class="vs-empty-box">Select an idea to inspect its angle, contrarian framing, and niche remixes.</div>`}
+          </section>
+        </div>
+      </div>`;
+
+    container.querySelectorAll("[data-idea-bucket]").forEach((b) => b.addEventListener("click", () => { ideaState.bucket = b.getAttribute("data-idea-bucket"); ideaState.selectedCode = null; renderIdeas(container); }));
+    container.querySelector("#vs-idea-q")?.addEventListener("input", (e) => { ideaState.q = e.target.value; renderIdeas(container); });
+    container.querySelector("#vs-idea-sort")?.addEventListener("change", (e) => { ideaState.sort = e.target.value; renderIdeas(container); });
+    container.querySelectorAll("[data-pick-idea]").forEach((b) => b.addEventListener("click", () => { ideaState.selectedCode = b.getAttribute("data-pick-idea"); renderIdeas(container); }));
+
+    if (active) {
+      container.querySelector("#vs-idea-shortlist")?.addEventListener("click", () => {
+        const cur = getStudioState();
+        const s = new Set(cur.shortlistedIds);
+        const d = new Set(cur.discardedIds);
+        if (s.has(active.shortCode)) s.delete(active.shortCode);
+        else { s.add(active.shortCode); d.delete(active.shortCode); }
+        updateStudioState({ shortlistedIds: Array.from(s), discardedIds: Array.from(d) });
+        toast(s.has(active.shortCode) ? "Shortlisted idea" : "Moved back to Inbox", "success");
+        renderIdeas(container);
+      });
+      container.querySelector("#vs-idea-discard")?.addEventListener("click", () => {
+        const cur = getStudioState();
+        const s = new Set(cur.shortlistedIds);
+        const d = new Set(cur.discardedIds);
+        if (d.has(active.shortCode)) d.delete(active.shortCode);
+        else { d.add(active.shortCode); s.delete(active.shortCode); }
+        updateStudioState({ shortlistedIds: Array.from(s), discardedIds: Array.from(d) });
+        toast(d.has(active.shortCode) ? "Moved to Discarded" : "Restored to Inbox");
+        renderIdeas(container);
+      });
+      container.querySelector("#vs-idea-open-bd")?.addEventListener("click", () => openVideoBreakdown(active, filtered));
+      container.querySelector("#vs-idea-to-script")?.addEventListener("click", () => {
+        pendingScriptSeed = { topic: active.breakdown?.idea?.ideaSeed || active.hook || "", sourceReel: active, hook: active.breakdown?.hook?.spokenHook || "" };
+        navigate("scripts/new");
+      });
+      container.querySelector("#vs-idea-notes")?.addEventListener("input", (e) => {
+        const cur = getStudioState();
+        updateStudioState({ ideaNotes: { ...cur.ideaNotes, [active.shortCode]: e.target.value } });
+      });
+    }
+  }
+
+  function renderIdeaDetailHtml(reel, isShort, isDisc, noteVal) {
+    const bd = reel.breakdown || {};
+    const idea = bd.idea || {};
+    const remixes = buildNicheRemixes(reel);
+    return `
+      <div class="vs-card-box vs-stack-md">
+        <div class="vs-row-between">
+          <div>
+            <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(idea.topic || "Idea"))}</span>
+            <h2 class="vs-h2 vs-mt-8">${esc(sanitizeLabel(idea.ideaSeed || reel.hook || ""))}</h2>
+            <div class="vs-muted-sm vs-mt-4">Inspired by @${esc(reel.creator_username)} · ${Number(reel.ratio || 1).toFixed(1)}× outlier · ${esc(fmtNum(reel.plays))} views</div>
+          </div>
+        </div>
+
+        <div class="vs-row-gap vs-wrap">
+          <button type="button" class="vs-btn ${isShort ? "vs-btn-primary" : "vs-btn-ghost"} vs-btn-sm" id="vs-idea-shortlist">${isShort ? "★ Shortlisted" : "☆ Shortlist"}</button>
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-idea-discard">${isDisc ? "↩ Restore" : "✕ Discard"}</button>
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-idea-open-bd">Open Video Breakdown</button>
+          <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-idea-to-script">✦ Turn into Script →</button>
+        </div>
+
+        <label class="vs-field">
+          <span>Your Notes (auto-saved to workspace)</span>
+          <textarea id="vs-idea-notes" rows="3" placeholder="Jot down your angle, personal story, or proof point for this video…">${esc(noteVal)}</textarea>
+        </label>
+
+        <div class="vs-detail-grid">
+          <div class="vs-subcard">
+            <div class="vs-eyebrow">Unique Angle</div>
+            <p>${esc(sanitizeLabel(idea.uniqueAngle || ""))}</p>
+          </div>
+          <div class="vs-subcard">
+            <div class="vs-eyebrow">Storytelling Format</div>
+            <strong>${esc(sanitizeLabel(bd.format?.category || ""))}</strong>
+            <p class="vs-muted-sm vs-mt-4">${esc(sanitizeLabel(bd.format?.description || ""))}</p>
+          </div>
+          <div class="vs-subcard">
+            <div class="vs-eyebrow">Common Belief</div>
+            <p>${esc(sanitizeLabel(idea.commonBelief || ""))}</p>
+          </div>
+          <div class="vs-subcard vs-tint-sage">
+            <div class="vs-eyebrow">Contrarian Reality</div>
+            <p>${esc(sanitizeLabel(idea.contrarianReality || ""))}</p>
+          </div>
+        </div>
+
+        <div class="vs-subcard">
+          <div class="vs-eyebrow">Hook Alignment</div>
+          <p>${esc(sanitizeLabel(bd.hook?.analysis || ""))}</p>
+        </div>
+
+        <div class="vs-subcard vs-tint-butter">
+          <div class="vs-eyebrow">Niche Remixes for Your Founder Persona</div>
+          <ul class="vs-bullet-list vs-mt-6">
+            ${remixes.map((rm) => `<li>${esc(rm)}</li>`).join("")}
+          </ul>
+        </div>
+      </div>`;
+  }
+
+  /* ───────────────────────────── 5. HOOKS (EXTERNAL SWIPE VAULT) ─────────── */
+
+  const HOOK_CATEGORIES = [
+    "All", "Authority", "Trap Mistake", "Question", "Contrarian",
+    "Case Study", "Comparison", "Problem", "List", "Secret Reveal", "Personal Experience",
+  ];
+  const hookState = { q: "", cat: "All", savedOnly: false };
+
+  function renderHooks(container) {
+    setBreadcrumb([{ label: "Swipe Hook Vault", route: "hooks" }]);
+    const st = getStudioState();
+    const rows = getWorkspaceRows();
+
+    const savedSet = new Set(st.swipeHooks.map((h) => `${h.shortCode}::${h.formula}`));
+    const items = [];
+    const seen = new Set();
+
+    st.swipeHooks.forEach((h) => {
+      const k = `${h.shortCode}::${h.formula}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      items.push({ ...h, saved: true });
+    });
+    rows.forEach((r) => {
+      const formula = sanitizeLabel(r.breakdown?.hook?.formula || "");
+      if (!formula) return;
+      const k = `${r.shortCode}::${formula}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      items.push({
+        shortCode: r.shortCode,
+        category: sanitizeLabel(r.breakdown?.hook?.category || "Authority"),
+        formula,
+        spokenHook: r.breakdown?.hook?.spokenHook || r.hook || "",
+        creator: r.creator_username,
+        ratio: r.ratio,
+        plays: r.plays,
+        saved: savedSet.has(k),
+        reel: r,
+      });
+    });
+
+    const q = hookState.q.trim().toLowerCase();
+    const filtered = items.filter((h) => {
+      if (hookState.savedOnly && !h.saved) return false;
+      if (hookState.cat !== "All" && !h.category.toLowerCase().includes(hookState.cat.toLowerCase())) return false;
+      if (q && !`${h.formula} ${h.spokenHook} ${h.creator} ${h.category}`.toLowerCase().includes(q)) return false;
+      return true;
+    }).sort((a, b) => Number(b.ratio || 0) - Number(a.ratio || 0));
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Swipe Hook Vault</h1>
+            <p class="vs-sub">${filtered.length} parameterized opening formulas extracted from analyzed outliers.</p>
+          </div>
+          <div class="vs-head-controls">
+            <input type="search" id="vs-hk-q" class="vs-input vs-input-sm" value="${esc(hookState.q)}" placeholder="Search formulas or @creator…" />
+            <button type="button" class="vs-btn ${hookState.savedOnly ? "vs-btn-primary" : "vs-btn-ghost"} vs-btn-sm" id="vs-hk-saved-only">★ Saved Only (${st.swipeHooks.length})</button>
+          </div>
+        </header>
+
+        <div class="vs-info-banner">
+          <span>🪝</span>
+          <span>External creator hook templates extracted from analyzed videos — kept separate from your own Account Stories &amp; Hooks in Chief of Staff → Founder Personas.</span>
+        </div>
+
+        <div class="vs-chip-row vs-mb-16">
+          ${HOOK_CATEGORIES.map((c) => `
+            <button type="button" class="vs-filter-chip ${hookState.cat === c ? "active" : ""}" data-hk-cat="${esc(c)}">${esc(c)}</button>
+          `).join("")}
+        </div>
+
+        <div class="vs-card-grid-3">
+          ${filtered.length ? filtered.map((h, i) => `
+            <article class="vs-hook-card">
+              <div class="vs-row-between">
+                <span class="vs-pill vs-pill-yellow">${esc(h.category)}</span>
+                <div class="vs-row-gap-xs">
+                  <span class="vs-pill vs-pill-green">${Number(h.ratio || 1).toFixed(1)}×</span>
+                  <span class="vs-pill vs-pill-blue">${esc(fmtNum(h.plays))}</span>
+                </div>
+              </div>
+              <div class="vs-hook-formula">${esc(h.formula)}</div>
+              <div class="vs-muted-sm">Inspired by <strong>@${esc(h.creator)}</strong></div>
+              <div class="vs-hook-actions">
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-hk-copy="${i}">Copy Hook</button>
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-hk-save="${i}">${h.saved ? "★ Saved" : "☆ Save"}</button>
+                <button type="button" class="vs-btn vs-btn-primary vs-btn-xs" data-hk-use="${i}">Use in Script Builder →</button>
+              </div>
+            </article>
+          `).join("") : `<div class="vs-empty-box vs-span-full"><strong>No swipe hooks match this filter</strong><p class="vs-muted-sm">Try another category or track more channels to extract formulas.</p></div>`}
+        </div>
+      </div>`;
+
+    container.querySelector("#vs-hk-q")?.addEventListener("input", (e) => { hookState.q = e.target.value; renderHooks(container); });
+    container.querySelector("#vs-hk-saved-only")?.addEventListener("click", () => { hookState.savedOnly = !hookState.savedOnly; renderHooks(container); });
+    container.querySelectorAll("[data-hk-cat]").forEach((b) => b.addEventListener("click", () => { hookState.cat = b.getAttribute("data-hk-cat"); renderHooks(container); }));
+
+    container.querySelectorAll("[data-hk-copy]").forEach((b) => b.addEventListener("click", () => {
+      const h = filtered[Number(b.getAttribute("data-hk-copy"))];
+      if (h) copyText(h.formula, "Hook formula copied");
+    }));
+    container.querySelectorAll("[data-hk-save]").forEach((b) => b.addEventListener("click", () => {
+      const h = filtered[Number(b.getAttribute("data-hk-save"))];
+      if (!h) return;
+      const cur = getStudioState();
+      const idx = cur.swipeHooks.findIndex((x) => x.shortCode === h.shortCode && x.formula === h.formula);
+      if (idx >= 0) {
+        const next = cur.swipeHooks.filter((_, j) => j !== idx);
+        updateStudioState({ swipeHooks: next });
+        toast("Removed from saved swipe hooks");
+      } else {
+        updateStudioState({ swipeHooks: [{ id: "sh_" + Date.now(), shortCode: h.shortCode, category: h.category, formula: h.formula, spokenHook: h.spokenHook, creator: h.creator, ratio: h.ratio, plays: h.plays }, ...cur.swipeHooks] });
+        toast("Saved to Swipe Hook Vault", "success");
+      }
+      renderHooks(container);
+    }));
+    container.querySelectorAll("[data-hk-use]").forEach((b) => b.addEventListener("click", () => {
+      const h = filtered[Number(b.getAttribute("data-hk-use"))];
+      if (!h) return;
+      pendingScriptSeed = { topic: h.formula, hook: h.formula, sourceReel: h.reel || null };
+      navigate("scripts/new");
+    }));
+  }
+
+  /* ───────────────────────────── 6. COLLECTIONS & COLLECTIONS/:ID ────────── */
+
+  const collState = { q: "", tag: "All" };
+
+  function renderCollections(container) {
+    setBreadcrumb([{ label: "Collections", route: "collections" }]);
+    const rows = getWorkspaceRows();
+    const cards = allCollectionCards(rows);
+    const q = collState.q.trim().toLowerCase();
+    const filtered = cards.filter((c) => {
+      if (collState.tag !== "All" && c.tag !== collState.tag) return false;
+      if (q && !`${c.name} ${c.sub} ${c.desc} ${c.tag}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Collections</h1>
+            <p class="vs-sub">Curated visual hook, storytelling format, editing style, and signature series reference taxonomy.</p>
+          </div>
+          <div class="vs-head-controls">
+            <input type="search" id="vs-col-q" class="vs-input vs-input-sm" value="${esc(collState.q)}" placeholder="Search collections…" />
+          </div>
+        </header>
+
+        <div class="vs-chip-row vs-mb-16">
+          ${["All", "Visual Hooks", "Formats", "Signature Series", "Editing Styles"].map((t) => `
+            <button type="button" class="vs-filter-chip ${collState.tag === t ? "active" : ""}" data-col-tag="${esc(t)}">${esc(t)}</button>
+          `).join("")}
+        </div>
+
+        <div class="vs-card-grid-3">
+          ${filtered.map((c) => `
+            <button type="button" class="vs-coll-card vs-tone-${esc(c.tone)}" data-open-coll="${esc(c.id)}">
+              <div class="vs-row-between">
+                <span class="vs-pill vs-pill-neutral">${esc(c.tag)}</span>
+                <span class="vs-pill ${c.count ? "vs-pill-green" : "vs-pill-neutral"}">${c.count} video${c.count === 1 ? "" : "s"}</span>
+              </div>
+              <h3 class="vs-coll-title">${esc(c.name)}</h3>
+              <div class="vs-coll-sub">${esc(c.sub)}</div>
+              <p class="vs-coll-desc">${esc(c.desc)}</p>
+            </button>
+          `).join("")}
+        </div>
+      </div>`;
+
+    container.querySelector("#vs-col-q")?.addEventListener("input", (e) => { collState.q = e.target.value; renderCollections(container); });
+    container.querySelectorAll("[data-col-tag]").forEach((b) => b.addEventListener("click", () => { collState.tag = b.getAttribute("data-col-tag"); renderCollections(container); }));
+    container.querySelectorAll("[data-open-coll]").forEach((b) => b.addEventListener("click", () => navigate(`collections/${b.getAttribute("data-open-coll")}`)));
+  }
+
+  function renderCollectionDetail(container, params) {
+    const id = params?.id || "";
+    const rows = getWorkspaceRows();
+    const card = allCollectionCards(rows).find((c) => c.id === id);
+    if (!card) {
+      renderCollections(container);
+      return;
+    }
+    setBreadcrumb([{ label: "Collections", route: "collections" }, { label: card.name, route: `collections/${card.id}` }]);
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <div class="vs-mb-12">
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-col-back">← All Collections</button>
+        </div>
+        <header class="vs-page-head">
+          <div>
+            <div class="vs-row-gap vs-mb-6">
+              <span class="vs-pill vs-pill-yellow">${esc(card.tag)}</span>
+              <span class="vs-pill vs-pill-neutral">${esc(card.sub)}</span>
+            </div>
+            <h1 class="vs-h1">${esc(card.name)}</h1>
+            <p class="vs-sub">${esc(card.desc)}</p>
+          </div>
+          <span class="vs-pill vs-pill-green">${card.count} matching video${card.count === 1 ? "" : "s"}</span>
+        </header>
+
+        ${card.videos.length
+          ? `<div class="vs-video-grid-4">${card.videos.map((r) => renderVideoCardHtml(r)).join("")}</div>`
+          : `<div class="vs-empty-box"><strong>No videos in this workspace match "${esc(card.name)}" yet</strong><p class="vs-muted-sm">Track more channels or run Deep AI Breakdown on existing videos to enrich taxonomy matches.</p></div>`}
+      </div>`;
+
+    container.querySelector("#vs-col-back")?.addEventListener("click", () => navigate("collections"));
+    bindVideoCardClicks(container, card.videos);
+  }
+
+  /* ───────────────────────────── 7. SEO (KEYWORDS, TITLE & TAG STUDIO) ───── */
+
+  const seoState = {
+    tab: "keywords",
+    kwQuery: "",
+    kwLoading: false,
+    kwResult: null,
+    kwError: "",
+    title: "",
+    keyword: "",
+    description: "",
+    tagsText: "",
+    thumbText: "",
+    scoreResult: null,
+    aiPackLoading: false,
+    aiPack: null,
+  };
+
+  function renderSeo(container) {
+    setBreadcrumb([{ label: "SEO & Title Studio", route: "seo" }]);
+    const rows = getWorkspaceRows();
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Keywords, Title &amp; Tag Studio</h1>
+            <p class="vs-sub">Live search demand, title &amp; tag scoring, thumbnail glanceability, and workspace velocity (VPH).</p>
+          </div>
+          <div class="vs-seg">
+            <button type="button" class="${seoState.tab === "keywords" ? "active" : ""}" data-seo-tab="keywords">Keyword Explorer</button>
+            <button type="button" class="${seoState.tab === "scorer" ? "active" : ""}" data-seo-tab="scorer">Title &amp; Tag Scorer</button>
+            <button type="button" class="${seoState.tab === "vph" ? "active" : ""}" data-seo-tab="vph">Thumbnail &amp; Velocity (VPH)</button>
+          </div>
+        </header>
+
+        <div id="vs-seo-body">
+          ${seoState.tab === "keywords" ? renderSeoKeywordsHtml() : seoState.tab === "scorer" ? renderSeoScorerHtml() : renderSeoVphHtml(rows)}
+        </div>
+      </div>`;
+
+    container.querySelectorAll("[data-seo-tab]").forEach((b) => b.addEventListener("click", () => {
+      seoState.tab = b.getAttribute("data-seo-tab");
+      renderSeo(container);
+    }));
+
+    if (seoState.tab === "keywords") bindSeoKeywords(container);
+    else if (seoState.tab === "scorer") bindSeoScorer(container);
+    else bindSeoVph(container, rows);
+  }
+
+  function renderSeoKeywordsHtml() {
+    const r = seoState.kwResult;
+    return `
+      <div class="vs-stack-md">
+        <form id="vs-kw-form" class="vs-card-box vs-inline-form">
+          <input type="search" id="vs-kw-input" value="${esc(seoState.kwQuery)}" placeholder="Research any topic or keyword (e.g. ai automation, short form hooks, cold email)…" required />
+          <button type="submit" class="vs-btn vs-btn-primary" ${seoState.kwLoading ? "disabled" : ""}>${seoState.kwLoading ? "Researching…" : "Research Keyword"}</button>
+        </form>
+        <div class="vs-chip-row">
+          ${["short form hooks", "ai agents workflow", "youtube packaging", "viral reels script"].map((s) => `
+            <button type="button" class="vs-filter-chip" data-quick-kw="${esc(s)}">${esc(s)}</button>
+          `).join("")}
+        </div>
+        ${seoState.kwError ? `<div class="vs-card-box vs-err">${esc(seoState.kwError)}</div>` : ""}
+        ${r ? `
+          <div class="vs-kpi-grid">
+            <div class="vs-kpi-card">
+              <div class="vs-kpi-label">Overall Score</div>
+              <div class="vs-kpi-val">${r.overallScore} / 100</div>
+              <div class="vs-kpi-sub">${esc(r.overallLabel || "")}</div>
+            </div>
+            <div class="vs-kpi-card">
+              <div class="vs-kpi-label">Est. Search Demand</div>
+              <div class="vs-kpi-val">${esc(fmtNum(r.monthlySearches))}</div>
+              <div class="vs-kpi-sub">Volume score ${r.volumeScore}/100</div>
+            </div>
+            <div class="vs-kpi-card">
+              <div class="vs-kpi-label">Competition</div>
+              <div class="vs-kpi-val">${esc(r.competitionLabel || "")}</div>
+              <div class="vs-kpi-sub">Index ${r.competitionScore}/100</div>
+            </div>
+            <div class="vs-kpi-card">
+              <div class="vs-kpi-label">Top SERP Velocity</div>
+              <div class="vs-kpi-val">${esc(fmtNum(r.viewsPerHour))} VPH</div>
+              <div class="vs-kpi-sub">${r.freshBreakouts || 0} fresh breakouts</div>
+            </div>
+          </div>
+
+          <div class="vs-split-2">
+            <div class="vs-card-box">
+              <h3 class="vs-h3 vs-mb-12">Related &amp; Rising Keywords</h3>
+              <div class="vs-table-wrap">
+                <table class="vs-table">
+                  <thead><tr><th>Keyword</th><th>Est. Vol</th><th>Comp</th><th>Score</th></tr></thead>
+                  <tbody>
+                    ${[...(r.matching || []), ...(r.related || []), ...(r.questions || [])].slice(0, 14).map((row) => `
+                      <tr>
+                        <td><button type="button" class="vs-link-btn" data-quick-kw="${esc(row.keyword)}">${esc(row.keyword)}</button></td>
+                        <td>${esc(fmtNum(row.monthlySearches || row.volume || 0))}</td>
+                        <td>${esc(row.competitionLabel || "—")}</td>
+                        <td><span class="vs-pill ${row.overall >= 65 ? "vs-pill-green" : "vs-pill-neutral"}">${row.overall}</span></td>
+                      </tr>`).join("")}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="vs-card-box">
+              <h3 class="vs-h3 vs-mb-12">Top Ranking Videos</h3>
+              <div class="vs-stack-sm">
+                ${(r.topVideos || []).length ? (r.topVideos || []).map((v) => `
+                  <a href="${esc(v.url || "#")}" target="_blank" rel="noopener noreferrer" class="vs-serp-row">
+                    <div>
+                      <strong>${esc(v.title || "")}</strong>
+                      <div class="vs-muted-sm">${esc(v.channel || "")} · ${esc(fmtNum(v.views))} views · ${esc(fmtNum(v.vph))} VPH</div>
+                    </div>
+                    <span class="vs-link-sm">↗</span>
+                  </a>`).join("") : `<p class="vs-muted-sm">No SERP videos returned for this query.</p>`}
+              </div>
+              ${(r.recommendedTags || []).length ? `
+                <div class="vs-eyebrow vs-mt-16">Recommended Tags</div>
+                <div class="vs-chip-row vs-mt-8">
+                  ${r.recommendedTags.map((t) => `<span class="vs-tag-pill">${esc(t.tag)} <strong>${t.score}</strong></span>`).join("")}
+                </div>` : ""}
+            </div>
+          </div>
+        ` : `<div class="vs-empty-box"><strong>Enter a seed keyword to inspect real search demand and top ranking videos</strong><p class="vs-muted-sm">Calls live search autocomplete and SERP velocity from your local server.</p></div>`}
+      </div>`;
+  }
+
+  function bindSeoKeywords(container) {
+    const runQuery = async (q) => {
+      if (!q.trim()) return;
+      seoState.kwQuery = q.trim();
+      seoState.kwLoading = true;
+      seoState.kwError = "";
+      renderSeo(container);
+      try {
+        const res = await apiGet(`/api/seo/keyword?q=${encodeURIComponent(seoState.kwQuery)}`);
+        seoState.kwResult = res;
+      } catch (err) {
+        seoState.kwError = err.message || "Could not reach /api/seo/keyword";
+      } finally {
+        seoState.kwLoading = false;
+        renderSeo(container);
+      }
+    };
+    container.querySelector("#vs-kw-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      runQuery(container.querySelector("#vs-kw-input").value);
+    });
+    container.querySelectorAll("[data-quick-kw]").forEach((b) => b.addEventListener("click", () => runQuery(b.getAttribute("data-quick-kw"))));
+  }
+
+  function renderSeoScorerHtml() {
+    const tagsArr = seoState.tagsText.split(",").map((x) => x.trim()).filter(Boolean);
+    const s = seoState.scoreResult || computeLocalSeoScore(seoState.title, seoState.keyword, seoState.description, tagsArr, seoState.thumbText);
+    const tone = s.titleScore >= 75 ? "vs-score-high" : s.titleScore >= 55 ? "vs-score-mid" : "vs-score-low";
+    return `
+      <div class="vs-split-2">
+        <section class="vs-card-box vs-stack-md">
+          <div class="vs-row-between">
+            <h2 class="vs-h2">Packaging Inputs</h2>
+            <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-seo-gen-ai" ${seoState.aiPackLoading ? "disabled" : ""}>${seoState.aiPackLoading ? "Generating…" : "✦ Generate AI Title Variations"}</button>
+          </div>
+          <label class="vs-field">
+            <span>Video Title</span>
+            <input type="text" id="vs-seo-title" value="${esc(seoState.title)}" placeholder="e.g. Stop Writing Hooks Like This (3-Second Fix)" />
+          </label>
+          <div class="vs-form-row-2">
+            <label class="vs-field">
+              <span>Primary Keyword</span>
+              <input type="text" id="vs-seo-kw" value="${esc(seoState.keyword)}" placeholder="e.g. viral hooks" />
+            </label>
+            <label class="vs-field">
+              <span>Thumbnail Overlay Text (2–4 words)</span>
+              <input type="text" id="vs-seo-thumb" value="${esc(seoState.thumbText)}" placeholder="e.g. 3-SEC FIX" />
+            </label>
+          </div>
+          <label class="vs-field">
+            <span>Description</span>
+            <textarea id="vs-seo-desc" rows="4" placeholder="Place your primary keyword naturally in the first 180 characters…">${esc(seoState.description)}</textarea>
+          </label>
+          <label class="vs-field">
+            <span>Tags (comma-separated)</span>
+            <input type="text" id="vs-seo-tags" value="${esc(seoState.tagsText)}" placeholder="viral hooks, short form video, content strategy, scriptwriting" />
+          </label>
+          <div class="vs-row-gap">
+            <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-seo-score-btn">Score on Server</button>
+          </div>
+
+          ${seoState.aiPack?.titles?.length ? `
+            <div class="vs-subcard">
+              <div class="vs-eyebrow">Clickable AI Title Variations</div>
+              <div class="vs-stack-xs vs-mt-8">
+                ${seoState.aiPack.titles.map((t, i) => `
+                  <button type="button" class="vs-ai-title-opt" data-pick-ai-title="${i}">
+                    <div>
+                      <strong>${esc(t.title)}</strong>
+                      <div class="vs-muted-sm">${esc(t.angle || "")}${t.whyItClicks ? ` — ${esc(t.whyItClicks)}` : ""}</div>
+                    </div>
+                    <span class="vs-pill vs-pill-green">${t.score}</span>
+                  </button>`).join("")}
+              </div>
+            </div>` : ""}
+        </section>
+
+        <section class="vs-stack-md">
+          <div class="vs-card-box">
+            <div class="vs-row-between">
+              <div>
+                <div class="vs-eyebrow">Title Score</div>
+                <div class="vs-row-gap vs-mt-6">
+                  <span class="vs-score-badge ${tone}">${s.titleScore} / 100</span>
+                  <span class="vs-muted-sm">${s.charCount} chars · ${s.wordCount} words</span>
+                </div>
+              </div>
+              <div>
+                <div class="vs-eyebrow">SEO Checklist</div>
+                <div class="vs-score-badge vs-score-neutral vs-mt-6">${s.seoScore} / 100</div>
+              </div>
+            </div>
+            <div class="vs-check-list vs-mt-14">
+              ${(s.titleChecks || []).map((c) => `
+                <div class="vs-check-row">
+                  <span class="vs-check-dot ${c.pass ? "pass" : "fail"}">${c.pass ? "✓" : "!"}</span>
+                  <div>
+                    <strong>${esc(sanitizeLabel(c.label))}</strong>
+                    <div class="vs-muted-sm">${esc(sanitizeLabel(c.detail))}</div>
+                  </div>
+                </div>`).join("")}
+            </div>
+          </div>
+
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Classic Actionable SEO Checklist</div>
+            <div class="vs-check-list vs-mt-8">
+              ${(s.seoChecklist || []).map((c) => `
+                <div class="vs-check-row">
+                  <span class="vs-check-dot ${c.pass ? "pass" : "fail"}">${c.pass ? "✓" : "○"}</span>
+                  <div class="vs-row-between" style="flex:1">
+                    <span>${esc(sanitizeLabel(c.item))}</span>
+                    <span class="vs-muted-sm">+${c.weight}</span>
+                  </div>
+                </div>`).join("")}
+            </div>
+          </div>
+
+          <div class="vs-card-box">
+            <div class="vs-eyebrow">Scored Tags (0–100)</div>
+            <div class="vs-chip-row vs-mt-8">
+              ${(s.scoredTags || []).length
+                ? s.scoredTags.map((t) => `<span class="vs-tag-pill">${esc(t.tag)} <strong>${t.score}</strong></span>`).join("")
+                : `<span class="vs-muted-sm">Enter comma-separated tags on the left to score each tag.</span>`}
+            </div>
+          </div>
+        </section>
+      </div>`;
+  }
+
+  function bindSeoScorer(container) {
+    const syncField = (sel, key) => {
+      container.querySelector(sel)?.addEventListener("input", (e) => {
+        seoState[key] = e.target.value;
+        seoState.scoreResult = null;
+      });
+    };
+    syncField("#vs-seo-title", "title");
+    syncField("#vs-seo-kw", "keyword");
+    syncField("#vs-seo-thumb", "thumbText");
+    syncField("#vs-seo-desc", "description");
+    syncField("#vs-seo-tags", "tagsText");
+
+    container.querySelector("#vs-seo-score-btn")?.addEventListener("click", async () => {
+      const tags = seoState.tagsText.split(",").map((x) => x.trim()).filter(Boolean);
+      try {
+        const res = await apiPost("/api/seo/score", {
+          title: seoState.title,
+          keyword: seoState.keyword,
+          description: seoState.description,
+          tags,
+          thumbnailText: seoState.thumbText,
+        });
+        seoState.scoreResult = res;
+        toast("Live SEO score updated", "success");
+      } catch {
+        seoState.scoreResult = computeLocalSeoScore(seoState.title, seoState.keyword, seoState.description, tags, seoState.thumbText);
+        toast("Scored locally");
+      }
+      renderSeo(container);
+    });
+
+    container.querySelector("#vs-seo-gen-ai")?.addEventListener("click", async () => {
+      const topic = seoState.title || seoState.keyword;
+      if (!topic.trim()) {
+        toast("Enter a video title or keyword first", "error");
+        return;
+      }
+      seoState.aiPackLoading = true;
+      renderSeo(container);
+      try {
+        const res = await apiPost("/api/seo/package", {
+          topic,
+          keyword: seoState.keyword || topic,
+          workspaceProfile: activeWorkspace(),
+          provider: "auto",
+        });
+        seoState.aiPack = res;
+        if (res.description && !seoState.description) seoState.description = res.description;
+        if (res.tags?.length && !seoState.tagsText) seoState.tagsText = res.tags.map((t) => t.tag).join(", ");
+        toast("Generated AI title variations & packaging", "success");
+      } catch (err) {
+        toast(err.message || "AI packaging requires local server", "error");
+      } finally {
+        seoState.aiPackLoading = false;
+        renderSeo(container);
+      }
+    });
+
+    container.querySelectorAll("[data-pick-ai-title]").forEach((b) => b.addEventListener("click", () => {
+      const item = seoState.aiPack?.titles?.[Number(b.getAttribute("data-pick-ai-title"))];
+      if (item) {
+        seoState.title = item.title;
+        seoState.scoreResult = null;
+        renderSeo(container);
+      }
+    }));
+  }
+
+  function renderSeoVphHtml(rows) {
+    const topVph = [...rows].sort((a, b) => Number(b.vph || 0) - Number(a.vph || 0)).slice(0, 12);
+    const thumbEval = computeLocalSeoScore(seoState.title || "Video title", seoState.keyword, "", [], seoState.thumbText);
+    return `
+      <div class="vs-split-2">
+        <section class="vs-card-box vs-stack-md">
+          <h2 class="vs-h2">Thumbnail Glanceability Evaluator</h2>
+          <p class="vs-muted-sm">Test your overlay text against mobile scroll-stop rules (2–4 bold words that amplify, never duplicate, your title).</p>
+          <label class="vs-field">
+            <span>Title</span>
+            <input type="text" id="vs-vph-title" value="${esc(seoState.title)}" placeholder="Your video title…" />
+          </label>
+          <label class="vs-field">
+            <span>Thumbnail Overlay Text</span>
+            <input type="text" id="vs-vph-thumb" value="${esc(seoState.thumbText)}" placeholder="e.g. STOP DOING THIS" />
+          </label>
+          <div class="vs-thumb-preview-box">
+            <div class="vs-thumb-preview-text">${esc(seoState.thumbText || "YOUR 3-WORD HOOK")}</div>
+            <div class="vs-thumb-preview-title">${esc(seoState.title || "Your video title appears beneath the thumbnail")}</div>
+          </div>
+          <div class="vs-row-gap">
+            <span class="vs-score-badge ${thumbEval.thumbnailScore >= 75 ? "vs-score-high" : "vs-score-mid"}">${thumbEval.thumbnailScore} / 100</span>
+            <span class="vs-muted-sm">Glanceability score</span>
+          </div>
+          <ul class="vs-bullet-list">
+            ${thumbEval.thumbnailNotes.map((n) => `<li>${esc(n)}</li>`).join("")}
+          </ul>
+        </section>
+
+        <section class="vs-card-box">
+          <h2 class="vs-h2 vs-mb-12">Workspace Velocity Leaderboard (VPH)</h2>
+          ${topVph.length ? `
+            <div class="vs-stack-sm">
+              ${topVph.map((r, i) => `
+                <button type="button" class="vs-vph-row" data-open-video="${esc(r.shortCode)}">
+                  <span class="vs-rank-num">#${i + 1}</span>
+                  <div class="vs-vph-info">
+                    <strong>${esc((r.caption || r.hook || "").slice(0, 72))}</strong>
+                    <div class="vs-muted-sm">@${esc(r.creator_username)} · ${esc(fmtNum(r.plays))} views · ${Number(r.ratio || 1).toFixed(1)}×</div>
+                  </div>
+                  <span class="vs-pill vs-pill-green">${esc(fmtNum(r.vph))} VPH</span>
+                </button>`).join("")}
+            </div>
+          ` : `<div class="vs-empty-inline">No tracked videos in this workspace yet.</div>`}
+        </section>
+      </div>`;
+  }
+
+  function bindSeoVph(container, rows) {
+    container.querySelector("#vs-vph-title")?.addEventListener("change", (e) => { seoState.title = e.target.value; renderSeo(container); });
+    container.querySelector("#vs-vph-thumb")?.addEventListener("change", (e) => { seoState.thumbText = e.target.value; renderSeo(container); });
+    bindVideoCardClicks(container, rows);
+  }
+
+  /* ───────────────────────────── 8. SCRIPTS & 4-STEP SCRIPT BUILDER ──────── */
+
+  let activeDraft = null;
+
+  function createFreshDraft(seed) {
+    return {
+      id: "scr_" + Date.now(),
+      step: 1,
+      title: seed?.topic ? seed.topic.slice(0, 64) : "Untitled Script",
+      topic: seed?.topic || "",
+      customPrompt: "",
+      avatarName: (getBrain().avatars && getBrain().avatars[0]?.name) || "",
+      sourceShortCode: seed?.sourceReel?.shortCode || "",
+      sourceCreator: seed?.sourceReel?.creator_username || "",
+      sourceHook: seed?.sourceReel?.hook || "",
+      sourceFormat: seed?.sourceReel?.breakdown?.format?.category || "",
+      sourceTranscript: seed?.sourceReel?.transcript || "",
+      research: { executiveSummary: "", howToEngage: [], surprisingFacts: [], contrastMoments: [] },
+      hooks: seed?.hook ? [{ style: "Seeded Hook", inspiredBy: seed?.sourceReel ? "@" + seed.sourceReel.creator_username : "Formula", text: seed.hook, visualCue: "Bold 4-word on-screen text matching line 1" }] : [],
+      selectedHook: seed?.hook || "",
+      script: "",
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  function renderScriptsList(container) {
+    setBreadcrumb([{ label: "Scripts", route: "scripts" }]);
+    const st = getStudioState();
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Scripts</h1>
+            <p class="vs-sub">4-step AI Script Builder &amp; draft fixer grounded in your workspace Brand Brain.</p>
+          </div>
+          <div class="vs-head-controls">
+            <button type="button" class="vs-btn vs-btn-ghost" id="vs-scr-fix-btn">🛠 Fix Existing Script</button>
+            <button type="button" class="vs-btn vs-btn-primary" id="vs-scr-new-btn">+ New Script</button>
+          </div>
+        </header>
+
+        ${st.scripts.length ? `
+          <div class="vs-card-box vs-table-wrap">
+            <table class="vs-table">
+              <thead>
+                <tr><th>Title</th><th>Source Video</th><th>Words</th><th>Updated</th><th style="text-align:right">Actions</th></tr>
+              </thead>
+              <tbody>
+                ${st.scripts.map((s) => {
+                  const wc = (s.script || "").trim() ? s.script.trim().split(/\s+/).length : 0;
+                  return `
+                    <tr>
+                      <td><strong>${esc(s.title || "Untitled Script")}</strong></td>
+                      <td>${s.sourceCreator ? `@${esc(s.sourceCreator)}` : `<span class="vs-muted-sm">Original topic</span>`}</td>
+                      <td>${wc}</td>
+                      <td>${esc(relDate(s.updatedAt))}</td>
+                      <td style="text-align:right">
+                        <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-open-script="${esc(s.id)}">Open</button>
+                        <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-danger-text" data-del-script="${esc(s.id)}">Delete</button>
+                      </td>
+                    </tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        ` : `
+          <div class="vs-empty-box">
+            <strong>No saved scripts in this workspace yet</strong>
+            <p class="vs-muted-sm">Launch the 4-Step Script Builder or paste a rough draft to upgrade with AI.</p>
+            <div class="vs-row-gap vs-mt-12" style="justify-content:center">
+              <button type="button" class="vs-btn vs-btn-primary" id="vs-scr-empty-new">+ New Script</button>
+              <button type="button" class="vs-btn vs-btn-ghost" id="vs-scr-empty-fix">🛠 Fix Existing Script</button>
+            </div>
+          </div>`}
+      </div>`;
+
+    const startNew = () => { pendingScriptSeed = null; activeDraft = createFreshDraft(); navigate("scripts/new"); };
+    container.querySelector("#vs-scr-new-btn")?.addEventListener("click", startNew);
+    container.querySelector("#vs-scr-empty-new")?.addEventListener("click", startNew);
+    container.querySelector("#vs-scr-fix-btn")?.addEventListener("click", () => openFixScriptModal(container));
+    container.querySelector("#vs-scr-empty-fix")?.addEventListener("click", () => openFixScriptModal(container));
+
+    container.querySelectorAll("[data-open-script]").forEach((b) => b.addEventListener("click", () => navigate(`scripts/${b.getAttribute("data-open-script")}`)));
+    container.querySelectorAll("[data-del-script]").forEach((b) => b.addEventListener("click", () => {
+      const id = b.getAttribute("data-del-script");
+      const cur = getStudioState();
+      updateStudioState({ scripts: cur.scripts.filter((x) => x.id !== id) });
+      toast("Script deleted");
+      renderScriptsList(container);
+    }));
+  }
+
+  function openFixScriptModal(listContainer) {
+    openModal({
+      title: "Fix Existing Script",
+      subtitle: "Paste a rough draft to sharpen the first 3 seconds, eliminate filler, and align with your Founder Persona.",
+      width: "680px",
+      bodyHtml: `
+        <form id="vs-fix-form" class="vs-form">
+          <label class="vs-field">
+            <span>Your Rough Draft</span>
+            <textarea id="vs-fix-draft" rows="7" required placeholder="Paste your draft script here…"></textarea>
+          </label>
+          <div id="vs-fix-output" style="display:none" class="vs-stack-sm"></div>
+          <div class="vs-modal-actions">
+            <button type="button" class="vs-btn vs-btn-ghost" data-vs-cancel>Close</button>
+            <button type="submit" class="vs-btn vs-btn-primary" id="vs-fix-submit">✦ Upgrade Script</button>
+          </div>
+        </form>`,
+      onMount: (modal) => {
+        modal.querySelector("[data-vs-cancel]")?.addEventListener("click", closeModal);
+        modal.querySelector("#vs-fix-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const draft = modal.querySelector("#vs-fix-draft").value.trim();
+          const btn = modal.querySelector("#vs-fix-submit");
+          const out = modal.querySelector("#vs-fix-output");
+          btn.disabled = true;
+          btn.textContent = "Upgrading…";
+          try {
+            const res = await runScriptStepApi("fix", { draft });
+            const diag = Array.isArray(res.diagnosis) ? res.diagnosis : [];
+            out.style.display = "flex";
+            out.innerHTML = `
+              ${diag.length ? `<div class="vs-subcard"><div class="vs-eyebrow">Diagnosis</div><ul class="vs-bullet-list">${diag.map((d) => `<li>${esc(sanitizeLabel(d))}</li>`).join("")}</ul></div>` : ""}
+              ${res.hookUpgrade ? `<div class="vs-subcard vs-tint-butter"><div class="vs-eyebrow">Upgraded Hook</div><strong>${esc(res.hookUpgrade)}</strong></div>` : ""}
+              <div class="vs-subcard">
+                <div class="vs-row-between vs-mb-6"><div class="vs-eyebrow">Fixed Script</div><button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" id="vs-fix-copy">Copy</button></div>
+                <pre class="vs-pre-wrap">${esc(res.fixedScript || "")}</pre>
+                <div class="vs-mt-8"><button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-fix-save">Save to Scripts</button></div>
+              </div>`;
+            out.querySelector("#vs-fix-copy")?.addEventListener("click", () => copyText(res.fixedScript || "", "Fixed script copied"));
+            out.querySelector("#vs-fix-save")?.addEventListener("click", () => {
+              const cur = getStudioState();
+              const item = createFreshDraft({ topic: (res.hookUpgrade || draft).slice(0, 80) });
+              item.title = (res.hookUpgrade || "Upgraded Script").slice(0, 64);
+              item.script = res.fixedScript || "";
+              item.step = 4;
+              updateStudioState({ scripts: [item, ...cur.scripts] });
+              toast("Saved upgraded script", "success");
+              closeModal();
+              if (listContainer) renderScriptsList(listContainer);
+            });
+          } catch (err) {
+            toast(err.message || "Script fixer failed", "error");
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "✦ Upgrade Script";
+          }
+        });
+      },
+    });
+  }
+
+  async function runScriptStepApi(step, payload) {
+    const ws = activeWorkspace();
+    const brain = getBrain();
+    try {
+      const res = await apiPost("/api/ai/script", {
+        step,
+        ...payload,
+        workspaceProfile: ws,
+        brain,
+        provider: "auto",
+      });
+      return res.result || res;
+    } catch (firstErr) {
+      /* Fallback if an endpoint proxies via /api/ai/arsenal */
+      try {
+        const res2 = await apiPost("/api/ai/arsenal", {
+          toolType: "script_step",
+          params: { step: step === "fix" ? "fix_script" : step, ...payload },
+          brain,
+          provider: "auto",
+        });
+        return res2.result || res2;
+      } catch {
+        throw firstErr;
+      }
+    }
+  }
+
+  function persistDraft(draft) {
+    draft.updatedAt = new Date().toISOString();
+    const cur = getStudioState();
+    const exists = cur.scripts.some((x) => x.id === draft.id);
+    const next = exists ? cur.scripts.map((x) => (x.id === draft.id ? { ...draft } : x)) : [{ ...draft }, ...cur.scripts];
+    updateStudioState({ scripts: next });
+  }
+
+  function renderScriptBuilder(container, params) {
+    const id = params?.id || "new";
+    const st = getStudioState();
+    if (id === "new") {
+      if (pendingScriptSeed) {
+        activeDraft = createFreshDraft(pendingScriptSeed);
+        pendingScriptSeed = null;
+      } else if (!activeDraft) {
+        activeDraft = createFreshDraft();
+      }
+    } else {
+      const found = st.scripts.find((s) => s.id === id);
+      if (found) activeDraft = { ...found };
+      else if (!activeDraft || activeDraft.id !== id) activeDraft = createFreshDraft();
+    }
+
+    const d = activeDraft;
+    const rows = getWorkspaceRows();
+    const brain = getBrain();
+    const avatars = Array.isArray(brain.avatars) ? brain.avatars : [];
+    setBreadcrumb([{ label: "Scripts", route: "scripts" }, { label: d.title || "Script Builder", route: `scripts/${id}` }]);
+
+    const steps = [
+      { n: 1, label: "01 Topic" },
+      { n: 2, label: "02 Research" },
+      { n: 3, label: "03 Hook" },
+      { n: 4, label: "04 Script" },
+    ];
+
+    const wc = (d.script || "").trim() ? d.script.trim().split(/\s+/).length : 0;
+    const estSec = Math.round(wc / 2.6);
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <div class="vs-row-between vs-mb-12">
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-sb-back">← All Scripts</button>
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-sb-save-draft">Save Draft</button>
+        </div>
+
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">${esc(d.title || "4-Step AI Script Builder")}</h1>
+            <p class="vs-sub">Move cleanly from topic &amp; reference video → research brief → high-retention hook → film-ready script.</p>
+          </div>
+        </header>
+
+        <nav class="vs-stepper" aria-label="Script steps">
+          ${steps.map((s) => `
+            <button type="button" class="vs-step ${d.step === s.n ? "active" : d.step > s.n ? "done" : ""}" data-sb-step="${s.n}">
+              <span>${s.label}</span>
+            </button>`).join("")}
+        </nav>
+
+        <div class="vs-card-box vs-mt-16" id="vs-sb-stage">
+          ${d.step === 1 ? `
+            <div class="vs-stack-md">
+              <label class="vs-field">
+                <span>Script Title</span>
+                <input type="text" id="vs-sb-title" value="${esc(d.title)}" placeholder="Give this script a clear title…" />
+              </label>
+              <label class="vs-field">
+                <span>Topic / Core Idea</span>
+                <textarea id="vs-sb-topic" rows="3" placeholder="Describe the transformation, contrarian insight, or mechanism you want to teach…">${esc(d.topic)}</textarea>
+              </label>
+              <div class="vs-form-row-2">
+                <label class="vs-field">
+                  <span>Linked Reference Video (optional)</span>
+                  <select id="vs-sb-ref">
+                    <option value="">None (original topic)</option>
+                    ${rows.slice(0, 60).map((r) => `<option value="${esc(r.shortCode)}" ${d.sourceShortCode === r.shortCode ? "selected" : ""}>@${esc(r.creator_username)} (${Number(r.ratio || 1).toFixed(1)}×) — ${esc((r.hook || r.caption || "").slice(0, 56))}</option>`).join("")}
+                  </select>
+                </label>
+                <label class="vs-field">
+                  <span>Target Persona / Avatar (from Workspace Brain)</span>
+                  <select id="vs-sb-avatar">
+                    <option value="">Default Workspace Founder Persona</option>
+                    ${avatars.map((a) => `<option value="${esc(a.name)}" ${d.avatarName === a.name ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+                  </select>
+                </label>
+              </div>
+              <label class="vs-field">
+                <span>Custom Direction (optional)</span>
+                <input type="text" id="vs-sb-custom" value="${esc(d.customPrompt || "")}" placeholder="e.g. Keep under 55 seconds, open with a bold contrarian contrast, include CTA…" />
+              </label>
+              <div class="vs-row-end">
+                <button type="button" class="vs-btn vs-btn-primary" id="vs-sb-gen-research">Generate Research Brief →</button>
+              </div>
+            </div>
+          ` : d.step === 2 ? `
+            <div class="vs-stack-md">
+              <div class="vs-row-between">
+                <h2 class="vs-h2">Editable Research Brief</h2>
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-sb-regen-research">↻ Regenerate Research</button>
+              </div>
+              <label class="vs-field">
+                <span>Executive Summary</span>
+                <textarea id="vs-sb-res-sum" rows="3">${esc(d.research?.executiveSummary || "")}</textarea>
+              </label>
+              <div class="vs-form-row-2">
+                <label class="vs-field">
+                  <span>How to Engage (one per line)</span>
+                  <textarea id="vs-sb-res-eng" rows="4">${esc((d.research?.howToEngage || []).join("\n"))}</textarea>
+                </label>
+                <label class="vs-field">
+                  <span>Surprising Facts (one per line)</span>
+                  <textarea id="vs-sb-res-facts" rows="4">${esc((d.research?.surprisingFacts || []).join("\n"))}</textarea>
+                </label>
+              </div>
+              <label class="vs-field">
+                <span>Contrast Moments (one per line)</span>
+                <textarea id="vs-sb-res-con" rows="3">${esc((d.research?.contrastMoments || []).join("\n"))}</textarea>
+              </label>
+              <div class="vs-row-between">
+                <button type="button" class="vs-btn vs-btn-ghost" data-sb-step="1">← Back to Topic</button>
+                <button type="button" class="vs-btn vs-btn-primary" id="vs-sb-gen-hooks">Generate 6 Hook Options →</button>
+              </div>
+            </div>
+          ` : d.step === 3 ? `
+            <div class="vs-stack-md">
+              <div class="vs-row-between">
+                <h2 class="vs-h2">Choose or Edit Your Hook</h2>
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-sb-more-hooks">✦ Generate More Hooks</button>
+              </div>
+              ${d.hooks?.length ? `
+                <div class="vs-card-grid-2">
+                  ${d.hooks.map((h, i) => `
+                    <button type="button" class="vs-hook-pick ${d.selectedHook === h.text ? "active" : ""}" data-pick-hook="${i}">
+                      <div class="vs-row-between">
+                        <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(h.style || "Hook"))}</span>
+                        <span class="vs-muted-sm">${esc(sanitizeLabel(h.inspiredBy || ""))}</span>
+                      </div>
+                      <p class="vs-mt-8"><strong>"${esc(h.text || "")}"</strong></p>
+                      ${h.visualCue ? `<div class="vs-muted-sm vs-mt-4">Visual: ${esc(h.visualCue)}</div>` : ""}
+                    </button>`).join("")}
+                </div>` : `<div class="vs-empty-inline">Click "Generate More Hooks" to create 6 tailored opening lines.</div>`}
+              <label class="vs-field">
+                <span>Selected Spoken Hook (editable)</span>
+                <textarea id="vs-sb-sel-hook" rows="2" placeholder="Pick a hook above or write your own opening line…">${esc(d.selectedHook || "")}</textarea>
+              </label>
+              <div class="vs-row-between">
+                <button type="button" class="vs-btn vs-btn-ghost" data-sb-step="2">← Back to Research</button>
+                <button type="button" class="vs-btn vs-btn-primary" id="vs-sb-gen-script">Write Full Script →</button>
+              </div>
+            </div>
+          ` : `
+            <div class="vs-stack-md">
+              <div class="vs-row-between vs-wrap">
+                <div class="vs-row-gap">
+                  <h2 class="vs-h2">Film-Ready Script</h2>
+                  <span class="vs-pill vs-pill-neutral" id="vs-sb-wc">${wc} words</span>
+                  <span class="vs-pill vs-pill-blue" id="vs-sb-dur">~${fmtDur(estSec)} spoken</span>
+                </div>
+                <div class="vs-row-gap">
+                  <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-sb-rewrite">↻ Rewrite</button>
+                  <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-sb-copy">Copy</button>
+                  <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-sb-save-asset">Save to Asset Library</button>
+                </div>
+              </div>
+              <textarea id="vs-sb-final-script" class="vs-script-editor" rows="16" placeholder="Your generated script will appear here…">${esc(d.script || "")}</textarea>
+              <div class="vs-row-between">
+                <button type="button" class="vs-btn vs-btn-ghost" data-sb-step="3">← Back to Hooks</button>
+                <button type="button" class="vs-btn vs-btn-primary" id="vs-sb-save-done">Save Script ✓</button>
+              </div>
+            </div>
+          `}
+        </div>
+      </div>`;
+
+    const buildSourcePayload = () => {
+      if (!d.sourceShortCode) return null;
+      const r = rows.find((x) => x.shortCode === d.sourceShortCode);
+      if (!r) return null;
+      return { creator: r.creator_username, ratio: r.ratio, plays: r.plays, hook: r.hook, format: r.breakdown?.format?.category || "", transcript: r.transcript || "" };
+    };
+
+    const runStep = async (stepName, btnEl, onSuccess) => {
+      const orig = btnEl.textContent;
+      btnEl.disabled = true;
+      btnEl.textContent = "Generating with AI…";
+      try {
+        const res = await runScriptStepApi(stepName, {
+          topic: d.topic,
+          customPrompt: `${d.customPrompt || ""}${d.avatarName ? ` Target avatar: ${d.avatarName}.` : ""}`.trim(),
+          sourceReel: buildSourcePayload(),
+          research: d.research,
+          selectedHook: d.selectedHook,
+        });
+        onSuccess(res);
+        persistDraft(d);
+        renderScriptBuilder(container, { id: d.id });
+      } catch (err) {
+        toast(err.message || "AI generation failed — verify local server on :4747", "error");
+        btnEl.disabled = false;
+        btnEl.textContent = orig;
+      }
+    };
+
+    container.querySelector("#vs-sb-back")?.addEventListener("click", () => navigate("scripts"));
+    container.querySelector("#vs-sb-save-draft")?.addEventListener("click", () => { persistDraft(d); toast("Draft saved", "success"); });
+    container.querySelectorAll("[data-sb-step]").forEach((b) => b.addEventListener("click", () => { d.step = Number(b.getAttribute("data-sb-step")); renderScriptBuilder(container, { id: d.id }); }));
+
+    if (d.step === 1) {
+      container.querySelector("#vs-sb-title")?.addEventListener("input", (e) => { d.title = e.target.value; });
+      container.querySelector("#vs-sb-topic")?.addEventListener("input", (e) => { d.topic = e.target.value; });
+      container.querySelector("#vs-sb-custom")?.addEventListener("input", (e) => { d.customPrompt = e.target.value; });
+      container.querySelector("#vs-sb-avatar")?.addEventListener("change", (e) => { d.avatarName = e.target.value; });
+      container.querySelector("#vs-sb-ref")?.addEventListener("change", (e) => {
+        d.sourceShortCode = e.target.value;
+        const r = rows.find((x) => x.shortCode === d.sourceShortCode);
+        d.sourceCreator = r ? r.creator_username : "";
+      });
+      container.querySelector("#vs-sb-gen-research")?.addEventListener("click", (e) => {
+        if (!d.topic.trim()) { toast("Describe your video topic first", "error"); return; }
+        runStep("research", e.currentTarget, (res) => {
+          d.research = {
+            executiveSummary: res.executiveSummary || "",
+            howToEngage: Array.isArray(res.howToEngage) ? res.howToEngage : [],
+            surprisingFacts: Array.isArray(res.surprisingFacts) ? res.surprisingFacts : [],
+            contrastMoments: Array.isArray(res.contrastMoments) ? res.contrastMoments : [],
+          };
+          d.step = 2;
+        });
+      });
+    } else if (d.step === 2) {
+      const readLines = (sel) => (container.querySelector(sel)?.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+      const syncResearch = () => {
+        d.research = {
+          executiveSummary: container.querySelector("#vs-sb-res-sum")?.value || "",
+          howToEngage: readLines("#vs-sb-res-eng"),
+          surprisingFacts: readLines("#vs-sb-res-facts"),
+          contrastMoments: readLines("#vs-sb-res-con"),
+        };
+      };
+      ["#vs-sb-res-sum", "#vs-sb-res-eng", "#vs-sb-res-facts", "#vs-sb-res-con"].forEach((s) => container.querySelector(s)?.addEventListener("input", syncResearch));
+      container.querySelector("#vs-sb-regen-research")?.addEventListener("click", (e) => {
+        runStep("research", e.currentTarget, (res) => {
+          d.research = {
+            executiveSummary: res.executiveSummary || "",
+            howToEngage: Array.isArray(res.howToEngage) ? res.howToEngage : [],
+            surprisingFacts: Array.isArray(res.surprisingFacts) ? res.surprisingFacts : [],
+            contrastMoments: Array.isArray(res.contrastMoments) ? res.contrastMoments : [],
+          };
+        });
+      });
+      container.querySelector("#vs-sb-gen-hooks")?.addEventListener("click", (e) => {
+        syncResearch();
+        runStep("hooks", e.currentTarget, (res) => {
+          if (Array.isArray(res.hooks) && res.hooks.length) {
+            d.hooks = res.hooks;
+            if (!d.selectedHook) d.selectedHook = res.hooks[0].text || "";
+          }
+          d.step = 3;
+        });
+      });
+    } else if (d.step === 3) {
+      container.querySelectorAll("[data-pick-hook]").forEach((b) => b.addEventListener("click", () => {
+        const hk = d.hooks[Number(b.getAttribute("data-pick-hook"))];
+        if (hk) { d.selectedHook = hk.text || ""; renderScriptBuilder(container, { id: d.id }); }
+      }));
+      container.querySelector("#vs-sb-sel-hook")?.addEventListener("input", (e) => { d.selectedHook = e.target.value; });
+      container.querySelector("#vs-sb-more-hooks")?.addEventListener("click", (e) => {
+        runStep("hooks", e.currentTarget, (res) => {
+          if (Array.isArray(res.hooks)) d.hooks = [...res.hooks, ...(d.hooks || [])].slice(0, 12);
+        });
+      });
+      container.querySelector("#vs-sb-gen-script")?.addEventListener("click", (e) => {
+        runStep("script", e.currentTarget, (res) => {
+          if (res.title) d.title = res.title;
+          d.script = res.script || "";
+          d.step = 4;
+        });
+      });
+    } else {
+      container.querySelector("#vs-sb-final-script")?.addEventListener("input", (e) => {
+        d.script = e.target.value;
+        const w = d.script.trim() ? d.script.trim().split(/\s+/).length : 0;
+        const wcEl = container.querySelector("#vs-sb-wc");
+        const durEl = container.querySelector("#vs-sb-dur");
+        if (wcEl) wcEl.textContent = `${w} words`;
+        if (durEl) durEl.textContent = `~${fmtDur(Math.round(w / 2.6))} spoken`;
+      });
+      container.querySelector("#vs-sb-rewrite")?.addEventListener("click", (e) => {
+        runStep("script", e.currentTarget, (res) => {
+          if (res.title) d.title = res.title;
+          d.script = res.script || d.script;
+        });
+      });
+      container.querySelector("#vs-sb-copy")?.addEventListener("click", () => copyText(d.script || "", "Script copied"));
+      container.querySelector("#vs-sb-save-done")?.addEventListener("click", () => { persistDraft(d); toast("Script saved", "success"); });
+      container.querySelector("#vs-sb-save-asset")?.addEventListener("click", () => {
+        persistDraft(d);
+        const b = getBrain();
+        const existing = Array.isArray(b.attachedAssets) ? b.attachedAssets : [];
+        saveBrain({
+          attachedAssets: [{
+            id: "al_" + Date.now(),
+            title: d.title || "Video Script",
+            type: "Video Script",
+            origin: "ai",
+            url: "",
+            content: d.script || "",
+            createdAt: new Date().toISOString().slice(0, 10),
+          }, ...existing],
+        });
+        toast("Saved script to workspace Asset Library", "success");
+      });
+    }
+  }
+
+  /* ───────────────────────────── 9. PROJECTS & PROJECTS/:ID ──────────────── */
+
+  function openProjectFormModal(existing, onDone) {
+    openModal({
+      title: existing ? "Rename Project Folder" : "New Project Folder",
+      subtitle: "Organize reference videos by campaign, series, or client angle.",
+      width: "460px",
+      bodyHtml: `
+        <form id="vs-proj-form" class="vs-form">
+          <label class="vs-field">
+            <span>Folder Name</span>
+            <input type="text" id="vs-proj-name" required value="${esc(existing?.name || "")}" placeholder="e.g. Launch Week Hooks" />
+          </label>
+          <label class="vs-field">
+            <span>Notes (optional)</span>
+            <textarea id="vs-proj-notes" rows="3" placeholder="What are you collecting in this folder?">${esc(existing?.notes || "")}</textarea>
+          </label>
+          <div class="vs-modal-actions">
+            <button type="button" class="vs-btn vs-btn-ghost" data-vs-cancel>Cancel</button>
+            <button type="submit" class="vs-btn vs-btn-primary">${existing ? "Save Changes" : "Create Folder"}</button>
+          </div>
+        </form>`,
+      onMount: (modal) => {
+        modal.querySelector("[data-vs-cancel]")?.addEventListener("click", closeModal);
+        modal.querySelector("#vs-proj-form")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const name = modal.querySelector("#vs-proj-name").value.trim();
+          const notes = modal.querySelector("#vs-proj-notes").value.trim();
+          if (!name) return;
+          const cur = getStudioState();
+          if (existing) {
+            updateStudioState({ projects: cur.projects.map((p) => p.id === existing.id ? { ...p, name, notes, updatedAt: new Date().toISOString() } : p) });
+            toast("Folder updated", "success");
+          } else {
+            updateStudioState({ projects: [{ id: "proj_" + Date.now(), name, notes, videoIds: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, ...cur.projects] });
+            toast(`Created "${name}"`, "success");
+          }
+          closeModal();
+          if (typeof onDone === "function") onDone();
+        });
+      },
+    });
+  }
+
+  function renderProjects(container) {
+    setBreadcrumb([{ label: "Projects", route: "projects" }]);
+    const st = getStudioState();
+    const rows = getWorkspaceRows();
+    const byCode = new Map(rows.map((r) => [r.shortCode, r]));
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Projects</h1>
+            <p class="vs-sub">Inspiration video folders scoped to this workspace.</p>
+          </div>
+          <button type="button" class="vs-btn vs-btn-primary" id="vs-new-proj-btn">+ New Project</button>
+        </header>
+
+        ${st.projects.length ? `
+          <div class="vs-card-grid-3">
+            ${st.projects.map((p) => {
+              const vids = (p.videoIds || []).map((id) => byCode.get(id)).filter(Boolean);
+              return `
+                <article class="vs-proj-card">
+                  <div class="vs-proj-main" data-open-proj="${esc(p.id)}" role="button" tabindex="0">
+                    <div class="vs-row-between">
+                      <span class="vs-proj-ico">📁</span>
+                      <span class="vs-pill vs-pill-neutral">${vids.length} video${vids.length === 1 ? "" : "s"}</span>
+                    </div>
+                    <h3 class="vs-h3 vs-mt-10">${esc(p.name)}</h3>
+                    <p class="vs-muted-sm vs-mt-4">${esc(p.notes || "Click to inspect saved videos and export.")}</p>
+                    <div class="vs-muted-xs vs-mt-10">Updated ${esc(relDate(p.updatedAt || p.createdAt))}</div>
+                  </div>
+                  <div class="vs-proj-foot">
+                    <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-ren-proj="${esc(p.id)}">Rename</button>
+                    <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-danger-text" data-del-proj="${esc(p.id)}">Delete</button>
+                  </div>
+                </article>`;
+            }).join("")}
+          </div>
+        ` : `
+          <div class="vs-empty-box">
+            <strong>No project folders yet</strong>
+            <p class="vs-muted-sm">Create a folder to group winning outlier videos for upcoming shoots or campaigns.</p>
+            <div class="vs-mt-12"><button type="button" class="vs-btn vs-btn-primary" id="vs-empty-proj-btn">+ New Project</button></div>
+          </div>`}
+      </div>`;
+
+    container.querySelector("#vs-new-proj-btn")?.addEventListener("click", () => openProjectFormModal(null, () => renderProjects(container)));
+    container.querySelector("#vs-empty-proj-btn")?.addEventListener("click", () => openProjectFormModal(null, () => renderProjects(container)));
+    container.querySelectorAll("[data-open-proj]").forEach((el) => el.addEventListener("click", () => navigate(`projects/${el.getAttribute("data-open-proj")}`)));
+    container.querySelectorAll("[data-ren-proj]").forEach((b) => b.addEventListener("click", () => {
+      const p = st.projects.find((x) => x.id === b.getAttribute("data-ren-proj"));
+      if (p) openProjectFormModal(p, () => renderProjects(container));
+    }));
+    container.querySelectorAll("[data-del-proj]").forEach((b) => b.addEventListener("click", () => {
+      const id = b.getAttribute("data-del-proj");
+      updateStudioState({ projects: st.projects.filter((x) => x.id !== id) });
+      toast("Project folder deleted");
+      renderProjects(container);
+    }));
+  }
+
+  function renderProjectDetail(container, params) {
+    const id = params?.id || "";
+    const st = getStudioState();
+    const proj = st.projects.find((p) => p.id === id);
+    if (!proj) { renderProjects(container); return; }
+
+    setBreadcrumb([{ label: "Projects", route: "projects" }, { label: proj.name, route: `projects/${proj.id}` }]);
+    const rows = getWorkspaceRows();
+    const byCode = new Map(rows.map((r) => [r.shortCode, r]));
+    const videos = (proj.videoIds || []).map((c) => byCode.get(c)).filter(Boolean);
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <div class="vs-row-between vs-mb-12">
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-pd-back">← All Projects</button>
+          <div class="vs-row-gap">
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-pd-rename">Rename</button>
+            <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-pd-export">Export Project JSON</button>
+          </div>
+        </div>
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">${esc(proj.name)}</h1>
+            <p class="vs-sub">${videos.length} saved video${videos.length === 1 ? "" : "s"} in this folder.</p>
+          </div>
+        </header>
+
+        <div class="vs-card-box vs-mb-16">
+          <label class="vs-field">
+            <span>Project Notes</span>
+            <textarea id="vs-pd-notes" rows="2" placeholder="Add brief notes for this shoot or campaign…">${esc(proj.notes || "")}</textarea>
+          </label>
+        </div>
+
+        ${videos.length
+          ? `<div class="vs-video-grid-4">${videos.map((r) => renderVideoCardHtml(r, { removeBtn: true })).join("")}</div>`
+          : `<div class="vs-empty-box"><strong>No videos saved in this folder yet</strong><p class="vs-muted-sm">Open any video breakdown and press <kbd>A</kbd> (Add to Project) to collect clips here.</p></div>`}
+      </div>`;
+
+    bindVideoCardClicks(container, videos);
+    container.querySelector("#vs-pd-back")?.addEventListener("click", () => navigate("projects"));
+    container.querySelector("#vs-pd-rename")?.addEventListener("click", () => openProjectFormModal(proj, () => renderProjectDetail(container, params)));
+    container.querySelector("#vs-pd-notes")?.addEventListener("input", (e) => {
+      const cur = getStudioState();
+      updateStudioState({ projects: cur.projects.map((p) => p.id === proj.id ? { ...p, notes: e.target.value, updatedAt: new Date().toISOString() } : p) });
+    });
+    container.querySelector("#vs-pd-export")?.addEventListener("click", () => {
+      downloadFile(`project-${proj.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.json`, JSON.stringify({ project: proj, videos }, null, 2), "application/json;charset=utf-8");
+      toast("Exported Project JSON", "success");
+    });
+    container.querySelectorAll("[data-remove-from-project]").forEach((btn) => btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const sc = btn.getAttribute("data-remove-from-project");
+      const cur = getStudioState();
+      updateStudioState({
+        projects: cur.projects.map((p) => p.id === proj.id ? { ...p, videoIds: (p.videoIds || []).filter((x) => x !== sc), updatedAt: new Date().toISOString() } : p),
+      });
+      toast("Removed video from project");
+      renderProjectDetail(container, params);
+    }));
+  }
+
+  /* ───────────────────────────── 10. CHANNELS (DISCOVERY & WATCHLIST) ────── */
+
+  const chanState = {
+    tab: "suggested",
+    query: "",
+    platform: "youtube",
+    size: "all",
+    loading: false,
+    results: [],
+    note: "",
+    loadedSuggested: false,
+  };
+
+  async function runChannelDiscovery(container) {
+    chanState.loading = true;
+    renderChannels(container, true);
+    try {
+      const mode = chanState.tab === "describe" ? "describe" : chanState.tab === "search" ? "search" : "suggested";
+      const q = chanState.size !== "all" && chanState.tab === "describe"
+        ? `${chanState.query} ${chanState.size} channel`.trim()
+        : chanState.query.trim();
+      const qs = new URLSearchParams({
+        mode,
+        platform: chanState.platform || "youtube",
+        q,
+        limit: "12",
+      });
+      const res = await apiGet(`/api/creators/discover?${qs.toString()}`);
+      chanState.results = Array.isArray(res.creators) ? res.creators : [];
+      chanState.note = res.note || "";
+    } catch (err) {
+      chanState.note = err.message || "Could not reach /api/creators/discover";
+    } finally {
+      chanState.loading = false;
+      renderChannels(container, true);
+    }
+  }
+
+  async function trackCreatorInWorkspace(card, triggerSync) {
+    const ws = activeWorkspace();
+    const handle = String(card.handle || card.username || "").trim().replace(/^@/, "");
+    if (!handle) return;
+    const plat = (card.platform || "youtube").toLowerCase();
+    const st = getStudioState();
+    const nextRemoved = st.removedCreators.filter((h) => h.toLowerCase() !== handle.toLowerCase());
+    const entry = {
+      handle,
+      username: handle,
+      fullName: card.name || handle,
+      platform: plat,
+      followers: Number(card.followerCount || 0),
+      url: card.url || card.trackTarget || "",
+      addedAt: new Date().toISOString(),
+    };
+    const nextWatch = [entry, ...st.watchlistCreators.filter((c) => c.handle.toLowerCase() !== handle.toLowerCase())];
+    if (typeof OL.addWorkspaceCreator === "function") OL.addWorkspaceCreator(entry);
+    updateStudioState({ watchlistCreators: nextWatch, removedCreators: nextRemoved });
+
+    if (triggerSync) {
+      try {
+        const res = await apiPost("/api/socials/sync", {
+          platform: plat,
+          handle: card.trackTarget || card.url || handle,
+          workspaceId: ws.id,
+          role: "watchlist",
+          limit: 18,
+        });
+        const items = Array.isArray(res.items) ? res.items : [];
+        if (items.length) {
+          const cur = getStudioState();
+          const normed = items.map((it) => normalizeRow({ ...it, platform: it.platform || plat, creator_handle: handle, creator_username: it.creator_username || handle }, cur.breakdownOverrides));
+          const existingCodes = new Set(normed.map((x) => x.shortCode));
+          updateStudioState({ addedVideos: [...normed, ...cur.addedVideos.filter((x) => !existingCodes.has(x.shortCode))] });
+          toast(`Tracked @${handle} & synced ${items.length} videos`, "success");
+          return;
+        }
+        toast(`Tracked @${handle} in ${ws.name}`, "success");
+      } catch (err) {
+        toast(`Added @${handle} to watchlist (sync note: ${err.message || "offline"})`);
+      }
+    } else {
+      toast(`Added @${handle} to ${ws.name} watchlist`, "success");
+    }
+  }
+
+  function renderChannels(container, skipAutoLoad) {
+    setBreadcrumb([{ label: "Channels & Watchlist", route: "channels" }]);
+    const ws = activeWorkspace();
+    const creators = getWorkspaceCreators();
+    const rows = getWorkspaceRows();
+    const countByHandle = new Map();
+    rows.forEach((r) => {
+      const h = r.creator_handle.toLowerCase();
+      countByHandle.set(h, (countByHandle.get(h) || 0) + 1);
+    });
+    const trackedSet = new Set(creators.map((c) => c.handle.toLowerCase()));
+
+    if (!skipAutoLoad && chanState.tab === "suggested" && !chanState.loadedSuggested && !chanState.results.length) {
+      chanState.loadedSuggested = true;
+      runChannelDiscovery(container);
+      return;
+    }
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Channels</h1>
+            <p class="vs-sub">Discover creators across YouTube, TikTok, Instagram, and Facebook — tracked cleanly inside ${esc(ws.name)}.</p>
+          </div>
+        </header>
+
+        <div class="vs-channels-layout">
+          <section class="vs-card-box vs-stack-md">
+            <div class="vs-tabs">
+              ${[
+                ["suggested", "Suggested"],
+                ["describe", "Describe"],
+                ["search", "Search"],
+                ["url", "Add URL"],
+              ].map(([k, lbl]) => `<button type="button" class="vs-tab ${chanState.tab === k ? "active" : ""}" data-ch-tab="${k}">${lbl}</button>`).join("")}
+            </div>
+
+            ${chanState.tab === "url" ? `
+              <form id="vs-ch-url-form" class="vs-form">
+                <label class="vs-field">
+                  <span>Creator Profile URL</span>
+                  <input type="url" id="vs-ch-url-input" required placeholder="https://www.youtube.com/@creator or https://www.instagram.com/handle/ or https://www.tiktok.com/@handle" />
+                </label>
+                <div class="vs-row-gap">
+                  <button type="submit" class="vs-btn vs-btn-primary" id="vs-ch-url-submit">+ Track &amp; Pull Videos</button>
+                  <span class="vs-muted-sm">Pulls recent videos directly into ${esc(ws.name)}.</span>
+                </div>
+              </form>
+            ` : `
+              <form id="vs-ch-disc-form" class="vs-stack-sm">
+                <div class="vs-inline-form">
+                  <input type="search" id="vs-ch-q" value="${esc(chanState.query)}" placeholder="${chanState.tab === "describe" ? "Describe the niche, style, or audience you want (e.g. solo founders teaching AI agents)…" : chanState.tab === "search" ? "Search creator name, keyword, or @handle…" : "Optional filter keyword for suggested creators…"}" />
+                  <select id="vs-ch-plat" class="vs-select">
+                    <option value="all" ${chanState.platform === "all" ? "selected" : ""}>All Platforms</option>
+                    <option value="youtube" ${chanState.platform === "youtube" ? "selected" : ""}>YouTube</option>
+                    <option value="tiktok" ${chanState.platform === "tiktok" ? "selected" : ""}>TikTok</option>
+                    <option value="instagram" ${chanState.platform === "instagram" ? "selected" : ""}>Instagram</option>
+                    <option value="facebook" ${chanState.platform === "facebook" ? "selected" : ""}>Facebook</option>
+                  </select>
+                  ${chanState.tab === "describe" ? `
+                    <select id="vs-ch-size" class="vs-select">
+                      <option value="all" ${chanState.size === "all" ? "selected" : ""}>Any size</option>
+                      <option value="micro" ${chanState.size === "micro" ? "selected" : ""}>Micro (&lt;50K)</option>
+                      <option value="mid" ${chanState.size === "mid" ? "selected" : ""}>Mid (50K–500K)</option>
+                      <option value="large" ${chanState.size === "large" ? "selected" : ""}>Large (500K+)</option>
+                    </select>` : ""}
+                  <button type="submit" class="vs-btn vs-btn-primary" ${chanState.loading ? "disabled" : ""}>${chanState.loading ? "Searching…" : "Discover"}</button>
+                </div>
+              </form>
+
+              ${chanState.note ? `<div class="vs-muted-sm">${esc(chanState.note)}</div>` : ""}
+
+              <div class="vs-disc-grid">
+                ${chanState.loading
+                  ? `<div class="vs-empty-inline">Discovering live creator profiles…</div>`
+                  : chanState.results.length
+                    ? chanState.results.map((c, i) => {
+                        const h = String(c.handle || "").replace(/^@/, "").toLowerCase();
+                        const tracked = trackedSet.has(h);
+                        return `
+                          <article class="vs-disc-card">
+                            <div class="vs-row-between">
+                              <div>
+                                <strong>${esc(c.name || c.handle)}</strong>
+                                <div class="vs-muted-sm">@${esc(h)} · ${esc(platformLabel(c.platform || "youtube"))}</div>
+                              </div>
+                              <button type="button" class="vs-btn ${tracked ? "vs-btn-ghost" : "vs-btn-primary"} vs-btn-xs" data-track-idx="${i}" ${tracked ? "disabled" : ""}>${tracked ? "✓ Tracked" : "+ Track"}</button>
+                            </div>
+                            <p class="vs-muted-sm vs-mt-6">${esc(c.description || c.niche || "")}</p>
+                            <div class="vs-metric-row vs-mt-8">
+                              ${c.followers ? `<span class="vs-pill vs-pill-neutral">${esc(c.followers)} followers</span>` : ""}
+                              ${c.medianViewsFormatted ? `<span class="vs-pill vs-pill-blue">Med ${esc(c.medianViewsFormatted)}</span>` : ""}
+                              ${c.niche ? `<span class="vs-pill vs-pill-yellow">${esc(c.niche)}</span>` : ""}
+                            </div>
+                          </article>`;
+                      }).join("")
+                    : `<div class="vs-empty-inline">Run a search or browse Suggested creators to start tracking.</div>`}
+              </div>
+            `}
+          </section>
+
+          <aside class="vs-watchlist-rail">
+            <div class="vs-row-between vs-mb-12">
+              <h2 class="vs-h3">Your Watchlist</h2>
+              <span class="vs-pill vs-pill-neutral">${creators.length}</span>
+            </div>
+            ${creators.length ? `
+              <div class="vs-stack-sm">
+                ${creators.map((c) => `
+                  <div class="vs-watch-row">
+                    <div>
+                      <strong>@${esc(c.username)}</strong>
+                      <div class="vs-muted-xs">${esc(platformLabel(c.platform || "instagram"))} · ${countByHandle.get(c.handle.toLowerCase()) || c.reels_in_window || 0} videos</div>
+                    </div>
+                    <div class="vs-row-gap-xs">
+                      <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-sync-creator="${esc(c.handle)}" data-sync-plat="${esc(c.platform || "instagram")}">Sync</button>
+                      <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-danger-text" data-rm-creator="${esc(c.handle)}">✕</button>
+                    </div>
+                  </div>`).join("")}
+              </div>
+            ` : `<div class="vs-empty-inline">No creators tracked in ${esc(ws.name)} yet. Click <strong>+ Track</strong> on the left.</div>`}
+          </aside>
+        </div>
+      </div>`;
+
+    container.querySelectorAll("[data-ch-tab]").forEach((b) => b.addEventListener("click", () => {
+      chanState.tab = b.getAttribute("data-ch-tab");
+      if (chanState.tab === "suggested") runChannelDiscovery(container);
+      else renderChannels(container, true);
+    }));
+
+    container.querySelector("#vs-ch-disc-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      chanState.query = container.querySelector("#vs-ch-q")?.value || "";
+      chanState.platform = container.querySelector("#vs-ch-plat")?.value || "youtube";
+      const sz = container.querySelector("#vs-ch-size");
+      if (sz) chanState.size = sz.value;
+      runChannelDiscovery(container);
+    });
+
+    container.querySelector("#vs-ch-url-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const rawUrl = container.querySelector("#vs-ch-url-input").value.trim();
+      const btn = container.querySelector("#vs-ch-url-submit");
+      btn.disabled = true;
+      btn.textContent = "Tracking & syncing…";
+      const plat = rawUrl.includes("youtu") ? "youtube" : rawUrl.includes("tiktok") ? "tiktok" : rawUrl.includes("facebook") ? "facebook" : "instagram";
+      const handleMatch = rawUrl.match(/@([A-Za-z0-9._-]+)/) || rawUrl.match(/(?:instagram\.com|facebook\.com|tiktok\.com|youtube\.com)\/([A-Za-z0-9._-]+)/i);
+      const handle = (handleMatch && handleMatch[1]) || "creator_" + Date.now();
+      await trackCreatorInWorkspace({ handle, name: handle, platform: plat, url: rawUrl, trackTarget: rawUrl }, true);
+      renderChannels(container, true);
+    });
+
+    container.querySelectorAll("[data-track-idx]").forEach((b) => b.addEventListener("click", async () => {
+      const card = chanState.results[Number(b.getAttribute("data-track-idx"))];
+      if (!card) return;
+      b.disabled = true;
+      b.textContent = "Syncing…";
+      await trackCreatorInWorkspace(card, true);
+      renderChannels(container, true);
+    }));
+
+    container.querySelectorAll("[data-sync-creator]").forEach((b) => b.addEventListener("click", async () => {
+      const handle = b.getAttribute("data-sync-creator");
+      const plat = b.getAttribute("data-sync-plat") || "instagram";
+      b.disabled = true;
+      b.textContent = "…";
+      await trackCreatorInWorkspace({ handle, platform: plat }, true);
+      renderChannels(container, true);
+    }));
+
+    container.querySelectorAll("[data-rm-creator]").forEach((b) => b.addEventListener("click", () => {
+      const handle = b.getAttribute("data-rm-creator");
+      const cur = getStudioState();
+      updateStudioState({
+        watchlistCreators: cur.watchlistCreators.filter((c) => c.handle.toLowerCase() !== handle.toLowerCase()),
+        removedCreators: Array.from(new Set([...cur.removedCreators, handle.toLowerCase()])),
+      });
+      toast(`Removed @${handle} from ${ws.name} watchlist`);
+      renderChannels(container, true);
+    }));
+  }
+
+  /* ───────────────────────────── 11. SOCIALS (MY SOCIALS LIVE SYNC) ──────── */
+
+  function persistSyncedSocial(account, items) {
+    const cur = getStudioState();
+    const plat = (account.platform || "instagram").toLowerCase();
+    const handle = String(account.handle || "").replace(/^@/, "");
+    const record = {
+      ...account,
+      platform: plat,
+      handle: "@" + handle,
+      videoCount: Number(account.videoCount != null ? account.videoCount : items.length),
+      syncedAt: account.syncedAt || new Date().toISOString(),
+    };
+    const nextSocials = [
+      record,
+      ...cur.connectedSocials.filter((s) => !(s.platform === plat && String(s.handle || "").replace(/^@/, "").toLowerCase() === handle.toLowerCase())),
+    ];
+    const logEntry = {
+      id: "log_" + Date.now(),
+      at: new Date().toISOString(),
+      platform: plat,
+      handle: "@" + handle,
+      videoCount: record.videoCount,
+      followers: record.followers || fmtNum(record.followerCount || 0),
+      medianViews: record.medianViewsFormatted || fmtNum(record.medianViews || 0),
+      note: record.note || `Pulled ${items.length} real videos via live sync`,
+    };
+    updateStudioState({
+      connectedSocials: nextSocials,
+      syncLogs: [logEntry, ...cur.syncLogs].slice(0, 30),
+    });
+  }
+
+  function openConnectSocialModal(onDone) {
+    const ws = activeWorkspace();
+    openModal({
+      title: "Connect Social Account",
+      subtitle: `Link an owned YouTube, TikTok, Instagram, or Facebook account to ${ws.name} and run a live sync.`,
+      width: "500px",
+      bodyHtml: `
+        <form id="vs-soc-form" class="vs-form">
+          <label class="vs-field">
+            <span>Platform</span>
+            <select id="vs-soc-plat">
+              <option value="youtube">YouTube</option>
+              <option value="tiktok">TikTok</option>
+              <option value="instagram">Instagram</option>
+              <option value="facebook">Facebook</option>
+            </select>
+          </label>
+          <label class="vs-field">
+            <span>Handle or Profile URL</span>
+            <input type="text" id="vs-soc-handle" required placeholder="@yourhandle or https://youtube.com/@yourhandle" />
+          </label>
+          <div id="vs-soc-err" class="vs-muted-sm"></div>
+          <div class="vs-modal-actions">
+            <button type="button" class="vs-btn vs-btn-ghost" data-vs-cancel>Cancel</button>
+            <button type="submit" class="vs-btn vs-btn-primary" id="vs-soc-submit">Connect &amp; Sync Now</button>
+          </div>
+        </form>`,
+      onMount: (modal) => {
+        modal.querySelector("[data-vs-cancel]")?.addEventListener("click", closeModal);
+        modal.querySelector("#vs-soc-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const platform = modal.querySelector("#vs-soc-plat").value;
+          const handle = modal.querySelector("#vs-soc-handle").value.trim();
+          const btn = modal.querySelector("#vs-soc-submit");
+          const errEl = modal.querySelector("#vs-soc-err");
+          btn.disabled = true;
+          btn.textContent = "Running live sync…";
+          errEl.textContent = "Fetching real profile followers & recent videos…";
+          try {
+            const res = await apiPost("/api/socials/sync", {
+              platform,
+              handle,
+              workspaceId: ws.id,
+              role: "owned",
+              limit: 18,
+            });
+            if (res?.account) {
+              persistSyncedSocial(res.account, res.items || []);
+              toast(`Connected ${res.account.handle} (${res.account.videoCount} videos synced)`, "success");
+              closeModal();
+              if (typeof onDone === "function") onDone();
+            } else {
+              throw new Error("No account summary returned");
+            }
+          } catch (err) {
+            errEl.innerHTML = `<span class="vs-err">${esc(err.message || "Sync failed — verify handle and local server on :4747")}</span>`;
+            btn.disabled = false;
+            btn.textContent = "Connect & Sync Now";
+          }
+        });
+      },
+    });
+  }
+
+  function renderSocials(container) {
+    setBreadcrumb([{ label: "My Socials", route: "socials" }]);
+    const ws = activeWorkspace();
+    const socials = getWorkspaceSocials();
+    const st = getStudioState();
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">My Socials · ${esc(ws.name)}</h1>
+            <p class="vs-sub">Live verified social connections for this workspace. Zero synthetic metrics — every count comes straight from live sync responses.</p>
+          </div>
+          <button type="button" class="vs-btn vs-btn-primary" id="vs-soc-add-btn">+ Connect Social Account</button>
+        </header>
+
+        ${socials.length ? `
+          <div class="vs-card-grid-2">
+            ${socials.map((s, i) => `
+              <article class="vs-card-box vs-stack-sm">
+                <div class="vs-row-between">
+                  <div class="vs-row-gap">
+                    <span class="vs-plat-pill vs-plat-${esc(s.platform)}">${esc(platformLabel(s.platform))}</span>
+                    <strong>${esc(s.handle)}</strong>
+                  </div>
+                  <div class="vs-row-gap-xs">
+                    <button type="button" class="vs-btn vs-btn-primary vs-btn-xs" data-sync-own="${i}">↻ Sync Now</button>
+                    <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-danger-text" data-del-own="${i}">✕</button>
+                  </div>
+                </div>
+                <div class="vs-soc-metrics">
+                  <div>
+                    <span class="vs-eyebrow">Followers</span>
+                    <strong>${esc(s.followers && s.followers !== "—" ? s.followers : (s.followerCount ? fmtNum(s.followerCount) : "—"))}</strong>
+                  </div>
+                  <div>
+                    <span class="vs-eyebrow">Median Views</span>
+                    <strong>${esc(s.medianViewsFormatted && s.medianViewsFormatted !== "—" ? s.medianViewsFormatted : fmtNum(s.medianViews || 0))}</strong>
+                  </div>
+                  <div>
+                    <span class="vs-eyebrow">Synced Videos</span>
+                    <strong>${Number(s.videoCount || 0)}</strong>
+                  </div>
+                  <div>
+                    <span class="vs-eyebrow">Last Synced</span>
+                    <strong>${esc(s.syncedAt ? relDate(s.syncedAt) : "Never")}</strong>
+                  </div>
+                </div>
+                ${s.note ? `<div class="vs-muted-xs">${esc(s.note)}</div>` : ""}
+              </article>
+            `).join("")}
+          </div>
+        ` : `
+          <div class="vs-empty-box">
+            <strong>No social accounts connected to ${esc(ws.name)} yet</strong>
+            <p class="vs-muted-sm">Connect your YouTube, TikTok, Instagram, or Facebook profile to verify real follower counts, median views, and synced videos.</p>
+            <div class="vs-mt-12"><button type="button" class="vs-btn vs-btn-primary" id="vs-soc-empty-btn">+ Connect Social Account</button></div>
+          </div>`}
+
+        <details class="vs-card-box vs-mt-16" ${st.syncLogs.length ? "open" : ""}>
+          <summary class="vs-summary-toggle"><strong>Sync Log</strong> <span class="vs-muted-sm">(${st.syncLogs.length} verified sync event${st.syncLogs.length === 1 ? "" : "s"})</span></summary>
+          ${st.syncLogs.length ? `
+            <div class="vs-table-wrap vs-mt-12">
+              <table class="vs-table">
+                <thead><tr><th>Time</th><th>Platform</th><th>Account</th><th>Videos</th><th>Followers</th><th>Median Views</th><th>Response Note</th></tr></thead>
+                <tbody>
+                  ${st.syncLogs.map((l) => `
+                    <tr>
+                      <td>${esc(relDate(l.at))}</td>
+                      <td>${esc(platformLabel(l.platform))}</td>
+                      <td><strong>${esc(l.handle)}</strong></td>
+                      <td>${l.videoCount}</td>
+                      <td>${esc(l.followers || "—")}</td>
+                      <td>${esc(l.medianViews || "—")}</td>
+                      <td class="vs-muted-sm">${esc(l.note || "OK")}</td>
+                    </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          ` : `<p class="vs-muted-sm vs-mt-8">Run a live sync to record verified counts here.</p>`}
+        </details>
+      </div>`;
+
+    container.querySelector("#vs-soc-add-btn")?.addEventListener("click", () => openConnectSocialModal(() => renderSocials(container)));
+    container.querySelector("#vs-soc-empty-btn")?.addEventListener("click", () => openConnectSocialModal(() => renderSocials(container)));
+
+    container.querySelectorAll("[data-sync-own]").forEach((b) => b.addEventListener("click", async () => {
+      const s = socials[Number(b.getAttribute("data-sync-own"))];
+      if (!s) return;
+      b.disabled = true;
+      b.textContent = "Syncing…";
+      try {
+        const res = await apiPost("/api/socials/sync", {
+          platform: s.platform,
+          handle: s.handle,
+          workspaceId: ws.id,
+          role: "owned",
+          limit: 18,
+        });
+        if (res?.account) {
+          persistSyncedSocial(res.account, res.items || []);
+          toast(`Synced ${res.account.handle}: ${res.account.videoCount} videos`, "success");
+        }
+      } catch (err) {
+        toast(err.message || "Live sync failed", "error");
+      } finally {
+        renderSocials(container);
+      }
+    }));
+
+    container.querySelectorAll("[data-del-own]").forEach((b) => b.addEventListener("click", () => {
+      const s = socials[Number(b.getAttribute("data-del-own"))];
+      if (!s) return;
+      const cur = getStudioState();
+      const h = String(s.handle || "").replace(/^@/, "").toLowerCase();
+      updateStudioState({
+        connectedSocials: cur.connectedSocials.filter((x) => !(x.platform === s.platform && String(x.handle || "").replace(/^@/, "").toLowerCase() === h)),
+      });
+      toast(`Disconnected ${s.handle}`);
+      renderSocials(container);
+    }));
+  }
+
+  /* ───────────────────────────── SCOPED STYLES ───────────────────────────── */
+
+  function injectStyles() {
+    if (document.getElementById("ol-vs-styles")) return;
+    const style = document.createElement("style");
+    style.id = "ol-vs-styles";
+    style.textContent = `
+      .vs-page { max-width: 1320px; margin: 0 auto; padding: 24px 28px 64px; display: flex; flex-direction: column; gap: 22px; }
+      .vs-page-head, .vs-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+      .vs-h1 { font-family: var(--font-display, "Sora", sans-serif); font-size: 26px; font-weight: 600; letter-spacing: -0.03em; color: var(--ink, #18181b); margin: 0; }
+      .vs-h2 { font-family: var(--font-display, "Sora", sans-serif); font-size: 18px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink, #18181b); margin: 0; }
+      .vs-h3 { font-family: var(--font-display, "Sora", sans-serif); font-size: 15.5px; font-weight: 600; color: var(--ink, #18181b); margin: 0; }
+      .vs-sub { color: var(--muted, #6b6a65); font-size: 14px; margin-top: 4px; }
+      .vs-muted-sm { color: var(--muted, #6b6a65); font-size: 12.5px; }
+      .vs-muted-xs { color: var(--muted-2, #94928a); font-size: 11.5px; }
+      .vs-muted-body { color: var(--ink-2, #3f3f46); font-size: 14px; line-height: 1.55; }
+      .vs-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted, #6b6a65); }
+      .vs-val-lg { font-size: 17px; font-weight: 700; color: var(--ink, #18181b); margin-top: 4px; }
+      .vs-err { color: var(--red, #b91c1c); font-weight: 600; }
+      .vs-danger-text { color: var(--red, #b91c1c) !important; }
+      .vs-pre-wrap { white-space: pre-wrap; font-family: inherit; margin: 0; font-size: 13.5px; line-height: 1.6; }
+
+      .vs-row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      .vs-row-gap { display: flex; align-items: center; gap: 10px; }
+      .vs-row-gap-xs { display: flex; align-items: center; gap: 6px; }
+      .vs-row-end { display: flex; justify-content: flex-end; gap: 10px; }
+      .vs-wrap { flex-wrap: wrap; }
+      .vs-stack-md { display: flex; flex-direction: column; gap: 16px; }
+      .vs-stack-sm { display: flex; flex-direction: column; gap: 10px; }
+      .vs-stack-xs { display: flex; flex-direction: column; gap: 6px; }
+      .vs-mt-4 { margin-top: 4px; } .vs-mt-6 { margin-top: 6px; } .vs-mt-8 { margin-top: 8px; }
+      .vs-mt-10 { margin-top: 10px; } .vs-mt-12 { margin-top: 12px; } .vs-mt-14 { margin-top: 14px; } .vs-mt-16 { margin-top: 16px; }
+      .vs-mb-6 { margin-bottom: 6px; } .vs-mb-12 { margin-bottom: 12px; } .vs-mb-16 { margin-bottom: 16px; }
+      .vs-head-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+      .vs-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; border-radius: 10px; font-weight: 700; font-size: 13.5px; padding: 9px 15px; border: 1px solid transparent; cursor: pointer; transition: all 0.15s ease; }
+      .vs-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+      .vs-btn-primary { background: var(--gold, #ffc71d); color: var(--gold-ink, #18181b); border-color: var(--gold-border, #eab308); }
+      .vs-btn-primary:hover:not(:disabled) { background: var(--gold-hover, #f2b90c); }
+      .vs-btn-ghost { background: var(--surface, #fff); color: var(--ink, #18181b); border-color: var(--border-strong, #d4d1c7); }
+      .vs-btn-ghost:hover:not(:disabled) { background: var(--surface-2, #f2f0ea); }
+      .vs-btn-sm { padding: 7px 12px; font-size: 12.5px; }
+      .vs-btn-xs { padding: 5px 9px; font-size: 12px; border-radius: 8px; }
+      .vs-btn-full { width: 100%; }
+      .vs-icon-btn { width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--border, #e7e5df); background: var(--surface, #fff); color: var(--ink, #18181b); display: inline-flex; align-items: center; justify-content: center; font-weight: 700; cursor: pointer; }
+      .vs-icon-btn:hover:not(:disabled) { background: var(--surface-2, #f2f0ea); }
+      .vs-link-sm, .vs-link-btn { color: var(--blue, #1d4ed8); font-size: 12.5px; font-weight: 700; cursor: pointer; text-align: left; }
+      .vs-link-sm:hover, .vs-link-btn:hover { text-decoration: underline; }
+
+      .vs-input, .vs-select, .vs-field input, .vs-field select, .vs-field textarea {
+        background: var(--surface-2, #f2f0ea); border: 1px solid var(--border-strong, #d4d1c7);
+        border-radius: 10px; padding: 8px 12px; font-size: 13.5px; color: var(--ink, #18181b);
+      }
+      .vs-input-sm, .vs-select-sm { padding: 6px 10px; font-size: 12.5px; }
+      .vs-field { display: flex; flex-direction: column; gap: 5px; }
+      .vs-field > span { font-size: 12px; font-weight: 700; color: var(--ink-2, #3f3f46); }
+      .vs-form { display: flex; flex-direction: column; gap: 14px; }
+      .vs-form-row-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+      .vs-inline-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .vs-inline-form input[type="search"], .vs-inline-form input[type="text"] { flex: 1; min-width: 200px; background: var(--surface-2, #f2f0ea); border: 1px solid var(--border-strong, #d4d1c7); border-radius: 10px; padding: 9px 12px; font-size: 13.5px; color: var(--ink, #18181b); }
+      .vs-minmax { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+      .vs-minmax input, .vs-minmax select { width: 100%; min-width: 0; padding: 7px 8px; font-size: 12.5px; }
+
+      .vs-card-box { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; padding: 18px; box-shadow: var(--shadow-xs, 0 1px 2px rgba(24,24,27,0.04)); }
+      .vs-subcard { background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); border-radius: 12px; padding: 14px; }
+      .vs-tint-sage { background: var(--green-soft, rgba(21,128,61,0.11)); border-color: var(--tier-a-border, rgba(21,128,61,0.3)); }
+      .vs-tint-butter { background: var(--gold-soft, rgba(255,199,29,0.17)); border-color: var(--gold-border, rgba(217,159,0,0.35)); }
+
+      .vs-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+      .vs-kpi-card { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; padding: 18px; }
+      .vs-kpi-clickable { cursor: pointer; transition: border-color 0.15s ease; }
+      .vs-kpi-clickable:hover { border-color: var(--gold, #ffc71d); }
+      .vs-kpi-label { font-size: 12px; font-weight: 700; color: var(--muted, #6b6a65); text-transform: uppercase; letter-spacing: 0.05em; }
+      .vs-kpi-val { font-family: var(--font-display, "Sora", sans-serif); font-size: 28px; font-weight: 600; letter-spacing: -0.04em; margin-top: 6px; color: var(--ink, #18181b); }
+      .vs-kpi-sub { font-size: 12.5px; color: var(--muted, #6b6a65); margin-top: 4px; }
+
+      .vs-section { display: flex; flex-direction: column; gap: 14px; }
+      .vs-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+
+      .vs-video-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+      .vs-video-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+      .vs-video-grid-auto { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; }
+      .vs-card-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+      .vs-card-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+      .vs-split-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
+
+      .vs-video-card { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; overflow: hidden; cursor: pointer; display: flex; flex-direction: column; transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease; }
+      .vs-video-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md, 0 10px 30px rgba(24,24,27,0.08)); border-color: var(--border-strong, #d4d1c7); }
+      .vs-thumb-wrap { position: relative; aspect-ratio: 9 / 14; background: #19191b; overflow: hidden; }
+      .vs-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .vs-thumb-fallback { position: absolute; inset: 0; align-items: center; justify-content: center; flex-direction: column; gap: 6px; color: #ddd; background: linear-gradient(155deg, #252529, #151517); font-size: 13px; font-weight: 700; }
+      .vs-thumb-fallback-icon { width: 40px; height: 40px; border-radius: 999px; background: rgba(255,199,29,0.2); color: var(--gold, #ffc71d); display: grid; place-items: center; font-size: 16px; }
+      .vs-plat-pill { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.03em; background: rgba(20,20,22,0.78); color: #fff; }
+      .vs-thumb-wrap .vs-plat-pill { position: absolute; top: 10px; left: 10px; }
+      .vs-plat-youtube { background: #dc2626; color: #fff; }
+      .vs-plat-instagram { background: #c026d3; color: #fff; }
+      .vs-plat-tiktok { background: #111827; color: #fff; }
+      .vs-plat-facebook { background: #2563eb; color: #fff; }
+      .vs-ai-badge { position: absolute; top: 10px; right: 10px; background: var(--gold, #ffc71d); color: #18181b; padding: 3px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; }
+      .vs-dur-pill { position: absolute; bottom: 8px; right: 8px; background: rgba(16,16,18,0.78); color: #fff; font-family: var(--font-mono, monospace); font-size: 10.5px; padding: 2px 6px; border-radius: 6px; }
+      .vs-card-remove { position: absolute; bottom: 8px; left: 8px; width: 24px; height: 24px; border-radius: 999px; background: rgba(20,20,22,0.82); color: #fff; font-size: 11px; font-weight: 800; }
+      .vs-card-body { padding: 12px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+      .vs-card-caption { font-size: 13px; font-weight: 600; line-height: 1.4; color: var(--ink, #18181b); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 36px; }
+      .vs-card-meta { font-size: 12px; color: var(--muted, #6b6a65); }
+      .vs-metric-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
+
+      .vs-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+      .vs-pill-green { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); }
+      .vs-pill-blue { background: var(--blue-soft, rgba(29,78,216,0.11)); color: var(--blue, #1d4ed8); }
+      .vs-pill-amber { background: var(--amber-soft, rgba(180,83,9,0.12)); color: var(--amber, #b45309); }
+      .vs-pill-yellow { background: var(--gold-soft, rgba(255,199,29,0.22)); color: var(--tier-s-ink, #7a5200); }
+      .vs-pill-neutral { background: var(--surface-2, #f2f0ea); color: var(--ink-2, #3f3f46); border: 1px solid var(--border, #e7e5df); }
+
+      /* Finder 2-column */
+      .vs-finder-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 18px; align-items: start; }
+      .vs-finder-layout.filters-hidden { grid-template-columns: minmax(0, 1fr); }
+      .vs-filter-rail { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 13px; position: sticky; top: 18px; }
+      .vs-filter-head { display: flex; align-items: center; justify-content: space-between; }
+
+      /* Breakdown Studio Overlay */
+      .vs-bd-backdrop { position: fixed; inset: 0; background: rgba(14,14,18,0.68); backdrop-filter: blur(4px); z-index: 1200; display: flex; align-items: center; justify-content: center; padding: 18px; }
+      .vs-bd-shell { width: min(1240px, 100%); height: min(880px, 94vh); background: var(--canvas, #f7f6f2); border-radius: 20px; border: 1px solid var(--border, #e7e5df); display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 28px 70px rgba(0,0,0,0.32); }
+      .vs-bd-header { background: var(--surface, #fff); border-bottom: 1px solid var(--border, #e7e5df); padding: 14px 20px; display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+      .vs-bd-title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
+      .vs-bd-title { font-family: var(--font-display, "Sora", sans-serif); font-size: 16px; font-weight: 600; margin: 0; color: var(--ink, #18181b); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .vs-bd-nav { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+      .vs-bd-grid { display: grid; grid-template-columns: 320px minmax(0, 1fr); flex: 1; min-height: 0; }
+      .vs-bd-left { background: var(--surface, #fff); border-right: 1px solid var(--border, #e7e5df); padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+      .vs-bd-media { aspect-ratio: 9 / 13; border-radius: 14px; overflow: hidden; background: #141416; position: relative; }
+      .vs-bd-media img, .vs-bd-media video { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .vs-bd-creator-row { display: flex; align-items: center; justify-content: space-between; }
+      .vs-bd-actions { display: flex; flex-direction: column; gap: 7px; }
+      .vs-action-btn { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border, #e7e5df); background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); font-size: 13px; font-weight: 700; cursor: pointer; transition: all 0.14s ease; }
+      .vs-action-btn:hover:not(:disabled) { border-color: var(--border-strong, #d4d1c7); background: var(--surface-3, #e9e6de); }
+      .vs-action-btn.vs-action-primary { background: var(--gold, #ffc71d); border-color: var(--gold-border, #eab308); color: #18181b; }
+      .vs-action-btn.vs-action-ai { background: var(--ink, #18181b); color: var(--surface, #fff); border-color: var(--ink, #18181b); }
+      .vs-action-btn.is-active { background: var(--green-soft, rgba(21,128,61,0.12)); border-color: var(--tier-a-border, rgba(21,128,61,0.35)); color: var(--green, #15803d); }
+      .vs-action-btn kbd { font-family: var(--font-mono, monospace); font-size: 11px; padding: 1px 6px; border-radius: 5px; background: rgba(128,128,128,0.16); }
+      .vs-bd-right { padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+      .vs-summary-card { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-left: 4px solid var(--gold, #ffc71d); border-radius: 14px; padding: 14px 16px; }
+      .vs-summary-card p { margin-top: 6px; font-size: 14px; line-height: 1.55; }
+
+      .vs-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border, #e7e5df); flex-wrap: wrap; }
+      .vs-tab { padding: 9px 13px; font-size: 13px; font-weight: 700; color: var(--muted, #6b6a65); border-bottom: 2px solid transparent; cursor: pointer; margin-bottom: -1px; }
+      .vs-tab.active { color: var(--ink, #18181b); border-bottom-color: var(--gold, #ffc71d); }
+      .vs-seg { display: inline-flex; background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); border-radius: 10px; padding: 3px; gap: 2px; }
+      .vs-seg button { padding: 6px 11px; border-radius: 7px; font-size: 12.5px; font-weight: 700; color: var(--muted, #6b6a65); cursor: pointer; }
+      .vs-seg button.active { background: var(--surface, #fff); color: var(--ink, #18181b); box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+
+      .vs-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+      .vs-span-2 { grid-column: span 2; }
+      .vs-span-full { grid-column: 1 / -1; }
+      .vs-transcript-text { font-size: 14px; line-height: 1.7; color: var(--ink, #18181b); white-space: pre-wrap; }
+      .vs-beats-list { display: flex; flex-direction: column; gap: 10px; }
+      .vs-beat-item { padding: 10px 12px; background: var(--surface-2, #f2f0ea); border-radius: 10px; border: 1px solid var(--border, #e7e5df); }
+      .vs-beat-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 12.5px; }
+      .vs-mono-chip { font-family: var(--font-mono, monospace); font-size: 11px; background: var(--surface, #fff); padding: 2px 6px; border-radius: 6px; border: 1px solid var(--border, #e7e5df); }
+      .vs-formula-box { background: var(--gold-soft, rgba(255,199,29,0.17)); border: 1px dashed var(--gold-border, #eab308); border-radius: 12px; padding: 12px 14px; font-weight: 700; font-size: 14.5px; margin-top: 6px; }
+      .vs-quote { margin: 8px 0 0; padding-left: 14px; border-left: 3px solid var(--border-strong, #d4d1c7); font-size: 15px; font-style: italic; }
+      .vs-bullet-list { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 13.5px; }
+
+      /* Bars & Strategy Audit */
+      .vs-bars-list { display: flex; flex-direction: column; gap: 10px; }
+      .vs-bar-row { display: grid; grid-template-columns: 180px 1fr 56px; gap: 12px; align-items: center; text-align: left; width: 100%; padding: 8px 10px; border-radius: 10px; border: 1px solid transparent; color: var(--ink, #18181b); }
+      .vs-bar-btn { cursor: pointer; }
+      .vs-bar-btn:hover { background: var(--surface-2, #f2f0ea); }
+      .vs-bar-btn.active { background: var(--gold-soft, rgba(255,199,29,0.17)); border-color: var(--gold-border, #eab308); }
+      .vs-bar-label { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+      .vs-bar-track { height: 10px; background: var(--surface-2, #f2f0ea); border-radius: 999px; overflow: hidden; }
+      .vs-bar-fill { height: 100%; background: var(--gold, #ffc71d); border-radius: 999px; }
+      .vs-bar-val { font-family: var(--font-mono, monospace); font-size: 13px; font-weight: 700; text-align: right; color: var(--green, #15803d); }
+
+      .vs-formula-banner { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 18px; padding: 20px; }
+      .vs-recipe-grid { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; gap: 12px; align-items: center; }
+      .vs-recipe-step { background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+      .vs-recipe-kicker { font-size: 11.5px; color: var(--muted, #6b6a65); font-weight: 700; text-transform: uppercase; }
+      .vs-recipe-plus { font-size: 20px; font-weight: 800; color: var(--muted, #6b6a65); }
+
+      /* Ideas Master-Detail */
+      .vs-master-detail { display: grid; grid-template-columns: 360px minmax(0, 1fr); gap: 18px; align-items: start; }
+      .vs-idea-list { display: flex; flex-direction: column; gap: 8px; max-height: 75vh; overflow-y: auto; padding-right: 4px; }
+      .vs-idea-item { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 14px; padding: 13px; text-align: left; display: flex; flex-direction: column; gap: 6px; cursor: pointer; color: var(--ink, #18181b); }
+      .vs-idea-item.active { border-color: var(--gold, #ffc71d); background: var(--gold-soft, rgba(255,199,29,0.17)); }
+      .vs-idea-seed { font-size: 13.5px; font-weight: 700; line-height: 1.4; color: var(--ink, #18181b); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+      /* Hooks & Collections */
+      .vs-info-banner { background: var(--gold-soft, rgba(255,199,29,0.17)); border: 1px solid var(--gold-border, rgba(217,159,0,0.35)); border-radius: 12px; padding: 12px 16px; display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: var(--ink, #18181b); }
+      .vs-chip-row { display: flex; flex-wrap: wrap; gap: 7px; }
+      .vs-filter-chip { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border-strong, #d4d1c7); background: var(--surface, #fff); color: var(--ink, #18181b); font-size: 12.5px; font-weight: 700; cursor: pointer; }
+      .vs-filter-chip.active { background: var(--ink, #18181b); color: var(--surface, #fff); border-color: var(--ink, #18181b); }
+      .vs-hook-card { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+      .vs-hook-formula { font-size: 14.5px; font-weight: 700; line-height: 1.45; color: var(--ink, #18181b); }
+      .vs-hook-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 6px; }
+      .vs-coll-card { text-align: left; background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 8px; cursor: pointer; color: var(--ink, #18181b); transition: transform 0.14s ease, border-color 0.14s ease; }
+      .vs-coll-card:hover { transform: translateY(-2px); border-color: var(--border-strong, #d4d1c7); }
+      .vs-coll-title { font-family: var(--font-display, "Sora", sans-serif); font-size: 16.5px; font-weight: 600; margin: 4px 0 0; }
+      .vs-coll-sub { font-size: 12px; font-weight: 700; color: var(--muted, #6b6a65); }
+      .vs-coll-desc { font-size: 13px; color: var(--ink-2, #3f3f46); line-height: 1.5; }
+
+      /* SEO */
+      .vs-score-badge { display: inline-flex; align-items: center; padding: 5px 12px; border-radius: 999px; font-family: var(--font-mono, monospace); font-size: 14px; font-weight: 700; }
+      .vs-score-high { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); }
+      .vs-score-mid { background: var(--amber-soft, rgba(180,83,9,0.12)); color: var(--amber, #b45309); }
+      .vs-score-low { background: var(--red-soft, rgba(185,28,28,0.12)); color: var(--red, #b91c1c); }
+      .vs-score-neutral { background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); }
+      .vs-check-list { display: flex; flex-direction: column; gap: 10px; }
+      .vs-check-row { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; }
+      .vs-check-dot { width: 20px; height: 20px; border-radius: 999px; display: inline-grid; place-items: center; font-size: 11px; font-weight: 800; flex-shrink: 0; margin-top: 1px; }
+      .vs-check-dot.pass { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); }
+      .vs-check-dot.fail { background: var(--amber-soft, rgba(180,83,9,0.12)); color: var(--amber, #b45309); }
+      .vs-tag-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); font-size: 12px; }
+      .vs-serp-row, .vs-vph-row, .vs-ai-title-opt { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border, #e7e5df); background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); text-align: left; width: 100%; cursor: pointer; }
+      .vs-rank-num { font-family: var(--font-mono, monospace); font-weight: 700; color: var(--muted, #6b6a65); width: 28px; flex-shrink: 0; }
+      .vs-vph-info { flex: 1; min-width: 0; }
+      .vs-thumb-preview-box { background: linear-gradient(135deg, #1b1b1f, #2d2d34); color: #fff; border-radius: 14px; padding: 28px 20px; text-align: center; }
+      .vs-thumb-preview-text { font-family: var(--font-display, "Sora", sans-serif); font-size: 28px; font-weight: 800; color: var(--gold, #ffc71d); letter-spacing: -0.02em; text-transform: uppercase; }
+      .vs-thumb-preview-title { margin-top: 10px; font-size: 13px; color: #d4d4d8; }
+
+      /* Script Builder */
+      .vs-stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+      .vs-step { padding: 11px 14px; border-radius: 12px; border: 1px solid var(--border, #e7e5df); background: var(--surface, #fff); font-weight: 700; font-size: 13px; color: var(--muted, #6b6a65); cursor: pointer; text-align: left; }
+      .vs-step.done { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); border-color: var(--tier-a-border, rgba(21,128,61,0.3)); }
+      .vs-step.active { background: var(--gold, #ffc71d); color: #18181b; border-color: var(--gold-border, #eab308); }
+      .vs-hook-pick { text-align: left; padding: 14px; border-radius: 12px; border: 1px solid var(--border, #e7e5df); background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); cursor: pointer; }
+      .vs-hook-pick.active { background: var(--gold-soft, rgba(255,199,29,0.17)); border-color: var(--gold-border, #eab308); }
+      .vs-script-editor { width: 100%; font-family: var(--font-mono, monospace); font-size: 13px; line-height: 1.65; background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); border: 1px solid var(--border-strong, #d4d1c7); border-radius: 12px; padding: 14px; }
+
+      /* Projects */
+      .vs-proj-card { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; }
+      .vs-proj-main { padding: 18px; cursor: pointer; flex: 1; }
+      .vs-proj-ico { font-size: 22px; }
+      .vs-proj-foot { border-top: 1px solid var(--border, #e7e5df); padding: 10px 14px; display: flex; justify-content: flex-end; gap: 6px; background: var(--surface-2, #f2f0ea); }
+      .vs-proj-pick-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
+      .vs-proj-pick-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border, #e7e5df); background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); cursor: pointer; text-align: left; }
+      .vs-proj-pick-row.is-saved { border-color: var(--tier-a-border, rgba(21,128,61,0.35)); background: var(--green-soft, rgba(21,128,61,0.12)); }
+
+      /* Channels & Socials */
+      .vs-channels-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 18px; align-items: start; }
+      .vs-watchlist-rail { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; padding: 16px; position: sticky; top: 18px; }
+      .vs-disc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+      .vs-disc-card { background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); border-radius: 12px; padding: 14px; }
+      .vs-watch-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px; border-radius: 10px; background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); }
+      .vs-soc-metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; padding: 12px; background: var(--surface-2, #f2f0ea); border-radius: 12px; }
+      .vs-soc-metrics > div { display: flex; flex-direction: column; gap: 3px; }
+      .vs-soc-metrics strong { font-size: 16px; }
+      .vs-summary-toggle { cursor: pointer; font-size: 14px; }
+
+      /* Tables, Empty States, Export, Fallback Modal */
+      .vs-table-wrap { overflow-x: auto; }
+      .vs-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+      .vs-table th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted, #6b6a65); padding: 9px 10px; border-bottom: 1px solid var(--border, #e7e5df); }
+      .vs-table td { padding: 10px; border-bottom: 1px solid var(--border, #e7e5df); vertical-align: middle; }
+      .vs-empty-box { background: var(--surface, #fff); border: 1px dashed var(--border-strong, #d4d1c7); border-radius: 16px; padding: 36px 24px; text-align: center; }
+      .vs-empty-inline { padding: 16px; text-align: center; color: var(--muted, #6b6a65); font-size: 13px; background: var(--surface-2, #f2f0ea); border-radius: 12px; }
+      .vs-empty-hero { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 22px; padding: 36px 28px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+      .vs-empty-hero p { max-width: 560px; color: var(--ink-2, #3f3f46); }
+      .vs-empty-badge { padding: 4px 12px; border-radius: 999px; background: var(--gold-soft, rgba(255,199,29,0.22)); color: var(--tier-s-ink, #7a5200); font-size: 12px; font-weight: 800; }
+      .vs-cta-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; width: 100%; margin-top: 12px; }
+      .vs-cta-card { text-align: left; background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 6px; cursor: pointer; color: var(--ink, #18181b); transition: all 0.15s ease; }
+      .vs-cta-card:hover { background: var(--gold-soft, rgba(255,199,29,0.17)); border-color: var(--gold-border, #eab308); transform: translateY(-2px); }
+      .vs-cta-card span { font-size: 12.5px; color: var(--ink-2, #3f3f46); line-height: 1.45; }
+      .vs-cta-ico { font-size: 22px; }
+      .vs-export-grid { display: flex; flex-direction: column; gap: 10px; }
+      .vs-export-card { display: flex; align-items: center; gap: 14px; text-align: left; padding: 14px; border-radius: 12px; border: 1px solid var(--border, #e7e5df); background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); cursor: pointer; }
+      .vs-export-card:hover { border-color: var(--gold-border, #eab308); background: var(--gold-soft, rgba(255,199,29,0.17)); }
+      .vs-export-icon { width: 46px; height: 46px; border-radius: 10px; background: var(--ink, #18181b); color: var(--gold, #ffc71d); font-family: var(--font-mono, monospace); font-weight: 800; font-size: 12px; display: grid; place-items: center; flex-shrink: 0; }
+      .vs-modal-backdrop { position: fixed; inset: 0; background: rgba(18,18,20,0.55); z-index: 1300; display: flex; align-items: center; justify-content: center; padding: 16px; }
+      .vs-modal-box { width: 100%; background: var(--surface, #fff); border-radius: 18px; border: 1px solid var(--border, #e7e5df); overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,0.22); }
+      .vs-modal-head { padding: 16px 20px; border-bottom: 1px solid var(--border, #e7e5df); display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+      .vs-modal-body { padding: 18px 20px; max-height: 78vh; overflow-y: auto; }
+      .vs-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+      .vs-fallback-toast { position: fixed; bottom: 20px; right: 20px; z-index: 1500; background: #18181b; color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 700; box-shadow: 0 10px 30px rgba(0,0,0,0.2); }
+
+      @media (max-width: 1080px) {
+        .vs-kpi-grid, .vs-video-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .vs-card-grid-3, .vs-cta-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .vs-split-2, .vs-master-detail, .vs-channels-layout { grid-template-columns: 1fr; }
+        .vs-bd-grid { grid-template-columns: 1fr; overflow-y: auto; }
+        .vs-bd-left { border-right: none; border-bottom: 1px solid var(--border, #e7e5df); overflow: visible; }
+        .vs-bd-right { overflow: visible; }
+        .vs-recipe-grid { grid-template-columns: 1fr; }
+        .vs-recipe-plus { text-align: center; }
+        .vs-finder-layout { grid-template-columns: 1fr; }
+        .vs-filter-rail { position: static; }
+      }
+      @media (max-width: 680px) {
+        .vs-page { padding: 16px 14px 48px; }
+        .vs-kpi-grid, .vs-video-grid-4, .vs-card-grid-3, .vs-card-grid-2, .vs-disc-grid, .vs-cta-grid-3, .vs-form-row-2, .vs-detail-grid { grid-template-columns: 1fr; }
+        .vs-span-2 { grid-column: auto; }
+        .vs-stepper { grid-template-columns: repeat(2, 1fr); }
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  /* ───────────────────────────── ROUTE REGISTRATION ──────────────────────── */
+
+  function registerAllRoutes() {
+    injectStyles();
+    if (typeof OL.registerRoute !== "function") {
+      OL._pendingVideoStudioRoutes = registerAllRoutes;
+      return;
+    }
+
+    OL.registerRoute("dashboard", renderDashboard);
+    OL.registerRoute("videos", renderVideos);
+    OL.registerRoute("reports", renderReports);
+    OL.registerRoute("ideas", renderIdeas);
+    OL.registerRoute("hooks", renderHooks);
+    OL.registerRoute("collections", renderCollections);
+    OL.registerRoute("collections/:id", renderCollectionDetail);
+    OL.registerRoute("seo", renderSeo);
+    OL.registerRoute("scripts", renderScriptsList);
+    OL.registerRoute("scripts/:id", renderScriptBuilder);
+    OL.registerRoute("projects", renderProjects);
+    OL.registerRoute("projects/:id", renderProjectDetail);
+    OL.registerRoute("channels", renderChannels);
+    OL.registerRoute("socials", renderSocials);
+  }
+
+  registerAllRoutes();
+})();

@@ -17,9 +17,11 @@ import io
 import json
 import os
 import re
+import shutil
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -46,12 +48,53 @@ ADMIN_HTML = ROOT / "admin.html"
 PORT = 4747
 HOST = "127.0.0.1"
 CONFIG_LOCK = threading.RLock()
+BRAIN_LOCK = threading.RLock()
 
 # Apify actor IDs
 IG_SCRAPER = "shu8hvrXbJbY3Eb9W"  # apify/instagram-scraper (general)
 
 
 # ───────────────────────── helpers ─────────────────────────
+
+def _safe_workspace_id(raw_id):
+    return re.sub(r"[^a-z0-9_-]+", "-", str(raw_id or "aisimple").lower()).strip("-") or "aisimple"
+
+
+def _brain_path(ws_id):
+    return ROOT / "data" / "brains" / f"{_safe_workspace_id(ws_id)}.json"
+
+
+def _load_workspace_brain(ws_id):
+    bp = _brain_path(ws_id)
+    if not bp.exists():
+        return None
+    try:
+        data = json.loads(bp.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _save_workspace_brain(ws_id, brain):
+    """Atomically persist arbitrary workspace Brain JSON with strict 0o600 permissions."""
+    bp = _brain_path(ws_id)
+    with BRAIN_LOCK:
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        tmp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=bp.parent, delete=False) as stream:
+                tmp_name = stream.name
+                json.dump(brain, stream, indent=2, ensure_ascii=False)
+                stream.write("\n")
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, bp)
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+    return bp
 
 def load_env_token():
     if not ENV_FILE.exists():
@@ -248,15 +291,9 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/brain":
-            ws_id = re.sub(r"[^a-z0-9_-]+", "-", (query.get("workspace", ["aisimple"])[0] or "aisimple").lower()).strip("-") or "aisimple"
-            bp = ROOT / "data" / "brains" / f"{ws_id}.json"
-            if bp.exists():
-                try:
-                    self._json(200, {"ok": True, "workspaceId": ws_id, "brain": json.loads(bp.read_text())})
-                    return
-                except json.JSONDecodeError:
-                    pass
-            self._json(200, {"ok": True, "workspaceId": ws_id, "brain": None})
+            ws_id = _safe_workspace_id(query.get("workspace", ["aisimple"])[0])
+            brain = _load_workspace_brain(ws_id)
+            self._json(200, {"ok": True, "workspaceId": ws_id, "brain": brain})
             return
 
         if path == "/api/zerodrive/status":
@@ -490,6 +527,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             step = (data.get("step") or "").strip().lower()
             provider = (data.get("provider") or "auto").strip().lower()
             ws_profile = data.get("workspaceProfile") if isinstance(data.get("workspaceProfile"), dict) else None
+            if not ws_profile and data.get("workspaceId"):
+                ws_profile = _load_workspace_brain(data.get("workspaceId"))
             try:
                 out = ai_engine.generate_script_step(step, data, workspace_profile=ws_profile, provider=provider)
                 self._json(200, {"ok": True, "result": out})
@@ -532,14 +571,12 @@ class AdminHandler(BaseHTTPRequestHandler):
 
         if path == "/api/brain":
             data = self._body()
-            ws_id = re.sub(r"[^a-z0-9_-]+", "-", (data.get("workspaceId") or "aisimple").lower()).strip("-") or "aisimple"
+            ws_id = _safe_workspace_id(data.get("workspaceId"))
             brain = data.get("brain")
             if not isinstance(brain, dict):
                 self._json(400, {"message": "Provide a brain object."})
                 return
-            bdir = ROOT / "data" / "brains"
-            bdir.mkdir(parents=True, exist_ok=True)
-            write_json(bdir / f"{ws_id}.json", brain)
+            _save_workspace_brain(ws_id, brain)
             zd_res = None
             if data.get("syncZeroDrive", True):
                 try:
@@ -549,18 +586,164 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "workspaceId": ws_id, "zerodrive": zd_res})
             return
 
+        if path == "/api/brain/extract-file":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId"))
+            filename = str(data.get("filename") or f"upload-{int(time.time())}.txt").strip()[:180]
+            content = str(data.get("content") or "").strip()
+            target = str(data.get("target") or "asset").strip().lower()
+            if target not in {"avatar", "memory", "asset", "voice"}:
+                target = "asset"
+            if not content:
+                self._json(400, {"ok": False, "message": "Provide non-empty file content."})
+                return
+            provider = str(data.get("provider") or "auto").strip().lower()
+
+            asset_entry = {
+                "id": f"asset_{int(time.time() * 1000)}",
+                "title": Path(filename).stem.replace("-", " ").replace("_", " ").strip() or filename,
+                "filename": filename,
+                "type": target,
+                "content": content[:50000],
+                "source": "upload",
+                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            with BRAIN_LOCK:
+                brain = _load_workspace_brain(ws_id) or {"workspaceId": ws_id}
+                assets = brain.get("assets") if isinstance(brain.get("assets"), list) else []
+                assets = [asset_entry] + [a for a in assets if not (isinstance(a, dict) and a.get("id") == asset_entry["id"])]
+                brain["assets"] = assets[:200]
+                _save_workspace_brain(ws_id, brain)
+
+            extracted, engine_used, fallback_used = ai_engine.extract_structured_from_document(
+                filename=filename,
+                content=content,
+                target=target,
+                brain_payload=brain,
+                provider=provider,
+            )
+            self._json(200, {
+                "ok": True,
+                "workspaceId": ws_id,
+                "target": target,
+                "asset": asset_entry,
+                "extracted": extracted,
+                "engine": engine_used,
+                "fallbackUsed": fallback_used,
+            })
+            return
+
+        if path == "/api/health/test":
+            data = self._body()
+            raw_targets = data.get("targets")
+            if isinstance(raw_targets, str):
+                targets = [t.strip().lower() for t in raw_targets.split(",") if t.strip()]
+            elif isinstance(raw_targets, list) and raw_targets:
+                targets = [str(t).strip().lower() for t in raw_targets if str(t).strip()]
+            else:
+                targets = ["ai", "zerodrive", "composio", "socials"]
+
+            live = bool(data.get("live", False))
+            provider = str(data.get("provider") or "auto").strip().lower()
+            results = {}
+
+            if "ai" in targets:
+                providers = ai_engine.detect_providers()
+                if live:
+                    t0 = time.monotonic()
+                    try:
+                        eng, parsed = ai_engine.call_llm_json(
+                            'Return strictly valid JSON: {"ok": true, "pong": "Outlier Lab AI engine online."}',
+                            provider=provider,
+                            timeout=35,
+                        )
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        preview = str(parsed.get("pong") or json.dumps(parsed))[:140]
+                        results["ai"] = {
+                            "ok": True,
+                            "engine": eng,
+                            "latencyMs": latency_ms,
+                            "preview": preview,
+                            "providers": providers,
+                        }
+                    except Exception as exc:
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        results["ai"] = {
+                            "ok": False,
+                            "engine": provider,
+                            "latencyMs": latency_ms,
+                            "preview": "",
+                            "error": str(exc)[:260],
+                            "providers": providers,
+                        }
+                else:
+                    has_any = bool(
+                        providers.get("claude")
+                        or providers.get("codex")
+                        or providers.get("anthropicApi")
+                        or providers.get("openaiApi")
+                    )
+                    results["ai"] = {
+                        "ok": has_any,
+                        "engine": providers.get("default") or "local",
+                        "latencyMs": 0,
+                        "preview": f"Detected {providers.get('default')} (pass live=true for round-trip ping)",
+                        "providers": providers,
+                    }
+
+            if "zerodrive" in targets:
+                try:
+                    zd = zerodrive_bridge.status()
+                    results["zerodrive"] = zd if isinstance(zd, dict) else {"ok": False, "raw": zd}
+                except Exception as exc:
+                    results["zerodrive"] = {"ok": False, "error": str(exc)[:240]}
+
+            if "composio" in targets:
+                try:
+                    cp = composio_bridge.status()
+                    results["composio"] = cp if isinstance(cp, dict) else {"ok": False, "raw": cp}
+                except Exception as exc:
+                    results["composio"] = {"ok": False, "error": str(exc)[:240]}
+
+            if "socials" in targets:
+                ytdlp_path = shutil.which("yt-dlp") or social_sync._ytdlp_bin() or ""
+                results["socials"] = {
+                    "ok": bool(ytdlp_path),
+                    "ytdlpPath": ytdlp_path,
+                }
+
+            self._json(200, {
+                "ok": True,
+                "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "results": results,
+            })
+            return
+
         if path == "/api/ai/chat":
             data = self._body()
             messages = data.get("messages")
             if not isinstance(messages, list) or not messages:
-                self._json(400, {"message": "Provide a messages list."})
+                msg_text = str(data.get("message") or "").strip()
+                if msg_text:
+                    hist = data.get("history") if isinstance(data.get("history"), list) else []
+                    messages = list(hist) + [{"role": "user", "content": msg_text}]
+            if not isinstance(messages, list) or not messages:
+                self._json(400, {"message": "Provide a messages list or message string."})
                 return
+            brain_payload = data.get("brain") if isinstance(data.get("brain"), dict) and data.get("brain") else None
+            if not brain_payload:
+                ws_id = _safe_workspace_id(data.get("workspaceId"))
+                brain_payload = _load_workspace_brain(ws_id) or {}
+            bot_cfg = data.get("bot") if isinstance(data.get("bot"), dict) else (
+                data.get("coachingBot") if isinstance(data.get("coachingBot"), dict) else None
+            )
             try:
                 res = ai_engine.chat_with_brain(
                     messages=messages,
-                    brain_payload=data.get("brain") if isinstance(data.get("brain"), dict) else {},
+                    brain_payload=brain_payload,
                     mode=(data.get("mode") or "chief_of_staff").strip().lower(),
                     provider=(data.get("provider") or "auto").strip().lower(),
+                    bot_config=bot_cfg,
                 )
                 self._json(200, {"ok": True, **res})
             except Exception as exc:
@@ -573,11 +756,15 @@ class AdminHandler(BaseHTTPRequestHandler):
             if not tool_type:
                 self._json(400, {"message": "Provide a toolType."})
                 return
+            brain_payload = data.get("brain") if isinstance(data.get("brain"), dict) and data.get("brain") else None
+            if not brain_payload:
+                ws_id = _safe_workspace_id(data.get("workspaceId"))
+                brain_payload = _load_workspace_brain(ws_id) or {}
             try:
                 res = ai_engine.generate_arsenal_asset(
                     tool_type=tool_type,
                     params=data.get("params") if isinstance(data.get("params"), dict) else {},
-                    brain_payload=data.get("brain") if isinstance(data.get("brain"), dict) else {},
+                    brain_payload=brain_payload,
                     provider=(data.get("provider") or "auto").strip().lower(),
                 )
                 self._json(200, {"ok": True, **res})
