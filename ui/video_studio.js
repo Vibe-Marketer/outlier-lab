@@ -1808,6 +1808,7 @@
     mode: "workspace", // "workspace" | "global"
     query: "",
     platform: "all",
+    deepMcp: false,
     loading: false,
     items: [],
     note: "",
@@ -1873,6 +1874,10 @@
                 ["facebook", "Facebook Reels"],
               ].map(([k, lbl]) => `<button type="button" class="vs-btn vs-btn-xs ${gs.platform === k ? "vs-btn-primary" : "vs-btn-ghost"}" data-gs-plat="${k}">${lbl}</button>`).join("")}
             </div>
+            <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;cursor:pointer;margin-top:4px;user-select:none;">
+              <input type="checkbox" id="vs-gs-deep-mcp" ${gs.deepMcp ? "checked" : ""} />
+              <span>⚡ Deep Search IG Reels &amp; TikTok (via Connected MCPs)</span>
+            </label>
             ${gs.note ? `<div class="vs-muted-sm">${esc(gs.note)}</div>` : ""}
           </section>
 
@@ -1880,7 +1885,9 @@
             ${gs.loading ? `
               <div class="vs-empty-box">
                 <strong>Searching live across public platforms…</strong>
-                <p class="vs-muted-sm">Pulling real public videos, view counts, and thumbnails (usually 4–12 seconds).</p>
+                <p class="vs-muted-sm">${gs.deepMcp
+                  ? "Pulling live public videos via YouTube Shorts &amp; Connected MCPs (Instagram Reels, TikTok, Facebook)…"
+                  : "Pulling real public videos, view counts, and thumbnails (usually 4–12 seconds)."}</p>
               </div>
             ` : sortedGlobal.length ? `
               <div class="vs-video-grid-auto" id="vs-gs-grid">
@@ -1910,9 +1917,16 @@
       container.querySelector("#vs-vid-add-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderVideos(container)));
       container.querySelector("#vs-vid-channels")?.addEventListener("click", () => navigate("channels"));
       container.querySelectorAll("[data-gs-plat]").forEach((b) => b.addEventListener("click", () => {
-        gs.platform = b.getAttribute("data-gs-plat");
+        const plat = b.getAttribute("data-gs-plat");
+        gs.platform = plat;
+        if (plat === "instagram" || plat === "tiktok" || plat === "facebook") {
+          gs.deepMcp = true;
+        }
         renderVideos(container);
       }));
+      container.querySelector("#vs-gs-deep-mcp")?.addEventListener("change", (e) => {
+        gs.deepMcp = Boolean(e.target.checked);
+      });
       container.querySelector("#vs-gs-sort")?.addEventListener("change", (e) => {
         gs.sort = e.target.value;
         renderVideos(container);
@@ -1930,6 +1944,7 @@
             query: q,
             platform: gs.platform,
             limit: 24,
+            deepMcp: Boolean(gs.deepMcp),
           });
           gs.items = Array.isArray(res?.items) ? res.items : [];
           gs.sources = Array.isArray(res?.sources) ? res.sources : [];

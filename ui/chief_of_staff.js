@@ -382,66 +382,131 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     return `<div class="cos-md">${html}</div>`;
   }
 
-  // Normalize brain so legacy single `persona` and `attachedAssets` seamlessly map into multi-persona + unified Asset Library
+  const _mcpSyncCache = {};
+  let _lastSettingsTab = null;
+
+  function formatMcpCounts(counts) {
+    if (!counts || typeof counts !== 'object') return '';
+    const parts = [
+      `${counts.memories || 0} memories`,
+      `${counts.stories || 0} stories`,
+      `${counts.hooks || 0} hooks`,
+      `${counts.avatars || 0} avatars`,
+      `${counts.assets || 0} saved docs`,
+    ];
+    if (counts.personas) parts.splice(1, 0, `${counts.personas} personas`);
+    if (counts.voices) parts.push(`${counts.voices} voices`);
+    if (counts.offers) parts.push(`${counts.offers} offers`);
+    return parts.join(' · ');
+  }
+
+  async function pullRemoteBrainAndDocs(wsId) {
+    const res = await safeApi('/api/mcp/sync-brain', {
+      workspaceId: wsId,
+      source: 'marketingsecrets',
+    });
+    if (!res || !res.ok) {
+      throw new Error((res && (res.message || res.error)) || 'Remote Brain MCP sync failed');
+    }
+    _mcpSyncCache[wsId] = {
+      lastSyncedAt: res.lastSyncedAt || new Date().toISOString(),
+      counts: res.counts || {},
+      message: res.message || '',
+    };
+    if (typeof OL.loadBrain === 'function') {
+      await OL.loadBrain(wsId);
+    }
+    const summary = formatMcpCounts(res.counts);
+    OL.toast(summary ? `Imported Remote Brain: ${summary}` : (res.message || 'Remote Brain synced'), 'success');
+    return res;
+  }
+
+  // Normalize individual persona item so legacy `persona` and remote-synced `personas[]` hydrate cleanly
+  function normalizePersonaItem(p, idx, ws) {
+    if (!p || typeof p !== 'object') return null;
+    const se = p.sevenElements || {};
+    const rawVoices = Array.isArray(p.voices) ? p.voices : [];
+    const rawStories = Array.isArray(p.stories) ? p.stories : [];
+    const rawHooks = Array.isArray(p.accountHooks)
+      ? p.accountHooks
+      : (Array.isArray(p.hooks) ? p.hooks : []);
+
+    return {
+      ...p,
+      id: p.id || (idx === 0 ? 'persona-primary' : `persona_${idx + 1}`),
+      name: p.name || `${ws.name} Founder`,
+      tagline: p.tagline || p.superheroIdentity || p.role || '',
+      archetype: p.archetype || '',
+      coreIdentity: p.coreIdentity || p.identity || p.bio || '',
+      mightyTheme: p.mightyTheme || '',
+      coreFlaw: p.coreFlaw || se.flaws || '',
+      standFor: p.standFor || '',
+      standAgainst: p.standAgainst || se.enemies || '',
+      originStory: p.originStory || se.origin || '',
+      parables: p.parables || se.parables || '',
+      miracles: p.miracles || se.miracles || '',
+      insiderLanguage: p.insiderLanguage || se.insiderLanguage || '',
+      dogma: p.dogma || se.dogma || '',
+      writingStyle: p.writingStyle || '',
+      voices: rawVoices.map((v, i) => ({
+        ...(v && typeof v === 'object' ? v : {}),
+        id: (v && v.id) || `v_${i + 1}`,
+        name: (v && v.name) || 'Voice',
+        type: (v && v.type) || 'Writing',
+        styleSheet: (v && (v.styleSheet || v.notes || v.description)) || '',
+        samplePassages: (v && (v.samplePassages || v.sample || v.sampleLine)) || '',
+        sources: v && Array.isArray(v.sources) ? v.sources : [],
+      })),
+      stories: rawStories.map((s, i) => {
+        const body = (s && (s.narrative || s.body || s.content || s.story)) || '';
+        return {
+          ...(s && typeof s === 'object' ? s : {}),
+          id: (s && s.id) || `st_${i + 1}`,
+          title: (s && s.title) || 'Untitled Story',
+          summary: (s && s.summary) || (body ? String(body).slice(0, 180) : ''),
+          narrative: body,
+          falseBelief: (s && s.falseBelief) || '',
+          emotions: s && Array.isArray(s.emotions) ? s.emotions : (s && s.type ? [s.type] : []),
+          arcBeats: s && Array.isArray(s.arcBeats) ? s.arcBeats : [],
+          createdAt: (s && s.createdAt) || new Date().toISOString().slice(0, 10),
+        };
+      }),
+      accountHooks: rawHooks.map((h, i) => {
+        if (typeof h === 'string') {
+          return { id: `ah_${i + 1}`, text: h, angle: 'Brand Hook', storyId: '', storyTitle: '', visualCue: '' };
+        }
+        return {
+          ...(h && typeof h === 'object' ? h : {}),
+          id: (h && h.id) || `ah_${i + 1}`,
+          text: (h && (h.text || h.hook || h.content)) || '',
+          angle: (h && h.angle) || 'Contrarian',
+          storyId: (h && h.storyId) || '',
+          storyTitle: (h && (h.storyTitle || h.storyLink)) || '',
+          visualCue: (h && h.visualCue) || '',
+        };
+      }).filter((h) => h.text),
+      coachBot: Object.assign({
+        knowledge: '',
+        rules: 'Diagnose before prescribing. Be direct, practical, and specific.',
+        bio: `Interactive Founder Persona Coach for ${ws.name}.`,
+        starters: 'Where is our highest-leverage bottleneck?\nInterview me to extract a story + 5 account hooks.\nAudit my offer stack using S/A/B/C modalities.',
+        ctaLabel: '',
+        ctaUrl: '',
+      }, p.coachBot || {}),
+    };
+  }
+
+  // Normalize brain so legacy single `persona` and `attachedAssets`/`assets` seamlessly map into multi-persona + unified Asset Library
   function normalizeBrain() {
     const ws = (typeof OL.activeWorkspace === 'function' ? OL.activeWorkspace() : null) || { id: 'aisimple', name: 'Workspace' };
     const b = (typeof OL.getBrain === 'function' ? OL.getBrain() : {}) || {};
 
-    let personas = Array.isArray(b.personas) ? b.personas.slice() : [];
-    if (!personas.length && b.persona && typeof b.persona === 'object') {
-      const p = b.persona;
-      const se = p.sevenElements || {};
-      personas = [{
-        id: p.id || 'persona-primary',
-        name: p.name || `${ws.name} Founder`,
-        tagline: p.superheroIdentity || p.tagline || '',
-        archetype: p.archetype || '',
-        coreIdentity: p.identity || p.coreIdentity || '',
-        mightyTheme: p.mightyTheme || '',
-        coreFlaw: p.coreFlaw || se.flaws || '',
-        standFor: p.standFor || '',
-        standAgainst: p.standAgainst || se.enemies || '',
-        originStory: p.originStory || se.origin || '',
-        parables: p.parables || se.parables || '',
-        miracles: p.miracles || se.miracles || '',
-        insiderLanguage: p.insiderLanguage || se.insiderLanguage || '',
-        dogma: p.dogma || se.dogma || '',
-        writingStyle: p.writingStyle || '',
-        voices: (Array.isArray(p.voices) ? p.voices : []).map((v, i) => ({
-          id: v.id || `v_${i + 1}`,
-          name: v.name || 'Voice',
-          type: v.type || 'Writing',
-          styleSheet: v.styleSheet || v.notes || '',
-          samplePassages: v.samplePassages || v.sample || v.sampleLine || '',
-          sources: Array.isArray(v.sources) ? v.sources : [],
-        })),
-        stories: (Array.isArray(p.stories) ? p.stories : []).map((s, i) => ({
-          id: s.id || `st_${i + 1}`,
-          title: s.title || 'Untitled Story',
-          summary: s.summary || (s.body ? s.body.slice(0, 180) : ''),
-          narrative: s.narrative || s.body || '',
-          falseBelief: s.falseBelief || '',
-          emotions: Array.isArray(s.emotions) ? s.emotions : (s.type ? [s.type] : []),
-          arcBeats: Array.isArray(s.arcBeats) ? s.arcBeats : [],
-          createdAt: s.createdAt || new Date().toISOString().slice(0, 10),
-        })),
-        accountHooks: (Array.isArray(p.accountHooks) ? p.accountHooks : []).map((h, i) => ({
-          id: h.id || `ah_${i + 1}`,
-          text: h.text || h.hook || '',
-          angle: h.angle || 'Contrarian',
-          storyId: h.storyId || '',
-          storyTitle: h.storyTitle || h.storyLink || '',
-          visualCue: h.visualCue || '',
-        })),
-        coachBot: Object.assign({
-          knowledge: '',
-          rules: 'Diagnose before prescribing. Be direct, practical, and specific.',
-          bio: `Interactive Founder Persona Coach for ${ws.name}.`,
-          starters: 'Where is our highest-leverage bottleneck?\nInterview me to extract a story + 5 account hooks.\nAudit my offer stack using S/A/B/C modalities.',
-          ctaLabel: '',
-          ctaUrl: '',
-        }, p.coachBot || {}),
-      }];
+    let personas = Array.isArray(b.personas)
+      ? b.personas.map((p, i) => normalizePersonaItem(p, i, ws)).filter(Boolean)
+      : [];
+    if (!personas.length && b.persona && typeof b.persona === 'object' && Object.keys(b.persona).length) {
+      const single = normalizePersonaItem(b.persona, 0, ws);
+      if (single) personas = [single];
     }
 
     const avatars = Array.isArray(b.avatars) ? b.avatars.slice() : [];
@@ -460,15 +525,18 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     ];
     const assetMap = new Map();
     const seenTitles = new Set();
-    rawAssets.forEach((a) => {
-      if (a && a.id && !assetMap.has(a.id)) {
-        const title = a.title || 'Untitled Asset';
-        assetMap.set(a.id, {
-          id: a.id,
+    rawAssets.forEach((a, idx) => {
+      if (!a || typeof a !== 'object') return;
+      const aid = a.id || a.slug || `asset_sync_${idx + 1}`;
+      if (!assetMap.has(aid)) {
+        const title = a.title || a.name || 'Untitled Asset';
+        assetMap.set(aid, {
+          ...a,
+          id: aid,
           title,
-          type: normalizeAssetType(a.type),
+          type: normalizeAssetType(a.type || a.category),
           origin: a.origin === 'assistant' || a.origin === 'cos' ? 'cos' : 'user',
-          content: a.content || '',
+          content: a.content || a.markdown || a.body || '',
           url: a.url || '',
           createdAt: a.createdAt || new Date().toISOString().slice(0, 10),
         });
@@ -482,8 +550,9 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       }
     });
     const assets = Array.from(assetMap.values());
+    const mcpSyncMeta = b.mcpSyncMeta || _mcpSyncCache[ws.id] || null;
 
-    return { ws, raw: b, personas, avatars, products, offers, tiers, memories, assets, chats, dismissedSeeds };
+    return { ws, raw: b, personas, avatars, products, offers, tiers, memories, assets, chats, dismissedSeeds, mcpSyncMeta };
   }
 
   function normalizeAssetType(t) {
@@ -619,7 +688,11 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         ? 'Persona Coaching Session'
         : initialMode === 'offer_architect'
           ? 'Offer Architecture Session'
-          : 'New Conversation';
+          : initialMode === 'remote_cos'
+            ? 'Remote Brain MCP Chat'
+            : initialMode === 'all_mcps'
+              ? 'All Connected MCPs Chat'
+              : 'New Conversation';
       chat = {
         id: reqChatId || uid('chat'),
         title: p.title || defaultTitle,
@@ -644,6 +717,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
 
     const draw = () => {
       const curBrain = normalizeBrain();
+      const isMcpMode = chat.mode === 'remote_cos' || chat.mode === 'all_mcps';
       const attachedAssets = (chat.attachedAssetIds || [])
         .map((id) => curBrain.assets.find((a) => a.id === id))
         .filter(Boolean);
@@ -656,6 +730,12 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         { label: 'Plan this week', prompt: `Build a focused 5-day high-leverage content & growth plan for ${curBrain.ws.name} based on our Brain memories, avatars, and active offers.` },
       ];
 
+      const thinkingText = chat.mode === 'remote_cos'
+        ? 'Thinking with Remote Brain MCP…'
+        : chat.mode === 'all_mcps'
+          ? 'Querying All Connected MCPs (ZeroDrive + Brain + Web)…'
+          : `Thinking with ${curBrain.ws.name} Brain…`;
+
       const threadHtml = chat.messages.length === 0
         ? `
           <div class="cos-chat-welcome">
@@ -665,7 +745,9 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               </button>
             </div>
             <h1>How can I help with ${esc(curBrain.ws.name)}?</h1>
-            <p class="cos-subtitle">Grounded in your active workspace Brain, Founder Personas, Customer Avatars, Offers, and attached Asset Library docs.</p>
+            <p class="cos-subtitle">${isMcpMode
+              ? 'Connected directly to your live MCP servers — ask questions, pull remote docs or vault files, and save outputs straight into your Asset Library.'
+              : 'Grounded in your active workspace Brain, Founder Personas, Customer Avatars, Offers, and attached Asset Library docs.'}</p>
             <div class="cos-quick-pills">
               ${quickActions.map((qa, i) => `<button type="button" class="cos-quick-pill" data-qa="${i}">${esc(qa.label)}</button>`).join('')}
             </div>
@@ -674,6 +756,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         : chat.messages.map((m, idx) => {
           const isUser = m.role === 'user';
           const suggs = Array.isArray(m.suggestedMemories) ? m.suggestedMemories : [];
+          const toolsUsed = Array.isArray(m.toolsUsed) ? m.toolsUsed.filter(Boolean) : [];
           return `
             <div class="cos-msg cos-msg--${isUser ? 'user' : 'assistant'}">
               <div class="cos-msg-bubble">
@@ -681,6 +764,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               </div>
               <div class="cos-msg-meta">
                 ${!isUser && m.engine ? `<span class="cos-pill cos-pill--lav">${esc(formatEngineLabel(m.engine))}</span>` : ''}
+                ${!isUser && toolsUsed.length ? `<span class="cos-pill cos-pill--ok">MCP tools used: ${esc(toolsUsed.join(', '))}</span>` : ''}
                 ${m.ts ? `<span>${esc(relDate(m.ts))}</span>` : ''}
               </div>
               ${!isUser ? `
@@ -703,9 +787,15 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           `;
         }).join('') + (_chatSending ? `
           <div class="cos-msg cos-msg--assistant">
-            <div class="cos-msg-bubble" style="color:#686469;">Thinking with ${esc(curBrain.ws.name)} Brain…</div>
+            <div class="cos-msg-bubble" style="color:#686469;">${esc(thinkingText)}</div>
           </div>
         ` : '');
+
+      const composerPlaceholder = chat.mode === 'remote_cos'
+        ? `Ask Remote AI (Connected Brain MCP) about ${curBrain.ws.name}… (Enter to send, Shift+Enter for newline)`
+        : chat.mode === 'all_mcps'
+          ? `Ask across All Connected MCPs (ZeroDrive + Brain + Web)… (Enter to send, Shift+Enter for newline)`
+          : `Ask your Chief of Staff anything about ${curBrain.ws.name}… (Enter to send, Shift+Enter for newline)`;
 
       container.innerHTML = `
         <div class="cos-chat-shell">
@@ -713,15 +803,19 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             <input type="text" class="cos-chat-title-input" id="cos-chat-title" value="${esc(chat.title)}" aria-label="Chat title" />
             <div class="cos-chat-controls">
               <select id="cos-chat-mode" aria-label="Chat mode">
-                <option value="chief_of_staff" ${chat.mode === 'chief_of_staff' ? 'selected' : ''}>Chief of Staff</option>
+                <option value="chief_of_staff" ${chat.mode === 'chief_of_staff' ? 'selected' : ''}>Chief of Staff (Local Brain)</option>
                 <option value="persona_coach" ${chat.mode === 'persona_coach' ? 'selected' : ''}>Persona Coach</option>
                 <option value="offer_architect" ${chat.mode === 'offer_architect' ? 'selected' : ''}>Offer Architect</option>
+                <option value="remote_cos" ${chat.mode === 'remote_cos' ? 'selected' : ''}>Remote AI (Connected Brain MCP)</option>
+                <option value="all_mcps" ${chat.mode === 'all_mcps' ? 'selected' : ''}>All Connected MCPs (ZeroDrive + Brain + Web)</option>
               </select>
-              <select id="cos-chat-engine" aria-label="AI Engine">
-                <option value="auto" ${chat.engine === 'auto' ? 'selected' : ''}>Auto (Claude Sonnet → Codex)</option>
-                <option value="claude" ${chat.engine === 'claude' ? 'selected' : ''}>Claude Sonnet</option>
-                <option value="codex" ${chat.engine === 'codex' ? 'selected' : ''}>Codex CLI</option>
-              </select>
+              ${!isMcpMode ? `
+                <select id="cos-chat-engine" aria-label="AI Engine">
+                  <option value="auto" ${chat.engine === 'auto' ? 'selected' : ''}>Auto (Claude Sonnet → Codex)</option>
+                  <option value="claude" ${chat.engine === 'claude' ? 'selected' : ''}>Claude Sonnet</option>
+                  <option value="codex" ${chat.engine === 'codex' ? 'selected' : ''}>Codex CLI</option>
+                </select>
+              ` : '<span class="cos-pill cos-pill--ok">MCP Live</span>'}
               <button type="button" class="cos-btn cos-btn--sm" id="cos-attach-btn">Attach Asset${attachedAssets.length ? ` (${attachedAssets.length})` : ''}</button>
               <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="cos-new-chat-btn">+ New Chat</button>
             </div>
@@ -743,7 +837,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               </div>
             ` : ''}
             <div class="cos-composer">
-              <textarea id="cos-chat-input" rows="1" placeholder="Ask your Chief of Staff anything about ${esc(curBrain.ws.name)}… (Enter to send, Shift+Enter for newline)"></textarea>
+              <textarea id="cos-chat-input" rows="1" placeholder="${esc(composerPlaceholder)}"></textarea>
               <button type="button" class="cos-btn cos-btn--primary" id="cos-chat-send" ${_chatSending ? 'disabled' : ''}>${_chatSending ? 'Sending…' : 'Send'}</button>
             </div>
           </div>
@@ -765,6 +859,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       if (modeSel) modeSel.addEventListener('change', () => {
         chat.mode = modeSel.value;
         if (chat.messages.length) persistChat(chat);
+        draw();
       });
 
       const engSel = container.querySelector('#cos-chat-engine');
@@ -875,16 +970,25 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       draw();
 
       try {
-        const res = await safeApi('/api/ai/chat', {
-          messages: chat.messages.map((m) => ({ role: m.role, content: m.content })),
-          brain: buildAiBrainPayload(chat.attachedAssetIds),
-          mode: chat.mode || 'chief_of_staff',
-          provider: chat.engine || 'auto',
-        });
+        const curBrain = normalizeBrain();
+        const isMcpMode = chat.mode === 'remote_cos' || chat.mode === 'all_mcps';
+        const res = isMcpMode
+          ? await safeApi('/api/mcp/ask', {
+              messages: chat.messages.map((m) => ({ role: m.role, content: m.content })),
+              workspaceId: curBrain.ws.id,
+              mode: chat.mode,
+            })
+          : await safeApi('/api/ai/chat', {
+              messages: chat.messages.map((m) => ({ role: m.role, content: m.content })),
+              brain: buildAiBrainPayload(chat.attachedAssetIds),
+              mode: chat.mode || 'chief_of_staff',
+              provider: chat.engine || 'auto',
+            });
         chat.messages.push({
           role: 'assistant',
           content: res.reply || 'Done.',
-          engine: res.engine || chat.engine,
+          engine: res.engine || (isMcpMode ? chat.mode : chat.engine),
+          toolsUsed: Array.isArray(res.toolsUsed) ? res.toolsUsed : [],
           ts: new Date().toISOString(),
           suggestedMemories: Array.isArray(res.suggestedMemories) ? res.suggestedMemories : [],
           suggestedTitle: res.suggestedTitle || '',
@@ -892,9 +996,12 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         });
         persistChat(chat);
       } catch (err) {
+        const isMcpMode = chat.mode === 'remote_cos' || chat.mode === 'all_mcps';
         chat.messages.push({
           role: 'assistant',
-          content: `**Could not reach AI engine:** ${err.message}\n\nOpen **Settings → System Health** to verify Claude CLI or Codex CLI.`,
+          content: isMcpMode
+            ? `**Could not reach MCP AI bridge:** ${err.message}\n\nOpen **Settings → MCP Servers** to verify your connected MCP servers.`
+            : `**Could not reach AI engine:** ${err.message}\n\nOpen **Settings → System Health** to verify Claude CLI or Codex CLI.`,
           engine: 'error',
           ts: new Date().toISOString(),
         });
@@ -918,6 +1025,9 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
 
   function formatEngineLabel(eng) {
     const s = String(eng || '').toLowerCase();
+    if (s === 'remote_cos') return 'Remote Brain MCP';
+    if (s === 'all_mcps') return 'All Connected MCPs';
+    if (s.includes('mcp') || s.includes('remote')) return eng;
     if (s.includes('claude') || s.includes('anthropic')) return 'Claude Sonnet';
     if (s.includes('codex') || s.includes('openai')) return 'Codex CLI';
     if (s === 'error') return 'System Notice';
@@ -1056,7 +1166,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         </div>
 
         <div class="cos-section-label">CONNECT IT</div>
-        <div class="cos-grid-2">
+        <div class="cos-grid-3">
           <div class="cos-card">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
               <span style="font-family:'Sora',sans-serif;font-size:16px;font-weight:500;">ZeroDrive Storage</span>
@@ -1079,6 +1189,20 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               <button type="button" class="cos-btn cos-btn--sm" id="cos-hub-comp-cfg">Manage Tools →</button>
             </div>
           </div>
+
+          <div class="cos-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <span style="font-family:'Sora',sans-serif;font-size:16px;font-weight:500;">Remote Brain MCP</span>
+              <span class="cos-pill ${nb.mcpSyncMeta ? 'cos-pill--ok' : ''}" id="cos-hub-mcp-status">${nb.mcpSyncMeta ? 'Synced' : 'Checking…'}</span>
+            </div>
+            <p style="font-size:13px;color:#686469;margin:0 0 16px;line-height:1.5;" id="cos-hub-mcp-msg">${nb.mcpSyncMeta
+              ? `Last synced ${esc(relDate(nb.mcpSyncMeta.lastSyncedAt) || 'recently')}${formatMcpCounts(nb.mcpSyncMeta.counts) ? ` · ${esc(formatMcpCounts(nb.mcpSyncMeta.counts))}` : ''}.`
+              : `Pull remote Memories, Founder Personas, Voices, Stories, Hooks, Avatars, Offers & Saved Docs into ${esc(nb.ws.name)}.`}</p>
+            <div class="cos-actions">
+              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="cos-hub-mcp-sync">↻ Pull Remote Brain &amp; Docs</button>
+              <button type="button" class="cos-btn cos-btn--sm" id="cos-hub-mcp-cfg">Manage MCPs →</button>
+            </div>
+          </div>
         </div>
       </div>
     `;
@@ -1090,6 +1214,21 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     });
     container.querySelector('#cos-hub-zd-cfg').addEventListener('click', () => OL.navigate('settings', { tab: 'zerodrive' }));
     container.querySelector('#cos-hub-comp-cfg').addEventListener('click', () => OL.navigate('settings', { tab: 'composio' }));
+    container.querySelector('#cos-hub-mcp-cfg').addEventListener('click', () => OL.navigate('settings', { tab: 'mcp' }));
+
+    container.querySelector('#cos-hub-mcp-sync').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Pulling Remote Brain…';
+      try {
+        await pullRemoteBrainAndDocs(nb.ws.id);
+        renderBrainHub(container);
+      } catch (err) {
+        OL.toast(`Remote Brain sync failed: ${err.message}`, 'error');
+        btn.disabled = false;
+        btn.textContent = '↻ Pull Remote Brain & Docs';
+      }
+    });
 
     container.querySelector('#cos-hub-zd-sync').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
@@ -1107,6 +1246,20 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     });
 
     // Hydrate live statuses asynchronously
+    safeApi('/api/mcp/servers').then((st) => {
+      const pill = container.querySelector('#cos-hub-mcp-status');
+      if (!pill) return;
+      const connected = typeof st.connectedCount === 'number'
+        ? st.connectedCount
+        : (Array.isArray(st.servers) ? st.servers.filter((s) => /connect|active|ok|ready/i.test(String(s.status || ''))).length : 0);
+      if (connected > 0) {
+        pill.textContent = `${connected} MCP${connected === 1 ? '' : 's'} connected`;
+        pill.className = 'cos-pill cos-pill--ok';
+      } else if (!nb.mcpSyncMeta) {
+        pill.textContent = 'Needs Auth';
+        pill.className = 'cos-pill cos-pill--warn';
+      }
+    }).catch(() => {});
     safeApi('/api/zerodrive/status').then((st) => {
       const pill = container.querySelector('#cos-hub-zd-status');
       const msg = container.querySelector('#cos-hub-zd-msg');
@@ -3682,14 +3835,17 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // ROUTE 8: settings — Integrations & System Health (4 Clean Tabs)
+  // ROUTE 8: settings — Integrations & System Health (5 Clean Tabs)
   // ═══════════════════════════════════════════════════════════════════════
   function renderSettings(container, params) {
     ensureStyles();
     OL.setBreadcrumb([{ label: 'Settings & System Health' }]);
 
+    const initialTab = (params && params.tab) || _lastSettingsTab || 'health';
+    _lastSettingsTab = initialTab;
+
     const state = {
-      tab: (params && params.tab) || 'health',
+      tab: initialTab,
       aiStatus: null,
       zdStatus: null,
       compStatus: null,
@@ -3704,6 +3860,34 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       compExecOut: null,
       compSearch: '',
       serverState: null,
+      mcpServers: [],
+      mcpConnectedCount: 0,
+      mcpLoading: false,
+      mcpSyncing: false,
+      mcpConnecting: false,
+      mcpSyncResult: null,
+      mcpForm: {
+        name: '',
+        url: '',
+        authType: 'oauth',
+        apiKey: '',
+      },
+    };
+
+    const loadMcpServers = async () => {
+      state.mcpLoading = true;
+      try {
+        const res = await safeApi('/api/mcp/servers');
+        state.mcpServers = Array.isArray(res && res.servers) ? res.servers : [];
+        state.mcpConnectedCount = typeof (res && res.connectedCount) === 'number'
+          ? res.connectedCount
+          : state.mcpServers.filter((s) => /connect|active|ok|ready/i.test(String(s.status || ''))).length;
+      } catch (_) {
+        state.mcpServers = [];
+        state.mcpConnectedCount = 0;
+      } finally {
+        state.mcpLoading = false;
+      }
     };
 
     const loadInitial = async () => {
@@ -3717,6 +3901,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       state.zdStatus = zdSt;
       state.compStatus = compSt;
       state.serverState = srvSt;
+      if (state.tab === 'mcp') await loadMcpServers();
       if (state.tab === 'zerodrive') await loadZdFiles();
       if (state.tab === 'composio') await loadComposioData();
       draw();
@@ -3791,6 +3976,117 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
                 <pre class="cos-mono" style="background:#1b1b1e;color:#f3f3ef;padding:12px;border-radius:10px;overflow-x:auto;margin:0;">${esc(JSON.stringify(state.liveTest, null, 2))}</pre>
               </div>
             ` : '<div style="font-size:13px;color:#787479;">Click <strong>Run Live End-to-End Verification</strong> to verify every integration live with exact latency and engine output.</div>'}
+          </div>
+        `;
+      } else if (state.tab === 'mcp') {
+        const syncMeta = nb.mcpSyncMeta;
+        const syncCountsStr = syncMeta && syncMeta.counts ? formatMcpCounts(syncMeta.counts) : '';
+        const latestCountsStr = state.mcpSyncResult && state.mcpSyncResult.counts ? formatMcpCounts(state.mcpSyncResult.counts) : '';
+        const servers = Array.isArray(state.mcpServers) ? state.mcpServers : [];
+        const isBearer = state.mcpForm.authType === 'bearer';
+
+        bodyHtml = `
+          <div class="cos-card cos-card--hero" style="flex-direction:column;align-items:stretch;gap:14px;margin-bottom:18px;">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:16px;">
+              <div style="flex:1;min-width:260px;">
+                <div class="cos-pill cos-pill--dark" style="margin-bottom:8px;">Remote Brain MCP</div>
+                <h3 style="font-family:'Sora',sans-serif;font-size:19px;font-weight:500;letter-spacing:-0.03em;margin:0 0 6px;">Remote Brain MCP Sync &amp; Saved Docs Importer</h3>
+                <p style="font-size:13.5px;color:#4a474c;margin:0;line-height:1.5;">
+                  Pulls your entire remote Brain (<strong>Memories</strong>, <strong>Founder Personas</strong>, <strong>Voices</strong>, <strong>Stories &amp; Hooks</strong>, <strong>Customer Avatars</strong>, <strong>Offers</strong>, and <strong>Saved Docs / Frameworks / Presentations / Posts</strong>) straight into your active workspace (<strong>${esc(nb.ws.name)}</strong>) and refreshes immediately.
+                </p>
+              </div>
+              <div class="cos-actions" style="flex-shrink:0;">
+                <button type="button" class="cos-btn cos-btn--primary" id="mcp-sync-brain-btn" ${state.mcpSyncing ? 'disabled' : ''}>
+                  ${state.mcpSyncing ? 'Pulling Remote Brain & Saved Docs…' : '↻ Pull Full Remote Brain & Saved Docs Now'}
+                </button>
+              </div>
+            </div>
+            ${syncMeta || latestCountsStr ? `
+              <div class="cos-card cos-card--soft" style="padding:12px 14px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+                <div style="font-size:12.5px;color:#3c393d;">
+                  <strong>Last synced:</strong> ${esc(relDate((syncMeta && syncMeta.lastSyncedAt) || (state.mcpSyncResult && state.mcpSyncResult.lastSyncedAt)) || 'Just now')}
+                  ${(latestCountsStr || syncCountsStr) ? ` · <span>${esc(latestCountsStr || syncCountsStr)}</span>` : ''}
+                </div>
+                <span class="cos-pill cos-pill--ok">Synced to ${esc(nb.ws.name)}</span>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="cos-card" style="margin-bottom:18px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+              <div>
+                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">Connect a Custom MCP Server (OAuth or API Key / Bearer Token)</h3>
+                <div style="font-size:12.5px;color:#686469;margin-top:3px;">Attach any Remote Brain MCP, Creator Intelligence MCP, or custom MCP endpoint to use in Chat and Global Search.</div>
+              </div>
+            </div>
+            <div class="cos-grid-3">
+              <div class="cos-field" style="margin-bottom:10px;">
+                <label>Server Name</label>
+                <input id="mcp-conn-name" class="cos-input" value="${esc(state.mcpForm.name)}" placeholder="e.g. Creator Intelligence MCP" />
+              </div>
+              <div class="cos-field" style="margin-bottom:10px;">
+                <label>MCP Endpoint URL</label>
+                <input id="mcp-conn-url" class="cos-input cos-mono" value="${esc(state.mcpForm.url)}" placeholder="https://.../api/mcp" />
+              </div>
+              <div class="cos-field" style="margin-bottom:10px;">
+                <label>Auth Type</label>
+                <select id="mcp-conn-auth" class="cos-select">
+                  <option value="oauth" ${!isBearer ? 'selected' : ''}>OAuth (Claude MCP)</option>
+                  <option value="bearer" ${isBearer ? 'selected' : ''}>API Key / Bearer Token</option>
+                </select>
+              </div>
+            </div>
+            ${isBearer ? `
+              <div class="cos-field" style="margin-bottom:12px;max-width:520px;">
+                <label>API Key / Bearer Token</label>
+                <input id="mcp-conn-key" type="password" class="cos-input cos-mono" value="${esc(state.mcpForm.apiKey)}" placeholder="Paste API key or Bearer token" />
+              </div>
+            ` : ''}
+            <div class="cos-actions">
+              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="mcp-conn-submit" ${state.mcpConnecting ? 'disabled' : ''}>
+                ${state.mcpConnecting ? 'Connecting…' : 'Connect MCP Server'}
+              </button>
+            </div>
+          </div>
+
+          <div class="cos-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap;">
+              <div>
+                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">Connected MCP Servers (${servers.length})</h3>
+                <div style="font-size:12.5px;color:#686469;margin-top:2px;">${state.mcpConnectedCount} active · Live endpoints discovered from your MCP bridge.</div>
+              </div>
+              <button type="button" class="cos-btn cos-btn--sm" id="mcp-refresh-servers" ${state.mcpLoading ? 'disabled' : ''}>
+                ${state.mcpLoading ? 'Refreshing…' : '↻ Refresh'}
+              </button>
+            </div>
+            <div class="cos-list">
+              ${state.mcpLoading && !servers.length ? `
+                <div style="font-size:13px;color:#787479;padding:8px 0;">Loading connected MCP servers…</div>
+              ` : servers.length ? servers.map((srv) => {
+                const stLow = String(srv.status || '').toLowerCase();
+                const isOk = stLow === 'connected' || stLow === 'active' || stLow === 'ok' || stLow === 'ready';
+                const statusLabel = isOk ? 'Connected' : 'Needs Auth';
+                const pillCls = isOk ? 'cos-pill--ok' : 'cos-pill--warn';
+                return `
+                  <div class="cos-list-row">
+                    <div style="min-width:0;flex:1;">
+                      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:3px;">
+                        <strong style="font-size:14px;">${esc(srv.name || 'MCP Server')}</strong>
+                        ${srv.transport ? `<span class="cos-pill">${esc(srv.transport)}</span>` : ''}
+                        ${typeof srv.toolsCount === 'number' && srv.toolsCount > 0 ? `<span class="cos-pill cos-pill--lav">${srv.toolsCount} tool${srv.toolsCount === 1 ? '' : 's'}</span>` : ''}
+                      </div>
+                      <div class="cos-mono" style="font-size:11.5px;color:#686469;word-break:break-all;">${esc(srv.url || srv.source || '—')}</div>
+                    </div>
+                    <span class="cos-pill ${pillCls}">${statusLabel}</span>
+                  </div>
+                `;
+              }).join('') : `
+                <div class="cos-empty">
+                  <h3>No MCP servers connected yet</h3>
+                  <p>Connect a custom MCP server above or click <strong>↻ Refresh</strong> to detect configured MCP servers.</p>
+                </div>
+              `}
+            </div>
           </div>
         `;
       } else if (state.tab === 'zerodrive') {
@@ -4010,11 +4306,12 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           <div class="cos-header">
             <div>
               <h1 class="cos-title">Settings &amp; Integrations</h1>
-              <p class="cos-subtitle">Live diagnostics, ZeroDrive cloud vault, Composio OAuth toolkits, and Workspace isolation.</p>
+              <p class="cos-subtitle">Live diagnostics, MCP Servers &amp; Remote Brain Sync, ZeroDrive cloud vault, Composio OAuth toolkits, and Workspace isolation.</p>
             </div>
           </div>
           <div class="cos-tabs">
             <button type="button" class="cos-tab ${state.tab === 'health' ? 'is-active' : ''}" data-stab="health">System Health &amp; Live Tests</button>
+            <button type="button" class="cos-tab ${state.tab === 'mcp' ? 'is-active' : ''}" data-stab="mcp">MCP Servers</button>
             <button type="button" class="cos-tab ${state.tab === 'zerodrive' ? 'is-active' : ''}" data-stab="zerodrive">ZeroDrive</button>
             <button type="button" class="cos-tab ${state.tab === 'composio' ? 'is-active' : ''}" data-stab="composio">Composio</button>
             <button type="button" class="cos-tab ${state.tab === 'workspaces' ? 'is-active' : ''}" data-stab="workspaces">Workspaces</button>
@@ -4026,11 +4323,94 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       container.querySelectorAll('[data-stab]').forEach((b) => {
         b.addEventListener('click', async () => {
           state.tab = b.getAttribute('data-stab');
+          _lastSettingsTab = state.tab;
+          if (state.tab === 'mcp') {
+            draw();
+            await loadMcpServers();
+          }
           if (state.tab === 'zerodrive') await loadZdFiles();
           if (state.tab === 'composio') await loadComposioData();
           draw();
         });
       });
+
+      // MCP Servers handlers
+      const mcpSyncBtn = container.querySelector('#mcp-sync-brain-btn');
+      if (mcpSyncBtn) {
+        mcpSyncBtn.addEventListener('click', async () => {
+          if (state.mcpSyncing) return;
+          state.mcpSyncing = true;
+          draw();
+          try {
+            const res = await pullRemoteBrainAndDocs(nb.ws.id);
+            state.mcpSyncResult = res;
+          } catch (err) {
+            OL.toast(`Remote Brain sync failed: ${err.message}`, 'error');
+          } finally {
+            state.mcpSyncing = false;
+            draw();
+          }
+        });
+      }
+
+      const mcpNameInp = container.querySelector('#mcp-conn-name');
+      if (mcpNameInp) {
+        mcpNameInp.addEventListener('input', () => { state.mcpForm.name = mcpNameInp.value; });
+      }
+      const mcpUrlInp = container.querySelector('#mcp-conn-url');
+      if (mcpUrlInp) {
+        mcpUrlInp.addEventListener('input', () => { state.mcpForm.url = mcpUrlInp.value; });
+      }
+      const mcpAuthSel = container.querySelector('#mcp-conn-auth');
+      if (mcpAuthSel) {
+        mcpAuthSel.addEventListener('change', () => {
+          state.mcpForm.authType = mcpAuthSel.value;
+          draw();
+        });
+      }
+      const mcpKeyInp = container.querySelector('#mcp-conn-key');
+      if (mcpKeyInp) {
+        mcpKeyInp.addEventListener('input', () => { state.mcpForm.apiKey = mcpKeyInp.value; });
+      }
+      const mcpConnBtn = container.querySelector('#mcp-conn-submit');
+      if (mcpConnBtn) {
+        mcpConnBtn.addEventListener('click', async () => {
+          const name = (state.mcpForm.name || '').trim();
+          const url = (state.mcpForm.url || '').trim();
+          const authType = state.mcpForm.authType || 'oauth';
+          const apiKey = authType === 'bearer' ? (state.mcpForm.apiKey || '').trim() : '';
+          if (!name || !url) {
+            OL.toast('Enter both a Server Name and MCP Endpoint URL', 'error');
+            return;
+          }
+          state.mcpConnecting = true;
+          draw();
+          try {
+            const res = await safeApi('/api/mcp/connect', { name, url, apiKey, authType });
+            if (res && res.ok) {
+              OL.toast(res.message || `Connected MCP server "${name}"`, 'success');
+              state.mcpForm = { name: '', url: '', authType: 'oauth', apiKey: '' };
+              await loadMcpServers();
+            } else {
+              OL.toast((res && (res.message || res.error)) || 'MCP connect failed', 'error');
+            }
+          } catch (err) {
+            OL.toast(`MCP connect error: ${err.message}`, 'error');
+          } finally {
+            state.mcpConnecting = false;
+            draw();
+          }
+        });
+      }
+      const mcpRefBtn = container.querySelector('#mcp-refresh-servers');
+      if (mcpRefBtn) {
+        mcpRefBtn.addEventListener('click', async () => {
+          draw();
+          await loadMcpServers();
+          OL.toast(`Refreshed MCP servers (${state.mcpServers.length} found)`, 'success');
+          draw();
+        });
+      }
 
       // Health live test
       const runLiveBtn = container.querySelector('#set-run-live');

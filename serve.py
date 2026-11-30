@@ -40,6 +40,7 @@ import vidiq_engine
 import zerodrive_bridge
 import composio_bridge
 import media_capture
+import mcp_bridge
 
 ROOT = Path(__file__).resolve().parent
 ENV_FILE = ROOT / ".env"
@@ -292,9 +293,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/brain":
-            ws_id = _safe_workspace_id(query.get("workspace", ["aisimple"])[0])
+            raw_ws = (query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0]
+            ws_id = _safe_workspace_id(raw_ws)
             brain = _load_workspace_brain(ws_id)
-            self._json(200, {"ok": True, "workspaceId": ws_id, "brain": brain})
+            self._json(200, {"ok": True, "workspaceId": ws_id, "exists": brain is not None, "brain": brain})
+            return
+
+        if path == "/api/mcp/servers":
+            force = (query.get("refresh", [""])[0] or "").strip().lower() in {"1", "true", "yes"}
+            try:
+                self._json(200, mcp_bridge.list_mcp_servers(force_refresh=force))
+            except Exception as exc:
+                self._json(500, {"ok": False, "servers": [], "message": str(exc)[:260]})
             return
 
         if path == "/api/zerodrive/status":
@@ -1191,17 +1201,94 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._json(200, res)
             return
 
+        if path == "/api/mcp/connect":
+            data = self._body()
+            try:
+                res = mcp_bridge.connect_custom_mcp(
+                    name=(data.get("name") or "").strip(),
+                    url=(data.get("url") or "").strip(),
+                    api_key=(data.get("apiKey") or data.get("api_key") or "").strip(),
+                    auth_type=(data.get("authType") or data.get("auth_type") or "bearer").strip(),
+                )
+                self._json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
+            return
+
+        if path == "/api/mcp/sync-brain":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            source = (data.get("source") or "marketingsecrets").strip().lower()
+            try:
+                res = mcp_bridge.sync_remote_brain(workspace_id=ws_id, source=source)
+                self._json(200 if res.get("ok") else 500, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "workspaceId": ws_id, "message": str(exc)[:300]})
+            return
+
+        if path == "/api/mcp/ask":
+            data = self._body()
+            messages = data.get("messages")
+            if not isinstance(messages, list) or not messages:
+                msg_text = str(data.get("message") or "").strip()
+                if msg_text:
+                    hist = data.get("history") if isinstance(data.get("history"), list) else []
+                    messages = list(hist) + [{"role": "user", "content": msg_text}]
+            if not isinstance(messages, list) or not messages:
+                self._json(400, {"ok": False, "message": "Provide a messages list or message string."})
+                return
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            mode = (data.get("mode") or "remote_cos").strip().lower()
+            try:
+                res = mcp_bridge.ask_remote_mcp_ai(messages=messages, workspace_id=ws_id, mode=mode)
+                self._json(200 if res.get("ok") else 500, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:300]})
+            return
+
         if path == "/api/videos/global-search":
             data = self._body()
             q = (data.get("query") or "").strip()
             plat = (data.get("platform") or "all").strip().lower()
             limit = int(data.get("limit") or 24)
+            deep_mcp = bool(data.get("deepMcp"))
             if not q:
                 self._json(400, {"ok": False, "message": "Provide a search query."})
                 return
             try:
-                res = social_sync.global_search_videos(query=q, platform=plat, limit=limit)
-                self._json(200, res)
+                if deep_mcp:
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        f_base = pool.submit(social_sync.global_search_videos, query=q, platform=plat, limit=limit)
+                        f_mcp = pool.submit(mcp_bridge.search_public_outliers_via_mcp, query=q, platform=plat, limit=min(18, limit))
+                        res = f_base.result()
+                        mcp_res = f_mcp.result()
+                    base_items = list(res.get("items") or [])
+                    mcp_items = list(mcp_res.get("items") or []) if isinstance(mcp_res, dict) else []
+                    seen_keys = {(i.get("shortCode") or i.get("url")) for i in base_items}
+                    merged_items = list(base_items)
+                    added_mcp = 0
+                    for mi in mcp_items:
+                        k = mi.get("shortCode") or mi.get("url")
+                        if k and k not in seen_keys:
+                            seen_keys.add(k)
+                            merged_items.append(mi)
+                            added_mcp += 1
+                    merged_items.sort(key=lambda x: (float(x.get("ratio") or 0), int(x.get("plays") or 0)), reverse=True)
+                    res["items"] = merged_items[: max(limit, 24)]
+                    res["count"] = len(res["items"])
+                    res["deepMcp"] = True
+                    res["mcpCount"] = added_mcp
+                    sources = list(res.get("sources") or [])
+                    if added_mcp:
+                        sources.append(f"mcp_deep_search:{added_mcp}")
+                    res["sources"] = sources
+                    if added_mcp:
+                        res["note"] = f"{res.get('note', '')} (+{added_mcp} live MCP outliers)".strip()
+                    self._json(200, res)
+                else:
+                    res = social_sync.global_search_videos(query=q, platform=plat, limit=limit)
+                    self._json(200, res)
             except Exception as exc:
                 self._json(500, {"ok": False, "message": str(exc)[:260]})
             return
