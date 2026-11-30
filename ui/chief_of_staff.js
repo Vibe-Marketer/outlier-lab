@@ -158,6 +158,23 @@
       .cos-stat-box { background: var(--paper, #f5f4ef); border-radius: 12px; padding: 12px 14px; }
       .cos-stat-num { font-family: 'Sora', sans-serif; font-size: 20px; font-weight: 600; letter-spacing: -0.03em; }
       .cos-stat-lbl { font-size: 11px; color: #6e6a6f; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; }
+
+      /* Buyer Conversation Miner modal */
+      .cos-cm-results { max-height: 430px; overflow-y: auto; padding-right: 4px; margin-top: 14px; display: flex; flex-direction: column; gap: 16px; }
+      .cos-cm-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+      .cos-cm-section-title { font-size: 11px; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase; color: #5f5b61; }
+      .cos-cm-list { display: flex; flex-direction: column; gap: 7px; }
+      .cos-cm-check-card { display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(31,31,31,0.12); background: #fff; cursor: pointer; transition: border-color 0.12s, background 0.12s; }
+      .cos-cm-check-card:hover { border-color: rgba(31,31,31,0.28); background: #faf9f5; }
+      .cos-cm-check-card.is-checked { background: var(--yellow-tint, #fff8da); border-color: rgba(212,163,0,0.65); }
+      .cos-cm-check-card input[type="checkbox"] { margin-top: 3px; accent-color: #1f1f1f; cursor: pointer; flex-shrink: 0; }
+      .cos-cm-quote { font-size: 13px; line-height: 1.45; color: #1f1f1f; }
+      .cos-cm-quote em { font-style: italic; }
+      .cos-cm-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; font-size: 11.5px; color: #686469; }
+      .cos-cm-thread-link { color: #1f1f1f; font-weight: 700; text-decoration: none; font-size: 13px; line-height: 1.35; }
+      .cos-cm-thread-link:hover { text-decoration: underline; }
+      .cos-cm-snippet { font-size: 12px; color: #575359; line-height: 1.45; margin-top: 4px; }
+      .cos-cm-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 14px; margin-top: 14px; border-top: 1px solid rgba(31,31,31,0.1); }
     `;
     document.head.appendChild(style);
   }
@@ -2930,6 +2947,611 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     });
   }
 
+  function normalizeThreadUrl(rawUrl) {
+    const u = String(rawUrl || '').trim();
+    if (!u) return '';
+    if (/^https?:\/\//i.test(u)) return u;
+    if (u.startsWith('/r/') || u.startsWith('r/')) {
+      return `https://www.reddit.com/${u.replace(/^\/+/, '')}`;
+    }
+    return u;
+  }
+
+  function formatSubredditBadge(sub, platform) {
+    const s = String(sub || '').trim();
+    if (s) {
+      if (/^r\//i.test(s)) return s;
+      return `r/${s.replace(/^\/+/, '')}`;
+    }
+    return String(platform || 'Web').trim() || 'Web';
+  }
+
+  function mergeDedupeLines(existingText, additions) {
+    const base = String(existingText || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const seen = new Set(base.map((s) => s.toLowerCase()));
+    let added = 0;
+    (additions || []).forEach((item) => {
+      const clean = String(item || '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        base.push(clean);
+        added += 1;
+      }
+    });
+    return { text: base.join('\n'), added };
+  }
+
+  function upsertCustomDetailLines(customDetails, label, additions) {
+    const list = Array.isArray(customDetails) ? customDetails : [];
+    const targetIdx = list.findIndex((kv) => String((kv && kv.key) || '').trim().toLowerCase() === label.toLowerCase());
+    if (targetIdx >= 0) {
+      const merged = mergeDedupeLines(list[targetIdx].value || '', additions);
+      list[targetIdx].value = merged.text;
+      return merged.added;
+    }
+    const merged = mergeDedupeLines('', additions);
+    if (merged.text) {
+      list.push({ key: label, value: merged.text });
+    }
+    return merged.added;
+  }
+
+  function upsertMoreDetailsSection(existingMore, heading, additions) {
+    const cleanAdds = (additions || []).map((x) => String(x || '').trim()).filter(Boolean);
+    if (!cleanAdds.length) return String(existingMore || '').trim();
+    const current = String(existingMore || '').trim();
+    const existingLines = new Set(
+      current.split(/\r?\n/).map((l) => l.replace(/^[-•*]\s*/, '').trim().toLowerCase()).filter(Boolean)
+    );
+    const fresh = cleanAdds.filter((line) => !existingLines.has(line.toLowerCase()));
+    if (!fresh.length) return current;
+    const block = `${heading}:\n${fresh.map((l) => `- ${l}`).join('\n')}`;
+    if (!current) return block;
+    const headerRegex = new RegExp(`(^|\\n)${heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:\\n`, 'i');
+    if (headerRegex.test(current)) {
+      return current.replace(headerRegex, (match) => `${match}${fresh.map((l) => `- ${l}`).join('\n')}\n`);
+    }
+    return `${current}\n\n${block}`;
+  }
+
+  function normalizeConversationResearch(res) {
+    const data = (res && typeof res === 'object') ? (res.results || res.data || res) : {};
+
+    const toQuoteItem = (raw) => {
+      if (!raw) return null;
+      if (typeof raw === 'string') {
+        const text = raw.trim().replace(/^["“]+|["”]+$/g, '');
+        return text ? { text, subreddit: '', url: '', score: null } : null;
+      }
+      if (typeof raw === 'object') {
+        const text = String(raw.phrase || raw.quote || raw.text || raw.verbatim || '').trim().replace(/^["“]+|["”]+$/g, '');
+        if (!text) return null;
+        return {
+          text,
+          subreddit: raw.subreddit || raw.source || raw.community || '',
+          url: normalizeThreadUrl(raw.url || raw.permalink || ''),
+          score: raw.score != null ? Number(raw.score) : (raw.upvotes != null ? Number(raw.upvotes) : null),
+          context: String(raw.context || raw.note || '').trim(),
+        };
+      }
+      return null;
+    };
+
+    const toPointItem = (raw) => {
+      if (!raw) return null;
+      if (typeof raw === 'string') {
+        const text = raw.trim();
+        return text ? { text, evidence: '' } : null;
+      }
+      if (typeof raw === 'object') {
+        const text = String(raw.text || raw.pain || raw.objection || raw.belief || raw.summary || raw.title || raw.insight || '').trim();
+        if (!text) return null;
+        return {
+          text,
+          evidence: String(raw.evidence || raw.quote || raw.example || raw.detail || '').trim(),
+          tag: String(raw.category || raw.angle || raw.label || raw.winner || '').trim(),
+        };
+      }
+      return null;
+    };
+
+    const rawPhrases = data.verbatimPhrases || data.verbatim_phrases || data.buyerPhrases || data.phrases || data.quotes || [];
+    const rawPains = data.pains || data.extractedPains || data.painPoints || data.pain_points || [];
+    const rawObjections = data.objections || data.extractedObjections || data.falseBeliefs || data.skepticism || data.buyingObjections || [];
+
+    const rawComparisons = data.comparisonInsights || data.comparison_insights || data.comparisons || data.comparison || [];
+    let comparisonItems = [];
+    if (Array.isArray(rawComparisons)) {
+      comparisonItems = rawComparisons.map(toPointItem).filter(Boolean);
+    } else if (rawComparisons && typeof rawComparisons === 'object') {
+      if (rawComparisons.summary) comparisonItems.push({ text: String(rawComparisons.summary).trim(), evidence: '', tag: 'Summary' });
+      if (rawComparisons.verdict) comparisonItems.push({ text: String(rawComparisons.verdict).trim(), evidence: '', tag: 'Verdict' });
+      const listKeys = [
+        ['insights', 'Insight'],
+        ['brandAPros', 'Product A Strength'],
+        ['prosA', 'Product A Strength'],
+        ['brandBPros', 'Product B Strength'],
+        ['prosB', 'Product B Strength'],
+        ['brandACons', 'Product A Friction'],
+        ['brandBCons', 'Product B Friction'],
+        ['switchTriggers', 'Switch Trigger'],
+        ['differentiators', 'Differentiator'],
+      ];
+      listKeys.forEach(([k, lbl]) => {
+        const arr = rawComparisons[k];
+        if (Array.isArray(arr)) {
+          arr.forEach((it) => {
+            const parsed = toPointItem(it);
+            if (parsed) comparisonItems.push({ ...parsed, tag: parsed.tag || lbl });
+          });
+        }
+      });
+    }
+
+    const rawThreads = data.threads || data.sourceThreads || data.sources || data.receipts || data.posts || [];
+    const threads = (Array.isArray(rawThreads) ? rawThreads : []).map((t) => {
+      if (!t || typeof t !== 'object') return null;
+      const title = String(t.title || t.heading || t.name || '').trim();
+      const url = normalizeThreadUrl(t.url || t.permalink || t.link || '');
+      if (!title && !url) return null;
+      const upvotes = t.upvotes != null ? Number(t.upvotes) : (t.score != null ? Number(t.score) : (t.ups != null ? Number(t.ups) : null));
+      const comments = t.numComments != null ? Number(t.numComments) : (t.num_comments != null ? Number(t.num_comments) : (t.comments != null ? Number(t.comments) : null));
+      return {
+        title: title || url,
+        subreddit: formatSubredditBadge(t.subreddit || t.community || '', t.platform || t.source || (url.includes('reddit.com') ? 'Reddit' : 'Web')),
+        upvotes: Number.isFinite(upvotes) ? upvotes : null,
+        comments: Number.isFinite(comments) ? comments : null,
+        url,
+        snippet: String(t.snippet || t.excerpt || t.selftext || t.body || t.summary || '').trim().slice(0, 220),
+      };
+    }).filter(Boolean);
+
+    const dedupeByText = (arr) => {
+      const seen = new Set();
+      return arr.filter((item) => {
+        const k = String(item.text || item.url || item.title || '').toLowerCase();
+        if (!k || seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+    };
+
+    return {
+      summary: String(data.summary || res.summary || '').trim(),
+      engine: String(data.engine || res.engine || '').trim(),
+      phrases: dedupeByText((Array.isArray(rawPhrases) ? rawPhrases : []).map(toQuoteItem).filter(Boolean)),
+      pains: dedupeByText((Array.isArray(rawPains) ? rawPains : []).map(toPointItem).filter(Boolean)),
+      objections: dedupeByText((Array.isArray(rawObjections) ? rawObjections : []).map(toPointItem).filter(Boolean)),
+      comparisons: dedupeByText(comparisonItems),
+      threads,
+    };
+  }
+
+  function openConversationMinerModal(draft, onMerged) {
+    const nb = normalizeBrain();
+    const rawDefaultTopic = (draft.occupation || draft.name || (nb.ws && (nb.ws.tagline || nb.ws.name)) || '').trim();
+    const defaultTopic = rawDefaultTopic.replace(/\s*\(\$[^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+
+    const state = {
+      topic: defaultTopic,
+      brandA: '',
+      brandB: '',
+      loading: false,
+      error: '',
+      mined: null,
+      selPhrases: new Set(),
+      selPains: new Set(),
+      selObjections: new Set(),
+      selComparisons: new Set(),
+      selThreads: new Set(),
+    };
+
+    OL.openModal({
+      title: 'Mine Buyer Conversations (Reddit & Web)',
+      subtitle: 'Pull real verbatim buyer language, pains, objections, and product comparisons from live threads with clickable receipts.',
+      width: 780,
+      bodyHtml: `<div id="cm-modal-root"></div>`,
+      onMount(el) {
+        const root = el.querySelector('#cm-modal-root');
+
+        const selectedTotal = () => (
+          state.selPhrases.size
+          + state.selPains.size
+          + state.selObjections.size
+          + state.selComparisons.size
+          + state.selThreads.size
+        );
+
+        const renderModalBody = () => {
+          const m = state.mined;
+          const totalCount = selectedTotal();
+
+          root.innerHTML = `
+            <div class="cos-field" style="margin-bottom:12px;">
+              <label>Topic / Niche</label>
+              <input id="cm-topic" class="cos-input" value="${esc(state.topic)}" placeholder="e.g. B2B agency lead generation, AI automation workflows, coaching sales…" />
+            </div>
+            <div class="cos-grid-2" style="gap:12px;margin-bottom:12px;">
+              <div class="cos-field" style="margin:0;">
+                <label>Compare Brand / Product A <span style="font-weight:500;color:#787479;">(optional)</span></label>
+                <input id="cm-brand-a" class="cos-input" value="${esc(state.brandA)}" placeholder="e.g. GoHighLevel" />
+              </div>
+              <div class="cos-field" style="margin:0;">
+                <label>vs. Brand / Product B <span style="font-weight:500;color:#787479;">(optional)</span></label>
+                <input id="cm-brand-b" class="cos-input" value="${esc(state.brandB)}" placeholder="e.g. HubSpot" />
+              </div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+              <span style="font-size:12px;color:#686469;">Searches live Reddit discussions &amp; web threads for exact buyer phrasing and receipts.</span>
+              <button type="button" class="cos-btn cos-btn--dark" id="cm-run" ${state.loading ? 'disabled' : ''}>
+                ${state.loading ? 'Searching Live Threads…' : '🔍 Search Live Reddit & Web Threads'}
+              </button>
+            </div>
+
+            ${state.error ? `
+              <div class="cos-banner" style="margin-top:14px;margin-bottom:0;background:#fef3f2;border-color:rgba(180,35,24,0.28);color:#912018;">
+                <span><strong>Search failed:</strong> ${esc(state.error)}</span>
+              </div>
+            ` : ''}
+
+            ${state.loading ? `
+              <div class="cos-empty" style="margin-top:14px;padding:30px 20px;">
+                <h3 style="margin-bottom:6px;">Mining live Reddit &amp; web conversations…</h3>
+                <p style="margin:0;">Pulling real threads, extracting verbatim buyer phrasing, pains, objections, and source receipts.</p>
+              </div>
+            ` : ''}
+
+            ${(!state.loading && m) ? `
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:16px;padding:10px 12px;border-radius:10px;background:#f5f4ef;">
+                <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+                  <span class="cos-pill cos-pill--dark">${m.threads.length} Thread${m.threads.length === 1 ? '' : 's'}</span>
+                  <span class="cos-pill cos-pill--warn">${m.phrases.length} Verbatim Phrase${m.phrases.length === 1 ? '' : 's'}</span>
+                  <span class="cos-pill cos-pill--err">${m.pains.length} Pain${m.pains.length === 1 ? '' : 's'}</span>
+                  <span class="cos-pill cos-pill--lav">${m.objections.length} Objection${m.objections.length === 1 ? '' : 's'}</span>
+                  ${m.comparisons.length ? `<span class="cos-pill cos-pill--ok">${m.comparisons.length} Comparison${m.comparisons.length === 1 ? '' : 's'}</span>` : ''}
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="cm-sel-all">Select All</button>
+                  <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="cm-sel-none">Clear</button>
+                </div>
+              </div>
+
+              ${m.summary ? `<div style="margin-top:10px;font-size:13px;color:#3d3a3f;line-height:1.5;padding:10px 12px;border-radius:10px;background:#faf9f5;border:1px solid rgba(31,31,31,0.08);">${esc(m.summary)}</div>` : ''}
+
+              ${(m.phrases.length || m.pains.length || m.objections.length || m.comparisons.length || m.threads.length) ? `
+                <div class="cos-cm-results">
+                  ${m.phrases.length ? `
+                    <div>
+                      <div class="cos-cm-section-head">
+                        <span class="cos-cm-section-title">Verbatim Buyer Phrases (${state.selPhrases.size}/${m.phrases.length})</span>
+                        <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-cm-toggle-sec="phrases">${state.selPhrases.size === m.phrases.length ? 'Uncheck all' : 'Check all'}</button>
+                      </div>
+                      <div class="cos-cm-list">
+                        ${m.phrases.map((item, idx) => `
+                          <label class="cos-cm-check-card ${state.selPhrases.has(idx) ? 'is-checked' : ''}">
+                            <input type="checkbox" data-cm-chk="phrases" data-cm-idx="${idx}" ${state.selPhrases.has(idx) ? 'checked' : ''} />
+                            <div style="flex:1;min-width:0;">
+                              <div class="cos-cm-quote"><em>"${esc(item.text)}"</em></div>
+                              ${(item.subreddit || item.context || item.url) ? `
+                                <div class="cos-cm-meta">
+                                  ${item.subreddit ? `<span class="cos-pill">${esc(formatSubredditBadge(item.subreddit, ''))}</span>` : ''}
+                                  ${item.score != null ? `<span class="cos-pill">▲ ${fmtNum(item.score)}</span>` : ''}
+                                  ${item.context ? `<span>${esc(item.context)}</span>` : ''}
+                                  ${item.url ? `<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" style="color:#5b2d99;font-weight:700;text-decoration:none;">View thread ↗</a>` : ''}
+                                </div>
+                              ` : ''}
+                            </div>
+                          </label>
+                        `).join('')}
+                      </div>
+                    </div>
+                  ` : ''}
+
+                  ${m.pains.length ? `
+                    <div>
+                      <div class="cos-cm-section-head">
+                        <span class="cos-cm-section-title">Extracted Pains &amp; Frustrations → Daily Pains (${state.selPains.size}/${m.pains.length})</span>
+                        <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-cm-toggle-sec="pains">${state.selPains.size === m.pains.length ? 'Uncheck all' : 'Check all'}</button>
+                      </div>
+                      <div class="cos-cm-list">
+                        ${m.pains.map((item, idx) => `
+                          <label class="cos-cm-check-card ${state.selPains.has(idx) ? 'is-checked' : ''}">
+                            <input type="checkbox" data-cm-chk="pains" data-cm-idx="${idx}" ${state.selPains.has(idx) ? 'checked' : ''} />
+                            <div style="flex:1;min-width:0;">
+                              <div style="font-size:13px;font-weight:600;line-height:1.45;color:#1f1f1f;">${esc(item.text)}</div>
+                              ${item.evidence ? `<div class="cos-cm-snippet"><em>"${esc(item.evidence)}"</em></div>` : ''}
+                            </div>
+                          </label>
+                        `).join('')}
+                      </div>
+                    </div>
+                  ` : ''}
+
+                  ${m.objections.length ? `
+                    <div>
+                      <div class="cos-cm-section-head">
+                        <span class="cos-cm-section-title">Objections &amp; Skepticism → Other False Beliefs (${state.selObjections.size}/${m.objections.length})</span>
+                        <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-cm-toggle-sec="objections">${state.selObjections.size === m.objections.length ? 'Uncheck all' : 'Check all'}</button>
+                      </div>
+                      <div class="cos-cm-list">
+                        ${m.objections.map((item, idx) => `
+                          <label class="cos-cm-check-card ${state.selObjections.has(idx) ? 'is-checked' : ''}">
+                            <input type="checkbox" data-cm-chk="objections" data-cm-idx="${idx}" ${state.selObjections.has(idx) ? 'checked' : ''} />
+                            <div style="flex:1;min-width:0;">
+                              <div style="font-size:13px;font-weight:600;line-height:1.45;color:#1f1f1f;">${esc(item.text)}</div>
+                              ${item.evidence ? `<div class="cos-cm-snippet"><em>"${esc(item.evidence)}"</em></div>` : ''}
+                            </div>
+                          </label>
+                        `).join('')}
+                      </div>
+                    </div>
+                  ` : ''}
+
+                  ${m.comparisons.length ? `
+                    <div>
+                      <div class="cos-cm-section-head">
+                        <span class="cos-cm-section-title">Comparison Insights${(state.brandA || state.brandB) ? ` · ${esc([state.brandA, state.brandB].filter(Boolean).join(' vs '))}` : ''} (${state.selComparisons.size}/${m.comparisons.length})</span>
+                        <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-cm-toggle-sec="comparisons">${state.selComparisons.size === m.comparisons.length ? 'Uncheck all' : 'Check all'}</button>
+                      </div>
+                      <div class="cos-cm-list">
+                        ${m.comparisons.map((item, idx) => `
+                          <label class="cos-cm-check-card ${state.selComparisons.has(idx) ? 'is-checked' : ''}">
+                            <input type="checkbox" data-cm-chk="comparisons" data-cm-idx="${idx}" ${state.selComparisons.has(idx) ? 'checked' : ''} />
+                            <div style="flex:1;min-width:0;">
+                              ${item.tag ? `<span class="cos-pill cos-pill--ok" style="margin-bottom:4px;">${esc(item.tag)}</span>` : ''}
+                              <div style="font-size:13px;font-weight:600;line-height:1.45;color:#1f1f1f;">${esc(item.text)}</div>
+                              ${item.evidence ? `<div class="cos-cm-snippet">${esc(item.evidence)}</div>` : ''}
+                            </div>
+                          </label>
+                        `).join('')}
+                      </div>
+                    </div>
+                  ` : ''}
+
+                  ${m.threads.length ? `
+                    <div>
+                      <div class="cos-cm-section-head">
+                        <span class="cos-cm-section-title">Source Threads &amp; Receipts (${state.selThreads.size}/${m.threads.length})</span>
+                        <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-cm-toggle-sec="threads">${state.selThreads.size === m.threads.length ? 'Uncheck all' : 'Check all'}</button>
+                      </div>
+                      <div class="cos-cm-list">
+                        ${m.threads.map((t, idx) => `
+                          <label class="cos-cm-check-card ${state.selThreads.has(idx) ? 'is-checked' : ''}">
+                            <input type="checkbox" data-cm-chk="threads" data-cm-idx="${idx}" ${state.selThreads.has(idx) ? 'checked' : ''} />
+                            <div style="flex:1;min-width:0;">
+                              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:4px;">
+                                <span class="cos-pill cos-pill--lav">${esc(t.subreddit)}</span>
+                                ${t.upvotes != null ? `<span class="cos-pill cos-pill--warn">▲ ${fmtNum(t.upvotes)}</span>` : ''}
+                                ${t.comments != null ? `<span class="cos-pill">💬 ${fmtNum(t.comments)}</span>` : ''}
+                              </div>
+                              ${t.url
+                                ? `<a class="cos-cm-thread-link" href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">${esc(t.title)} ↗</a>`
+                                : `<div class="cos-cm-thread-link">${esc(t.title)}</div>`
+                              }
+                              ${t.snippet ? `<div class="cos-cm-snippet">${esc(t.snippet)}</div>` : ''}
+                            </div>
+                          </label>
+                        `).join('')}
+                      </div>
+                    </div>
+                  ` : ''}
+                </div>
+              ` : `
+                <div class="cos-empty" style="margin-top:14px;padding:24px 16px;">
+                  <h3>No buyer conversations matched that query</h3>
+                  <p style="margin:0;">Try broadening your Topic / Niche or comparing two popular products in your category.</p>
+                </div>
+              `}
+            ` : ''}
+
+            <div class="cos-cm-footer">
+              <button type="button" class="cos-btn" id="cm-cancel">Cancel</button>
+              <button type="button" class="cos-btn cos-btn--primary" id="cm-merge" ${(!m || totalCount === 0) ? 'disabled' : ''}>
+                Merge Selected into Avatar${totalCount > 0 ? ` (${totalCount})` : ''}
+              </button>
+            </div>
+          `;
+
+          const topicInp = root.querySelector('#cm-topic');
+          const brandAInp = root.querySelector('#cm-brand-a');
+          const brandBInp = root.querySelector('#cm-brand-b');
+
+          const syncSearchInputs = () => {
+            if (topicInp) state.topic = topicInp.value.trim();
+            if (brandAInp) state.brandA = brandAInp.value.trim();
+            if (brandBInp) state.brandB = brandBInp.value.trim();
+          };
+
+          const runSearch = async () => {
+            syncSearchInputs();
+            if (!state.topic && !state.brandA && !state.brandB) {
+              OL.toast('Enter a topic or two products to compare first', 'error');
+              return;
+            }
+            state.loading = true;
+            state.error = '';
+            renderModalBody();
+            try {
+              const fresh = normalizeBrain();
+              const res = await safeApi('/api/research/conversations', {
+                topic: state.topic,
+                query: state.topic,
+                brandA: state.brandA,
+                brandB: state.brandB,
+                productA: state.brandA,
+                productB: state.brandB,
+                compareA: state.brandA,
+                compareB: state.brandB,
+                avatarName: draft.name || '',
+                workspaceId: fresh.ws.id,
+                brain: buildAiBrainPayload(),
+              });
+              const parsed = normalizeConversationResearch(res);
+              state.mined = parsed;
+              state.selPhrases = new Set(parsed.phrases.map((_, i) => i));
+              state.selPains = new Set(parsed.pains.map((_, i) => i));
+              state.selObjections = new Set(parsed.objections.map((_, i) => i));
+              state.selComparisons = new Set(parsed.comparisons.map((_, i) => i));
+              state.selThreads = new Set(parsed.threads.slice(0, 6).map((_, i) => i));
+            } catch (err) {
+              state.error = err.message || 'Could not fetch live conversations';
+            } finally {
+              state.loading = false;
+              renderModalBody();
+            }
+          };
+
+          const runBtn = root.querySelector('#cm-run');
+          if (runBtn) runBtn.addEventListener('click', runSearch);
+          [topicInp, brandAInp, brandBInp].forEach((inp) => {
+            if (!inp) return;
+            inp.addEventListener('keydown', (ev) => {
+              if (ev.key === 'Enter') {
+                ev.preventDefault();
+                runSearch();
+              }
+            });
+          });
+
+          const cancelBtn = root.querySelector('#cm-cancel');
+          if (cancelBtn) cancelBtn.addEventListener('click', () => OL.closeModal());
+
+          const selAllBtn = root.querySelector('#cm-sel-all');
+          if (selAllBtn && m) {
+            selAllBtn.addEventListener('click', () => {
+              state.selPhrases = new Set(m.phrases.map((_, i) => i));
+              state.selPains = new Set(m.pains.map((_, i) => i));
+              state.selObjections = new Set(m.objections.map((_, i) => i));
+              state.selComparisons = new Set(m.comparisons.map((_, i) => i));
+              state.selThreads = new Set(m.threads.map((_, i) => i));
+              renderModalBody();
+            });
+          }
+
+          const selNoneBtn = root.querySelector('#cm-sel-none');
+          if (selNoneBtn) {
+            selNoneBtn.addEventListener('click', () => {
+              state.selPhrases.clear();
+              state.selPains.clear();
+              state.selObjections.clear();
+              state.selComparisons.clear();
+              state.selThreads.clear();
+              renderModalBody();
+            });
+          }
+
+          root.querySelectorAll('[data-cm-toggle-sec]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              if (!m) return;
+              const sec = btn.getAttribute('data-cm-toggle-sec');
+              const map = {
+                phrases: [state.selPhrases, m.phrases],
+                pains: [state.selPains, m.pains],
+                objections: [state.selObjections, m.objections],
+                comparisons: [state.selComparisons, m.comparisons],
+                threads: [state.selThreads, m.threads],
+              };
+              const pair = map[sec];
+              if (!pair) return;
+              const [setRef, items] = pair;
+              if (setRef.size === items.length) setRef.clear();
+              else items.forEach((_, i) => setRef.add(i));
+              renderModalBody();
+            });
+          });
+
+          root.querySelectorAll('[data-cm-chk]').forEach((chk) => {
+            chk.addEventListener('change', () => {
+              const sec = chk.getAttribute('data-cm-chk');
+              const idx = Number(chk.getAttribute('data-cm-idx'));
+              const setMap = {
+                phrases: state.selPhrases,
+                pains: state.selPains,
+                objections: state.selObjections,
+                comparisons: state.selComparisons,
+                threads: state.selThreads,
+              };
+              const setRef = setMap[sec];
+              if (!setRef) return;
+              if (chk.checked) setRef.add(idx);
+              else setRef.delete(idx);
+              renderModalBody();
+            });
+          });
+
+          const mergeBtn = root.querySelector('#cm-merge');
+          if (mergeBtn && m) {
+            mergeBtn.addEventListener('click', () => {
+              const pickedPains = m.pains.filter((_, i) => state.selPains.has(i)).map((x) => x.text);
+              const pickedObjs = m.objections.filter((_, i) => state.selObjections.has(i)).map((x) => x.text);
+              const pickedPhrases = m.phrases.filter((_, i) => state.selPhrases.has(i)).map((x) => {
+                const sub = x.subreddit ? ` (${formatSubredditBadge(x.subreddit, '')})` : '';
+                return `"${x.text}"${sub}`;
+              });
+              const pickedComps = m.comparisons.filter((_, i) => state.selComparisons.has(i)).map((x) => (
+                x.tag ? `[${x.tag}] ${x.text}` : x.text
+              ));
+              const pickedThreads = m.threads.filter((_, i) => state.selThreads.has(i)).map((t) => {
+                const votes = t.upvotes != null ? ` · ▲${t.upvotes}` : '';
+                return `[${t.subreddit}${votes}] ${t.title}${t.url ? ` — ${t.url}` : ''}`;
+              });
+
+              const counts = [];
+
+              if (pickedPains.length) {
+                const resP = mergeDedupeLines(draft.pains || '', pickedPains);
+                draft.pains = resP.text;
+                if (resP.added) counts.push(`${resP.added} pain${resP.added === 1 ? '' : 's'}`);
+              }
+
+              if (pickedObjs.length) {
+                const resO = mergeDedupeLines(draft.fbOther || draft.otherFalseBeliefs || '', pickedObjs);
+                draft.fbOther = resO.text;
+                draft.otherFalseBeliefs = resO.text;
+                if (resO.added) counts.push(`${resO.added} objection${resO.added === 1 ? '' : 's'}`);
+              }
+
+              if (!Array.isArray(draft.customDetails)) draft.customDetails = [];
+
+              if (pickedPhrases.length) {
+                const added = upsertCustomDetailLines(draft.customDetails, 'Verbatim Buyer Language', pickedPhrases);
+                draft.moreDetails = upsertMoreDetailsSection(draft.moreDetails || '', 'Verbatim Buyer Language', pickedPhrases);
+                if (added) counts.push(`${added} verbatim phrase${added === 1 ? '' : 's'}`);
+              }
+
+              if (pickedComps.length) {
+                const compLabel = (state.brandA && state.brandB)
+                  ? `Comparison (${state.brandA} vs ${state.brandB})`
+                  : 'Comparison Insights';
+                const added = upsertCustomDetailLines(draft.customDetails, compLabel, pickedComps);
+                draft.moreDetails = upsertMoreDetailsSection(draft.moreDetails || '', compLabel, pickedComps);
+                if (added) counts.push(`${added} comparison insight${added === 1 ? '' : 's'}`);
+              }
+
+              if (pickedThreads.length) {
+                const added = upsertCustomDetailLines(draft.customDetails, 'Conversation Research Sources', pickedThreads);
+                draft.moreDetails = upsertMoreDetailsSection(draft.moreDetails || '', 'Conversation Research Sources', pickedThreads);
+                if (added) counts.push(`${added} source thread${added === 1 ? '' : 's'}`);
+              }
+
+              OL.closeModal();
+              if (typeof onMerged === 'function') {
+                onMerged(counts.length ? `Merged ${counts.join(', ')} into "${draft.name}"` : `Avatar "${draft.name}" already contained those items`);
+              }
+            });
+          }
+        };
+
+        renderModalBody();
+      },
+    });
+  }
+
   function renderAvatarDetail(container, params) {
     ensureStyles();
     const aid = params && params.id;
@@ -2944,6 +3566,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     if (!draft) { OL.navigate('brain/avatars'); return; }
     if (!Array.isArray(draft.platforms)) draft.platforms = [];
     if (!Array.isArray(draft.customDetails)) draft.customDetails = [];
+    if (!draft.fbOther && draft.otherFalseBeliefs) draft.fbOther = draft.otherFalseBeliefs;
 
     const draw = () => {
       OL.setBreadcrumb([
@@ -2966,6 +3589,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               <button type="button" class="cos-btn cos-btn--sm" id="avd-chat">Help me define in Chat</button>
               <input type="file" id="avd-file" accept=".txt,.md,.csv,.json" style="display:none;" />
               <button type="button" class="cos-btn cos-btn--sm" id="avd-upload">Upload file to auto-fill</button>
+              <button type="button" class="cos-btn cos-btn--sm" id="avd-mine" title="Mine live Reddit & web threads for verbatim buyer language, pains, and objections">🔍 Mine Buyer Conversations</button>
               <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="avd-save-top">Save Avatar</button>
             </div>
           </div>
@@ -3015,18 +3639,25 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
               <div>
                 <h3 style="font-family:'Sora',sans-serif;font-size:15.5px;margin:0;">More Details (Custom Notes)</h3>
-                <div style="font-size:12px;color:#686469;margin-top:2px;">e.g. Revenue band, How they talk, Trigger moment, What they already tried</div>
+                <div style="font-size:12px;color:#686469;margin-top:2px;">e.g. Revenue band, Verbatim Buyer Language, Trigger moment, Conversation Research Sources</div>
               </div>
               <button type="button" class="cos-btn cos-btn--sm" id="av-add-kv">+ Add Detail</button>
             </div>
             <div id="av-kv-list">
-              ${draft.customDetails.length ? draft.customDetails.map((kv, i) => `
-                <div class="cos-kv-row">
-                  <input type="text" class="cos-input" data-kv-key="${i}" value="${esc(kv.key || '')}" placeholder="Label (e.g. Revenue band)" />
-                  <input type="text" class="cos-input" data-kv-val="${i}" value="${esc(kv.value || '')}" placeholder="Details…" />
-                  <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" style="color:#b42318;" data-kv-del="${i}">×</button>
-                </div>
-              `).join('') : '<div style="font-size:13px;color:#787479;">No custom details yet — click <strong>+ Add Detail</strong> to add key-value notes.</div>'}
+              ${draft.customDetails.length ? draft.customDetails.map((kv, i) => {
+                const valStr = String(kv.value || '');
+                const isLong = valStr.includes('\n') || valStr.length > 90;
+                return `
+                  <div class="cos-kv-row" style="${isLong ? 'align-items:start;' : ''}">
+                    <input type="text" class="cos-input" data-kv-key="${i}" value="${esc(kv.key || '')}" placeholder="Label (e.g. Revenue band)" />
+                    ${isLong
+                      ? `<textarea class="cos-textarea" style="min-height:64px;padding:8px 11px;font-size:13px;" data-kv-val="${i}" placeholder="Details…">${esc(valStr)}</textarea>`
+                      : `<input type="text" class="cos-input" data-kv-val="${i}" value="${esc(valStr)}" placeholder="Details…" />`
+                    }
+                    <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" style="color:#b42318;" data-kv-del="${i}">×</button>
+                  </div>
+                `;
+              }).join('') : '<div style="font-size:13px;color:#787479;">No custom details yet — click <strong>+ Add Detail</strong> or <strong>🔍 Mine Buyer Conversations</strong> to populate real buyer language.</div>'}
             </div>
           </div>
 
@@ -3049,6 +3680,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         draft.fbSelf = g('av-f-fbSelf');
         draft.fbExternal = g('av-f-fbExternal');
         draft.fbOther = g('av-f-fbOther');
+        draft.otherFalseBeliefs = draft.fbOther;
         container.querySelectorAll('[data-kv-key]').forEach((inp) => {
           const i = Number(inp.getAttribute('data-kv-key'));
           if (draft.customDetails[i]) draft.customDetails[i].key = inp.value;
@@ -3071,6 +3703,17 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       container.querySelector('#avd-back').addEventListener('click', () => OL.navigate('brain/avatars'));
       container.querySelector('#avd-save-top').addEventListener('click', saveAvatar);
       container.querySelector('#avd-save-bottom').addEventListener('click', saveAvatar);
+
+      container.querySelector('#avd-mine').addEventListener('click', () => {
+        syncFieldsToDraft();
+        openConversationMinerModal(draft, (summaryMsg) => {
+          draft.customDetails = draft.customDetails.filter((kv) => (kv.key || '').trim() || (kv.value || '').trim());
+          const fresh = normalizeBrain();
+          commitBrain({ avatars: fresh.avatars.map((a) => (a.id === draft.id ? draft : a)) });
+          OL.toast(summaryMsg, 'success');
+          draw();
+        });
+      });
 
       container.querySelector('#avd-chat').addEventListener('click', () => {
         syncFieldsToDraft();

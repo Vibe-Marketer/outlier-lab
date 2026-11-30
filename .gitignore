@@ -27,4 +27,6 @@ LOCAL-SETUP.md
 data/.posts.lock
 data/brains/
 data/zerodrive_mirror/
+data/drafts/
+thumbs/frames/
 node_modules/

@@ -41,6 +41,8 @@ import zerodrive_bridge
 import composio_bridge
 import media_capture
 import mcp_bridge
+import reel_analyzer
+import research_engine
 
 ROOT = Path(__file__).resolve().parent
 ENV_FILE = ROOT / ".env"
@@ -299,6 +301,16 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "workspaceId": ws_id, "exists": brain is not None, "brain": brain})
             return
 
+        if path == "/api/analyzer/drafts":
+            raw_ws = (query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0]
+            ws_id = "all" if str(raw_ws).strip().lower() == "all" else _safe_workspace_id(raw_ws)
+            try:
+                drafts = reel_analyzer.list_drafts(ws_id)
+                self._json(200, {"ok": True, "workspaceId": ws_id, "count": len(drafts), "drafts": drafts})
+            except Exception as exc:
+                self._json(500, {"ok": False, "drafts": [], "message": str(exc)[:260]})
+            return
+
         if path == "/api/mcp/servers":
             force = (query.get("refresh", [""])[0] or "").strip().lower() in {"1", "true", "yes"}
             try:
@@ -409,6 +421,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                 ".png": "image/png",
                 ".webp": "image/webp",
                 ".mp4": "video/mp4",
+                ".mov": "video/quicktime",
+                ".m4v": "video/mp4",
+                ".webm": "video/webm",
                 ".svg": "image/svg+xml",
             }.get(ext, "application/octet-stream")
             file_size = safe_path.stat().st_size
@@ -449,11 +464,16 @@ class AdminHandler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not_found"})
 
     def do_POST(self):
-        if self.headers.get_content_type() != "application/json":
-            self._json(415, {"error": "json_required"})
-            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        ctype = (self.headers.get_content_type() or "").lower()
+        if path == "/api/analyzer/upload":
+            if not (ctype == "application/json" or ctype == "application/octet-stream" or ctype.startswith("video/")):
+                self._json(415, {"error": "json_required"})
+                return
+        elif ctype != "application/json":
+            self._json(415, {"error": "json_required"})
+            return
         # Threaded requests must serialize the whole read/modify/write transaction.
         if path.startswith("/api/creators") or path in {"/api/scopes", "/api/workspaces", "/api/videos/analyze", "/api/socials/connect", "/api/socials/sync"}:
             with CONFIG_LOCK:
@@ -1189,6 +1209,166 @@ class AdminHandler(BaseHTTPRequestHandler):
                 sc, url=url, platform=platform, video_url=video_url, thumb_url=thumb_url
             )
             self._json(200, res)
+            return
+
+        if path == "/api/media/watch-frames":
+            data = self._body()
+            sc = (data.get("shortCode") or "").strip()
+            reel_meta = data.get("reel") if isinstance(data.get("reel"), dict) else None
+            force = bool(data.get("force"))
+            if not sc:
+                self._json(400, {"ok": False, "message": "Provide a shortCode."})
+                return
+            try:
+                res = reel_analyzer.watch_published_video_frames(sc, reel_meta=reel_meta, force=force)
+                self._json(200 if res.get("ok") else 404, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:300]})
+            return
+
+        if path == "/api/analyzer/upload":
+            ctype = (self.headers.get_content_type() or "").lower()
+            parsed = urllib.parse.urlparse(self.path)
+            query = urllib.parse.parse_qs(parsed.query)
+            if ctype == "application/json":
+                data = self._body()
+                sc = (data.get("shortCode") or "").strip()
+                ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+                parent_id = (data.get("parentDraftId") or "").strip()
+                title = (data.get("title") or "").strip()
+                if not sc:
+                    self._json(400, {"ok": False, "message": "Provide shortCode or upload raw video bytes."})
+                    return
+                try:
+                    res = reel_analyzer.create_draft_from_clip(sc, workspace_id=ws_id, parent_draft_id=parent_id, title=title)
+                    self._json(200, res)
+                except FileNotFoundError as exc:
+                    self._json(404, {"ok": False, "message": str(exc)[:260]})
+                except Exception as exc:
+                    self._json(400, {"ok": False, "message": str(exc)[:260]})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0:
+                self._json(400, {"ok": False, "message": "Empty upload body."})
+                return
+            if length > reel_analyzer.MAX_UPLOAD_BYTES:
+                self._json(413, {"ok": False, "message": "Video exceeds 150 MB limit."})
+                return
+            raw_bytes = self.rfile.read(length)
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            filename = (query.get("filename") or ["draft.mp4"])[0]
+            parent_id = (query.get("parentDraftId") or [""])[0]
+            title = (query.get("title") or [""])[0]
+            try:
+                res = reel_analyzer.save_uploaded_draft(
+                    filename=filename,
+                    raw_bytes=raw_bytes,
+                    workspace_id=ws_id,
+                    parent_draft_id=parent_id,
+                    title=title,
+                )
+                self._json(200, res)
+            except ValueError as exc:
+                self._json(400, {"ok": False, "message": str(exc)[:260]})
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
+            return
+
+        if path == "/api/analyzer/run":
+            data = self._body()
+            draft_id = (data.get("draftId") or "").strip()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            title = (data.get("title") or "").strip()
+            script_hint = (data.get("scriptHint") or "").strip()
+            if not draft_id:
+                self._json(400, {"ok": False, "message": "Provide a draftId."})
+                return
+            video_path = reel_analyzer.resolve_draft_video_path(draft_id)
+            if not video_path or not video_path.is_file():
+                self._json(404, {"ok": False, "message": f"Draft video not found for '{draft_id}'."})
+                return
+            brain = data.get("workspaceBrain") if isinstance(data.get("workspaceBrain"), dict) else _load_workspace_brain(ws_id)
+            try:
+                res = reel_analyzer.analyze_reel_draft(
+                    draft_id=draft_id,
+                    video_path=video_path,
+                    title=title,
+                    workspace_brain=brain,
+                    script_hint=script_hint,
+                    workspace_id=ws_id,
+                )
+                self._json(200, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:300]})
+            return
+
+        if path == "/api/research/conversations":
+            data = self._body()
+            topic = (data.get("topic") or "").strip()
+            product_a = (data.get("productA") or "").strip()
+            product_b = (data.get("productB") or "").strip()
+            limit = int(data.get("limit") or 12)
+            if not topic and not (product_a and product_b):
+                self._json(400, {"ok": False, "message": "Provide a topic or productA + productB."})
+                return
+            try:
+                res = research_engine.mine_buyer_conversations(
+                    topic=topic, product_a=product_a, product_b=product_b, limit=limit
+                )
+                self._json(200 if res.get("ok") else 404, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:300]})
+            return
+
+        if path == "/api/research/lookalikes":
+            data = self._body()
+            seed = (data.get("seed") or "").strip()
+            platform = (data.get("platform") or "all").strip().lower()
+            limit = int(data.get("limit") or 12)
+            known_reels = data.get("knownReels") if isinstance(data.get("knownReels"), list) else None
+            if not seed:
+                self._json(400, {"ok": False, "message": "Provide a seed @handle or topic."})
+                return
+            try:
+                res = research_engine.find_lookalike_creators(
+                    seed_handle_or_topic=seed, platform=platform, limit=limit, known_reels=known_reels
+                )
+                self._json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:300]})
+            return
+
+        if path == "/api/research/brand-deals":
+            data = self._body()
+            brand = (data.get("brand") or "").strip()
+            platform = (data.get("platform") or "all").strip().lower()
+            limit = int(data.get("limit") or 15)
+            if not brand:
+                self._json(400, {"ok": False, "message": "Provide a brand name."})
+                return
+            try:
+                res = research_engine.spy_brand_deals(brand_name=brand, platform=platform, limit=limit)
+                self._json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:300]})
+            return
+
+        if path == "/api/reports/account-audit":
+            data = self._body()
+            rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+            handle = (data.get("handle") or "").strip()
+            socials_meta = data.get("socialsMeta") if isinstance(data.get("socialsMeta"), dict) else None
+            if not rows and not handle:
+                self._json(400, {"ok": False, "message": "Provide rows or a creator handle."})
+                return
+            try:
+                res = research_engine.compute_account_audit(rows=rows, handle=handle, socials_meta=socials_meta)
+                self._json(200 if res.get("ok") else 404, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:300]})
             return
 
         if path == "/api/media/backfill-thumbs":

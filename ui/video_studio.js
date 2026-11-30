@@ -131,6 +131,8 @@
       .replace(/dan\s+kennedy/gi, "Magnetic Story")
       .replace(/vidiq/gi, "Outlier Lab")
       .replace(/sandcastles/gi, "Video Studio")
+      .replace(/klint/gi, "Video Studio")
+      .replace(/creedom/gi, "Outlier Lab")
       .replace(/kallaway/gi, "Hook Architecture")
       .replace(/attractive\s+character/gi, "Founder Persona");
   }
@@ -222,6 +224,9 @@
       connectedSocials: Array.isArray(vs.connectedSocials) ? vs.connectedSocials : [],
       syncLogs: Array.isArray(vs.syncLogs) ? vs.syncLogs : [],
       breakdownOverrides: vs.breakdownOverrides && typeof vs.breakdownOverrides === "object" ? vs.breakdownOverrides : {},
+      watchFramesCache: vs.watchFramesCache && typeof vs.watchFramesCache === "object" ? vs.watchFramesCache : {},
+      predictions: Array.isArray(vs.predictions) ? vs.predictions : [],
+      lastAccountAudit: vs.lastAccountAudit && typeof vs.lastAccountAudit === "object" ? vs.lastAccountAudit : null,
     };
   }
 
@@ -1048,6 +1053,7 @@
     let activeTab = "transcript";
     let transcriptMode = "paragraph";
     let liveSeoData = null;
+    let watchingFrames = false;
 
     const cleanupKeys = () => {
       if (breakdownKeyHandler) {
@@ -1070,6 +1076,7 @@
       const age = current.posted_ts ? relDate(current.posted_ts) : (current.posted_human || "—");
       const autoTags = extractAutoTags(current);
       const seoEval = liveSeoData || computeLocalSeoScore(current.hook || current.caption, bd.idea?.topic || "", current.caption || "", autoTags, (bd.hook?.spokenHook || "").split(/\s+/).slice(0, 4).join(" "));
+      const watchFramesData = (st.watchFramesCache && st.watchFramesCache[current.shortCode]) || null;
 
       const overlay = document.createElement("div");
       overlay.id = "vs-breakdown-overlay";
@@ -1164,7 +1171,7 @@
               </div>
 
               <div class="vs-bd-tab-body" id="vs-bd-tab-body">
-                ${renderBreakdownTabContent(activeTab, current, bd, transcriptMode, seoEval, autoTags)}
+                ${renderBreakdownTabContent(activeTab, current, bd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames)}
               </div>
             </section>
           </div>
@@ -1180,6 +1187,7 @@
         idx = (idx + delta + allRows.length) % allRows.length;
         current = allRows[idx];
         liveSeoData = null;
+        watchingFrames = false;
         renderOverlay();
       };
 
@@ -1332,6 +1340,32 @@
       overlay.querySelector("#vs-copy-transcript")?.addEventListener("click", () => {
         copyText(current.transcript || current.caption || "", "Transcript copied");
       });
+      overlay.querySelector("#vs-vis-capture-first")?.addEventListener("click", doCaptureClip);
+      overlay.querySelector("#vs-vis-watch-frames")?.addEventListener("click", async () => {
+        if (!current.hasClip || watchingFrames) return;
+        watchingFrames = true;
+        renderOverlay();
+        try {
+          const res = await apiPost("/api/media/watch-frames", {
+            shortCode: current.shortCode,
+            reel: current,
+          });
+          if (res && (res.ok || Array.isArray(res.frames))) {
+            const cur = getStudioState();
+            updateStudioState({
+              watchFramesCache: { ...cur.watchFramesCache, [current.shortCode]: res },
+            });
+            toast("Frame-by-frame AI vision analysis complete", "success");
+          } else {
+            throw new Error(res?.message || "No frame analysis returned");
+          }
+        } catch (err) {
+          toast(err.message || "AI vision watch failed — check local server", "error");
+        } finally {
+          watchingFrames = false;
+          renderOverlay();
+        }
+      });
       overlay.querySelector("#vs-bd-live-seo")?.addEventListener("click", async (e) => {
         const b = e.currentTarget;
         b.disabled = true;
@@ -1377,7 +1411,7 @@
     renderOverlay();
   }
 
-  function renderBreakdownTabContent(tab, reel, bd, transcriptMode, seoEval, autoTags) {
+  function renderBreakdownTabContent(tab, reel, bd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames) {
     if (tab === "transcript") {
       const tr = (reel.transcript || "").trim();
       const words = tr ? tr.split(/\s+/).filter(Boolean).length : 0;
@@ -1497,21 +1531,120 @@
 
     if (tab === "visual") {
       const vis = bd.visual || {};
+      const wf = watchFramesData || null;
+      const frames = Array.isArray(wf?.frames) ? wf.frames : [];
+      const onScreenText = Array.isArray(wf?.onScreenText) ? wf.onScreenText : (wf?.onScreenText ? [wf.onScreenText] : []);
+      const visualHooks = Array.isArray(wf?.visualHooks) ? wf.visualHooks : (wf?.visualHooks ? [wf.visualHooks] : []);
+      const visualProof = Array.isArray(wf?.visualProof) ? wf.visualProof : (wf?.visualProof ? [wf.visualProof] : []);
+      const frameNotes = Array.isArray(wf?.frameNotes) ? wf.frameNotes : [];
+
       return `
-        <div class="vs-detail-grid">
-          <div class="vs-card-box">
-            <div class="vs-eyebrow">Visual Layout Category</div>
-            <div class="vs-val-lg">${esc(sanitizeLabel(vis.category || "Studio Set"))}</div>
+        <div class="vs-stack-md">
+          <div class="vs-card-box vs-row-between vs-wrap">
+            <div>
+              <div class="vs-eyebrow">Frame-by-Frame AI Vision</div>
+              <div class="vs-muted-sm vs-mt-4">
+                ${reel.hasClip
+                  ? "Extract 6 real keyframes from the local MP4 to inspect on-screen text, visual hooks, shot pacing, and visual proof."
+                  : "Capture the local MP4 first to run multimodal frame-by-frame visual inspection."}
+              </div>
+            </div>
+            <div class="vs-row-gap-xs">
+              ${reel.hasClip
+                ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-vis-watch-frames" ${watchingFrames ? "disabled" : ""}>
+                    ${watchingFrames ? "⏳ Watching Frames…" : wf ? "↻ Re-Watch Frames (AI Vision)" : "👁 Watch Frames (AI Vision)"}
+                  </button>`
+                : `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-vis-capture-first">⬇ Capture MP4 to Watch Frames</button>`
+              }
+            </div>
           </div>
-          <div class="vs-card-box">
-            <div class="vs-eyebrow">Sub-Category</div>
-            <div class="vs-val-lg">${esc(sanitizeLabel(vis.subCategory || "Direct to Camera"))}</div>
-          </div>
-          <div class="vs-card-box vs-span-2">
-            <div class="vs-eyebrow">Visual Hook Trigger</div>
-            <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(vis.visualHook || "Move In Frame"))}</span>
-            <div class="vs-eyebrow vs-mt-14">Pacing &amp; Shot Notes</div>
-            <p>${esc(sanitizeLabel(vis.pacingNote || ""))}</p>
+
+          ${watchingFrames ? `
+            <div class="vs-card-box vs-tint-butter">
+              <strong>👁 Extracting keyframes &amp; watching visual frames…</strong>
+              <div class="vs-muted-sm vs-mt-4">Reading on-screen captions, visual hook motion, cut cadence, and proof overlays.</div>
+            </div>
+          ` : ""}
+
+          ${wf ? `
+            <div class="vs-card-box vs-stack-md">
+              <div class="vs-row-between">
+                <div class="vs-eyebrow">Extracted Keyframes (${frames.length || 6})</div>
+                <span class="vs-pill vs-pill-yellow">✦ AI Vision Watched</span>
+              </div>
+              ${wf.summary ? `<p class="vs-muted-body">${esc(sanitizeLabel(wf.summary))}</p>` : ""}
+
+              ${frames.length ? `
+                <div class="vs-kf-grid">
+                  ${frames.map((f, i) => `
+                    <figure class="vs-kf-card">
+                      <div class="vs-kf-img-wrap">
+                        <img src="${esc(f.url || f.frameUrl || "")}" alt="Frame ${esc(f.timeLabel || `${f.sec ?? i}s`)}" loading="lazy" />
+                        <span class="vs-kf-time">${esc(f.timeLabel || fmtDur(f.sec || 0))}</span>
+                      </div>
+                    </figure>
+                  `).join("")}
+                </div>
+              ` : ""}
+
+              <div class="vs-detail-grid">
+                <div class="vs-subcard">
+                  <div class="vs-eyebrow">On-Screen Text Detected</div>
+                  ${onScreenText.length
+                    ? `<div class="vs-chip-row vs-mt-8">${onScreenText.map((t) => `<span class="vs-tag-pill">${esc(sanitizeLabel(t))}</span>`).join("")}</div>`
+                    : `<div class="vs-muted-sm vs-mt-6">No prominent text overlays detected.</div>`}
+                </div>
+                <div class="vs-subcard">
+                  <div class="vs-eyebrow">Visual Hooks</div>
+                  ${visualHooks.length
+                    ? `<ul class="vs-bullet-list">${visualHooks.map((h) => `<li>${esc(sanitizeLabel(h))}</li>`).join("")}</ul>`
+                    : `<div class="vs-muted-sm vs-mt-6">No visual hook callouts returned.</div>`}
+                </div>
+                <div class="vs-subcard">
+                  <div class="vs-eyebrow">Shot Pacing</div>
+                  <p class="vs-mt-6 vs-muted-body">${esc(sanitizeLabel(wf.shotPacing || "Standard short-form pacing."))}</p>
+                </div>
+                <div class="vs-subcard">
+                  <div class="vs-eyebrow">Visual Proof Elements</div>
+                  ${visualProof.length
+                    ? `<ul class="vs-bullet-list">${visualProof.map((p) => `<li>${esc(sanitizeLabel(p))}</li>`).join("")}</ul>`
+                    : `<div class="vs-muted-sm vs-mt-6">Direct-to-camera delivery without explicit graphic proof.</div>`}
+                </div>
+              </div>
+
+              ${frameNotes.length ? `
+                <div>
+                  <div class="vs-eyebrow vs-mb-6">Frame-by-Frame Notes</div>
+                  <div class="vs-beats-list">
+                    ${frameNotes.map((n) => `
+                      <div class="vs-beat-item">
+                        <div class="vs-beat-head">
+                          <span class="vs-mono-chip">${esc(n.timeLabel || fmtDur(n.sec || 0))}</span>
+                        </div>
+                        <p class="vs-mt-4">${esc(sanitizeLabel(n.note || ""))}</p>
+                      </div>
+                    `).join("")}
+                  </div>
+                </div>
+              ` : ""}
+            </div>
+          ` : ""}
+
+          <div class="vs-detail-grid">
+            <div class="vs-card-box">
+              <div class="vs-eyebrow">Visual Layout Category</div>
+              <div class="vs-val-lg">${esc(sanitizeLabel(vis.category || "Studio Set"))}</div>
+            </div>
+            <div class="vs-card-box">
+              <div class="vs-eyebrow">Sub-Category</div>
+              <div class="vs-val-lg">${esc(sanitizeLabel(vis.subCategory || "Direct to Camera"))}</div>
+            </div>
+            <div class="vs-card-box vs-span-2">
+              <div class="vs-eyebrow">Visual Hook Trigger</div>
+              <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(vis.visualHook || "Move In Frame"))}</span>
+              <div class="vs-eyebrow vs-mt-14">Pacing &amp; Shot Notes</div>
+              <p>${esc(sanitizeLabel(vis.pacingNote || ""))}</p>
+            </div>
           </div>
         </div>`;
     }
@@ -2162,14 +2295,497 @@
     container.querySelector("#vs-f-reset-bottom")?.addEventListener("click", doReset);
   }
 
-  /* ───────────────────────────── 3. REPORTS (STRATEGY AUDIT) ─────────────── */
+  /* ───────────────────────────── 3. REPORTS (STRATEGY AUDIT & ACCOUNT AUDIT) ── */
 
-  const reportState = { channel: "all", dim: "Topics", selectedLabel: null, formulaIdx: 0 };
+  const reportState = {
+    tab: "strategy", // "strategy" | "account"
+    channel: "all",
+    dim: "Topics",
+    selectedLabel: null,
+    formulaIdx: 0,
+    auditTarget: "own:all",
+    auditLoading: false,
+    auditError: "",
+  };
+
+  function getOwnedVideosList() {
+    const socials = getWorkspaceSocials();
+    const st = getStudioState();
+    const out = [];
+    const seen = new Set();
+    socials.forEach((s) => {
+      const h = String(s.handle || "").replace(/^@/, "");
+      (s.items || []).forEach((it) => {
+        const nr = normalizeRow({
+          ...it,
+          platform: it.platform || s.platform,
+          creator_username: it.creator_username || h,
+          creator_handle: it.creator_handle || h,
+        }, st.breakdownOverrides);
+        const key = nr.shortCode || nr.url || (nr.hook + "::" + nr.plays);
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(nr);
+        }
+      });
+    });
+    return out;
+  }
+
+  function evaluatePredictionVerdict(pred) {
+    const actual = Number(pred.actualViews);
+    const low = Number(pred.low || 0);
+    const high = Number(pred.high || 0);
+    if (!Number.isFinite(actual) || pred.actualViews === "" || pred.actualViews == null) {
+      return { label: "Awaiting Results", tone: "vs-pill-neutral" };
+    }
+    if (high > 0 && actual > high) return { label: "Beat Prediction", tone: "vs-pill-green" };
+    if (actual >= low && (high <= 0 || actual <= high)) return { label: "On Target", tone: "vs-pill-blue" };
+    return { label: "Underperformed", tone: "vs-pill-amber" };
+  }
+
+  function openLogPredictionModal(onDone) {
+    openModal({
+      title: "Log Pre-Post View Prediction",
+      subtitle: "Record an expected views range before publishing so you can grade actual performance honestly.",
+      width: "520px",
+      bodyHtml: `
+        <form id="vs-pred-form" class="vs-form">
+          <label class="vs-field">
+            <span>Draft / Video Title</span>
+            <input type="text" id="vs-pred-title" required placeholder="e.g. Why 90% of AI automations fail in week 2" />
+          </label>
+          <div class="vs-form-row-2">
+            <label class="vs-field">
+              <span>Predicted Low Views</span>
+              <input type="number" id="vs-pred-low" min="0" required placeholder="e.g. 8000" />
+            </label>
+            <label class="vs-field">
+              <span>Predicted High Views</span>
+              <input type="number" id="vs-pred-high" min="0" required placeholder="e.g. 25000" />
+            </label>
+          </div>
+          <div class="vs-form-row-2">
+            <label class="vs-field">
+              <span>Confidence</span>
+              <select id="vs-pred-conf">
+                <option value="High">High</option>
+                <option value="Medium" selected>Medium</option>
+                <option value="Low">Low</option>
+              </select>
+            </label>
+            <label class="vs-field">
+              <span>Draft Score (optional 0–100)</span>
+              <input type="number" id="vs-pred-score" min="0" max="100" placeholder="e.g. 82" />
+            </label>
+          </div>
+          <label class="vs-field">
+            <span>Rationale / Hypothesis (optional)</span>
+            <textarea id="vs-pred-note" rows="2" placeholder="Stronger contrarian visual hook in first 2 seconds…"></textarea>
+          </label>
+          <div class="vs-modal-actions">
+            <button type="button" class="vs-btn vs-btn-ghost" data-vs-cancel>Cancel</button>
+            <button type="submit" class="vs-btn vs-btn-primary">Save Prediction</button>
+          </div>
+        </form>`,
+      onMount: (modal) => {
+        modal.querySelector("[data-vs-cancel]")?.addEventListener("click", closeModal);
+        modal.querySelector("#vs-pred-form")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const title = modal.querySelector("#vs-pred-title").value.trim();
+          const low = Math.max(0, Number(modal.querySelector("#vs-pred-low").value || 0));
+          const high = Math.max(low, Number(modal.querySelector("#vs-pred-high").value || low));
+          const confidence = modal.querySelector("#vs-pred-conf").value || "Medium";
+          const rawScore = modal.querySelector("#vs-pred-score").value;
+          const score = rawScore !== "" ? Math.min(100, Math.max(0, Number(rawScore))) : null;
+          const rationale = modal.querySelector("#vs-pred-note").value.trim();
+          const cur = getStudioState();
+          const entry = {
+            id: "pred_" + Date.now(),
+            title,
+            low,
+            high,
+            confidence,
+            score,
+            rationale,
+            source: "Manual",
+            createdAt: new Date().toISOString(),
+            matchedShortCode: "",
+            actualViews: null,
+          };
+          updateStudioState({ predictions: [entry, ...cur.predictions] });
+          toast("Prediction saved to tracker", "success");
+          closeModal();
+          if (typeof onDone === "function") onDone();
+        });
+      },
+    });
+  }
 
   function renderReports(container) {
-    setBreadcrumb([{ label: "Content Strategy Audit", route: "reports" }]);
+    setBreadcrumb([{ label: reportState.tab === "account" ? "Account Audit & Predictions" : "Content Strategy Audit", route: "reports" }]);
     const allRows = getWorkspaceRows();
     const creators = getWorkspaceCreators();
+    const socials = getWorkspaceSocials();
+    const st = getStudioState();
+
+    const tabBarHtml = `
+      <div class="vs-tabs vs-mb-12" role="tablist" aria-label="Reports Views">
+        <button type="button" role="tab" class="vs-tab ${reportState.tab === "strategy" ? "active" : ""}" data-rep-main-tab="strategy" aria-selected="${reportState.tab === "strategy"}">Content Strategy Audit</button>
+        <button type="button" role="tab" class="vs-tab ${reportState.tab === "account" ? "active" : ""}" data-rep-main-tab="account" aria-selected="${reportState.tab === "account"}">Account Audit (0–100) &amp; Predictions</button>
+      </div>`;
+
+    if (reportState.tab === "account") {
+      const ownedVideos = getOwnedVideosList();
+      const targetOptions = [];
+      if (socials.length) {
+        targetOptions.push({
+          value: "own:all",
+          label: `All My Socials (${socials.length} account${socials.length === 1 ? "" : "s"} · ${ownedVideos.length} videos)`,
+        });
+        socials.forEach((s) => {
+          const h = String(s.handle || "").replace(/^@/, "");
+          targetOptions.push({
+            value: `own:${s.platform}:${h}`,
+            label: `My Social · @${h} (${platformLabel(s.platform)} · ${(s.items || []).length} videos)`,
+          });
+        });
+      }
+      creators.forEach((c) => {
+        const cnt = allRows.filter((r) => r.creator_handle.toLowerCase() === c.handle.toLowerCase()).length;
+        targetOptions.push({
+          value: `creator:${c.handle}`,
+          label: `Tracked Creator · @${c.username} (${platformLabel(c.platform || "instagram")} · ${cnt} videos)`,
+        });
+      });
+
+      if (!targetOptions.some((o) => o.value === reportState.auditTarget) && targetOptions.length) {
+        reportState.auditTarget = targetOptions[0].value;
+      }
+
+      const resolveAuditPayload = () => {
+        const t = reportState.auditTarget || "";
+        if (t === "own:all") {
+          return {
+            handle: socials.map((s) => s.handle).join(", ") || activeWorkspace().name,
+            rows: ownedVideos,
+            socialsMeta: { accounts: socials, combined: true },
+          };
+        }
+        if (t.startsWith("own:")) {
+          const parts = t.split(":");
+          const plat = parts[1];
+          const h = parts.slice(2).join(":");
+          const acc = socials.find((s) => s.platform === plat && String(s.handle || "").replace(/^@/, "").toLowerCase() === h.toLowerCase());
+          const accRows = (acc?.items || []).map((it) => normalizeRow({ ...it, platform: it.platform || plat, creator_username: it.creator_username || h, creator_handle: h }, st.breakdownOverrides));
+          return {
+            handle: acc?.handle || "@" + h,
+            rows: accRows,
+            socialsMeta: acc || {},
+          };
+        }
+        if (t.startsWith("creator:")) {
+          const h = t.slice("creator:".length);
+          const cr = creators.find((c) => c.handle.toLowerCase() === h.toLowerCase());
+          const crRows = allRows.filter((r) => r.creator_handle.toLowerCase() === h.toLowerCase());
+          return {
+            handle: "@" + (cr?.username || h),
+            rows: crRows,
+            socialsMeta: cr || {},
+          };
+        }
+        return { handle: activeWorkspace().name, rows: allRows, socialsMeta: {} };
+      };
+
+      const audit = st.lastAccountAudit && st.lastAccountAudit.target === reportState.auditTarget
+        ? st.lastAccountAudit.result
+        : (st.lastAccountAudit ? st.lastAccountAudit.result : null);
+      const auditLabel = st.lastAccountAudit?.handle || "";
+
+      const totalScore = Number(audit?.totalScore || 0);
+      const scoreTone = totalScore >= 78 ? "vs-score-high" : totalScore >= 58 ? "vs-score-mid" : "vs-score-low";
+      const profileScore = Math.min(30, Math.max(0, Number(audit?.profileScore || 0)));
+      const perfScore = Math.min(40, Math.max(0, Number(audit?.performanceScore || 0)));
+      const growthScore = Math.min(30, Math.max(0, Number(audit?.growthScore || 0)));
+      const workingWell = Array.isArray(audit?.workingWell) ? audit.workingWell : [];
+      const holdingBack = Array.isArray(audit?.holdingBack) ? audit.holdingBack : [];
+      const bestHours = Array.isArray(audit?.bestPostingHours) ? audit.bestPostingHours : [];
+      const maxHourViews = Math.max(1, ...bestHours.map((h) => Number(h.medianViews ?? h.avgViews ?? 0)));
+      const nextMoves = Array.isArray(audit?.nextThreeMoves) ? audit.nextThreeMoves : [];
+      const predictions = st.predictions || [];
+
+      container.innerHTML = `
+        <div class="vs-page">
+          <header class="vs-page-head">
+            <div>
+              <h1 class="vs-h1">Reports</h1>
+              <p class="vs-sub">Score overall account health (0–100), inspect best posting windows, and verify pre-post predictions against actual views.</p>
+            </div>
+          </header>
+
+          ${tabBarHtml}
+
+          <section class="vs-card-box vs-stack-md">
+            <div class="vs-row-between vs-wrap">
+              <div>
+                <div class="vs-eyebrow">Account Health Audit (0–100)</div>
+                <h2 class="vs-h2 vs-mt-4">Profile · Content Performance · Growth Signals</h2>
+              </div>
+              <div class="vs-head-controls">
+                <select id="vs-audit-target" class="vs-select" ${targetOptions.length ? "" : "disabled"}>
+                  ${targetOptions.length
+                    ? targetOptions.map((o) => `<option value="${esc(o.value)}" ${reportState.auditTarget === o.value ? "selected" : ""}>${esc(o.label)}</option>`).join("")
+                    : `<option value="">No accounts or tracked creators yet</option>`}
+                </select>
+                <button type="button" class="vs-btn vs-btn-primary" id="vs-run-account-audit" ${reportState.auditLoading || !targetOptions.length ? "disabled" : ""}>
+                  ${reportState.auditLoading ? "⏳ Auditing Account…" : "⚡ Run Account Audit (0–100)"}
+                </button>
+              </div>
+            </div>
+
+            ${reportState.auditError ? `<div class="vs-err">${esc(reportState.auditError)}</div>` : ""}
+
+            ${audit ? `
+              <div class="vs-audit-hero">
+                <div class="vs-audit-score-ring">
+                  <div class="vs-eyebrow">${esc(auditLabel || "Account Score")}</div>
+                  <div class="vs-audit-score-big">${totalScore}<span>/100</span></div>
+                  <span class="vs-score-badge ${scoreTone}">Grade ${esc(audit.grade || (totalScore >= 85 ? "A" : totalScore >= 72 ? "B" : totalScore >= 58 ? "C" : "D"))}</span>
+                </div>
+                <div class="vs-stack-sm" style="flex:1;min-width:260px;">
+                  <div class="vs-pillar-row">
+                    <div class="vs-row-between">
+                      <strong>Profile Positioning</strong>
+                      <span class="vs-mono-chip">${profileScore} / 30</span>
+                    </div>
+                    <div class="vs-bar-track"><div class="vs-bar-fill" style="width:${Math.round((profileScore / 30) * 100)}%"></div></div>
+                  </div>
+                  <div class="vs-pillar-row">
+                    <div class="vs-row-between">
+                      <strong>Content Performance</strong>
+                      <span class="vs-mono-chip">${perfScore} / 40</span>
+                    </div>
+                    <div class="vs-bar-track"><div class="vs-bar-fill" style="width:${Math.round((perfScore / 40) * 100)}%"></div></div>
+                  </div>
+                  <div class="vs-pillar-row">
+                    <div class="vs-row-between">
+                      <strong>Growth Signals</strong>
+                      <span class="vs-mono-chip">${growthScore} / 30</span>
+                    </div>
+                    <div class="vs-bar-track"><div class="vs-bar-fill" style="width:${Math.round((growthScore / 30) * 100)}%"></div></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="vs-split-2">
+                <div class="vs-card-box vs-tint-sage">
+                  <div class="vs-eyebrow" style="color:var(--green,#15803d)">✓ 2 Things Working Well</div>
+                  ${workingWell.length
+                    ? `<ul class="vs-bullet-list vs-mt-8">${workingWell.map((w) => `<li>${esc(sanitizeLabel(typeof w === "string" ? w : (w.title ? `${w.title}: ${w.detail || ""}` : JSON.stringify(w))))}</li>`).join("")}</ul>`
+                    : `<p class="vs-muted-sm vs-mt-6">Run audit with synced videos to surface your top strengths.</p>`}
+                </div>
+                <div class="vs-card-box vs-tint-amber">
+                  <div class="vs-eyebrow" style="color:var(--amber,#b45309)">! 2 Things Holding You Back</div>
+                  ${holdingBack.length
+                    ? `<ul class="vs-bullet-list vs-mt-8">${holdingBack.map((h) => `<li>${esc(sanitizeLabel(typeof h === "string" ? h : (h.title ? `${h.title}: ${h.detail || ""}` : JSON.stringify(h))))}</li>`).join("")}</ul>`
+                    : `<p class="vs-muted-sm vs-mt-6">No major bottlenecks flagged.</p>`}
+                </div>
+              </div>
+
+              <div class="vs-split-2">
+                <div class="vs-subcard">
+                  <div class="vs-eyebrow vs-mb-12">Best Posting Hours</div>
+                  ${bestHours.length ? `
+                    <div class="vs-bars-list">
+                      ${bestHours.map((h) => {
+                        const hrLabel = h.label || h.hourLabel || (h.hour != null ? `${h.hour}:00 UTC` : "—");
+                        const hrPosts = Number(h.postCount ?? h.count ?? 0);
+                        const hrViews = Number(h.medianViews ?? h.avgViews ?? 0);
+                        const hrViewsFmt = h.medianViewsFormatted || fmtNum(hrViews);
+                        return `
+                        <div class="vs-bar-row" style="grid-template-columns:124px 1fr 78px;padding:4px 2px;">
+                          <div class="vs-bar-label">
+                            <strong>${esc(hrLabel)}</strong>
+                            <span class="vs-muted-xs">${hrPosts} post${hrPosts === 1 ? "" : "s"}</span>
+                          </div>
+                          <div class="vs-bar-track">
+                            <div class="vs-bar-fill" style="width:${Math.max(10, Math.round((hrViews / maxHourViews) * 100))}%"></div>
+                          </div>
+                          <div class="vs-bar-val">${esc(hrViewsFmt)}</div>
+                        </div>
+                      `;
+                      }).join("")}
+                    </div>
+                  ` : `<div class="vs-muted-sm">Post timestamps will map your top-performing publishing windows once synced.</div>`}
+                </div>
+
+                <div class="vs-subcard">
+                  <div class="vs-eyebrow vs-mb-12">Next 3 Moves</div>
+                  ${nextMoves.length ? `
+                    <div class="vs-stack-sm">
+                      ${nextMoves.slice(0, 3).map((m, idx) => `
+                        <div class="vs-move-card">
+                          <span class="vs-move-num">#${idx + 1}</span>
+                          <div>${esc(sanitizeLabel(typeof m === "string" ? m : (m.action || m.move || m.title || JSON.stringify(m))))}</div>
+                        </div>
+                      `).join("")}
+                    </div>
+                  ` : `<div class="vs-muted-sm">Run the account audit to generate your prioritized 3-step roadmap.</div>`}
+                </div>
+              </div>
+            ` : `
+              <div class="vs-empty-inline">
+                Select one of your connected <strong>My Socials</strong> accounts (or any tracked creator) above and click <strong>Run Account Audit (0–100)</strong>.
+              </div>
+            `}
+          </section>
+
+          <section class="vs-card-box vs-stack-md">
+            <div class="vs-row-between vs-wrap">
+              <div>
+                <div class="vs-eyebrow">Feedback Loop</div>
+                <h2 class="vs-h2 vs-mt-4">Predicted vs. Actual Performance Tracker</h2>
+                <p class="vs-muted-sm vs-mt-4">Compare pre-post Reel Analyzer forecasts against real synced views to calibrate your creative judgment.</p>
+              </div>
+              <div class="vs-row-gap-xs">
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-pred-go-analyzer">Open Reel Analyzer →</button>
+                <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-pred-add-btn">+ Log Prediction</button>
+              </div>
+            </div>
+
+            ${predictions.length ? `
+              <div class="vs-table-wrap">
+                <table class="vs-table">
+                  <thead>
+                    <tr>
+                      <th>Draft / Video</th>
+                      <th>Predicted Range</th>
+                      <th>Match Synced Video</th>
+                      <th>Actual Views</th>
+                      <th>Verdict</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${predictions.map((p) => {
+                      const v = evaluatePredictionVerdict(p);
+                      return `
+                        <tr>
+                          <td>
+                            <strong>${esc(p.title || "Untitled Draft")}</strong>
+                            <div class="vs-muted-xs">${esc(p.source || "Reel Analyzer")}${p.score != null ? ` · Score ${p.score}/100` : ""} · ${esc(relDate(p.createdAt))}</div>
+                            ${p.rationale ? `<div class="vs-muted-xs vs-mt-4">${esc(sanitizeLabel(p.rationale))}</div>` : ""}
+                          </td>
+                          <td>
+                            <strong>${esc(fmtNum(p.low))} – ${esc(fmtNum(p.high))}</strong>
+                            ${p.confidence ? `<div class="vs-muted-xs">${esc(p.confidence)} confidence</div>` : ""}
+                          </td>
+                          <td>
+                            <select class="vs-select vs-select-sm" data-pred-match="${esc(p.id)}" style="max-width:220px;">
+                              <option value="">Manual actual entry…</option>
+                              ${ownedVideos.map((ov) => `
+                                <option value="${esc(ov.shortCode)}" ${p.matchedShortCode === ov.shortCode ? "selected" : ""}>
+                                  @${esc(ov.creator_username)} · ${esc(fmtNum(ov.plays))} · ${esc((ov.hook || ov.caption || "").slice(0, 34))}
+                                </option>
+                              `).join("")}
+                            </select>
+                          </td>
+                          <td>
+                            <input type="number" min="0" class="vs-input vs-input-sm" style="width:110px;" data-pred-actual="${esc(p.id)}" value="${p.actualViews != null ? esc(String(p.actualViews)) : ""}" placeholder="Views…" />
+                          </td>
+                          <td>
+                            <span class="vs-pill ${v.tone}">${esc(v.label)}</span>
+                          </td>
+                          <td>
+                            <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-danger-text" data-pred-del="${esc(p.id)}" title="Delete prediction">✕</button>
+                          </td>
+                        </tr>`;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>
+            ` : `
+              <div class="vs-empty-inline">
+                No predictions logged yet. Run a pre-post audit in <strong>Reel Analyzer</strong> and click <strong>Save Prediction to Tracker</strong>, or click <strong>+ Log Prediction</strong> above.
+              </div>
+            `}
+          </section>
+        </div>`;
+
+      container.querySelectorAll("[data-rep-main-tab]").forEach((b) => b.addEventListener("click", () => {
+        reportState.tab = b.getAttribute("data-rep-main-tab");
+        renderReports(container);
+      }));
+      container.querySelector("#vs-audit-target")?.addEventListener("change", (e) => {
+        reportState.auditTarget = e.target.value;
+        reportState.auditError = "";
+        renderReports(container);
+      });
+      container.querySelector("#vs-run-account-audit")?.addEventListener("click", async () => {
+        const payload = resolveAuditPayload();
+        reportState.auditLoading = true;
+        reportState.auditError = "";
+        renderReports(container);
+        try {
+          const res = await apiPost("/api/reports/account-audit", payload);
+          if (res && (res.ok || res.totalScore != null)) {
+            updateStudioState({
+              lastAccountAudit: {
+                target: reportState.auditTarget,
+                handle: payload.handle,
+                ranAt: new Date().toISOString(),
+                result: res,
+              },
+            });
+            toast(`Account Audit complete: ${res.totalScore}/100`, "success");
+          } else {
+            throw new Error(res?.message || "Account audit returned no score");
+          }
+        } catch (err) {
+          reportState.auditError = err.message || "Could not reach /api/reports/account-audit";
+          toast(reportState.auditError, "error");
+        } finally {
+          reportState.auditLoading = false;
+          renderReports(container);
+        }
+      });
+      container.querySelector("#vs-pred-go-analyzer")?.addEventListener("click", () => navigate("analyzer"));
+      container.querySelector("#vs-pred-add-btn")?.addEventListener("click", () => openLogPredictionModal(() => renderReports(container)));
+
+      container.querySelectorAll("[data-pred-match]").forEach((sel) => sel.addEventListener("change", (e) => {
+        const id = sel.getAttribute("data-pred-match");
+        const sc = e.target.value;
+        const matched = ownedVideos.find((ov) => ov.shortCode === sc);
+        const cur = getStudioState();
+        updateStudioState({
+          predictions: cur.predictions.map((p) => p.id === id
+            ? { ...p, matchedShortCode: sc, actualViews: matched ? Number(matched.plays || 0) : p.actualViews }
+            : p),
+        });
+        renderReports(container);
+      }));
+
+      container.querySelectorAll("[data-pred-actual]").forEach((inp) => inp.addEventListener("change", (e) => {
+        const id = inp.getAttribute("data-pred-actual");
+        const raw = e.target.value.trim();
+        const val = raw === "" ? null : Math.max(0, Number(raw));
+        const cur = getStudioState();
+        updateStudioState({
+          predictions: cur.predictions.map((p) => p.id === id ? { ...p, actualViews: val } : p),
+        });
+        renderReports(container);
+      }));
+
+      container.querySelectorAll("[data-pred-del]").forEach((btn) => btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-pred-del");
+        const cur = getStudioState();
+        updateStudioState({ predictions: cur.predictions.filter((p) => p.id !== id) });
+        toast("Prediction removed");
+        renderReports(container);
+      }));
+      return;
+    }
+
     const rows = reportState.channel === "all"
       ? allRows
       : allRows.filter((r) => r.creator_handle.toLowerCase() === reportState.channel.toLowerCase());
@@ -2177,9 +2793,14 @@
     if (!rows.length) {
       container.innerHTML = `
         <div class="vs-page">
-          <header class="vs-page-head"><div><h1 class="vs-h1">Content Strategy Audit</h1><p class="vs-sub">Track channels or add videos to compute topic, hook, and format outlier multiples.</p></div></header>
+          <header class="vs-page-head"><div><h1 class="vs-h1">Reports</h1><p class="vs-sub">Track channels or add videos to compute topic, hook, and format outlier multiples.</p></div></header>
+          ${tabBarHtml}
           <div class="vs-empty-box"><strong>No videos available to audit yet</strong><div class="vs-mt-12"><button type="button" class="vs-btn vs-btn-primary" id="vs-rep-go-ch">Discover Channels</button></div></div>
         </div>`;
+      container.querySelectorAll("[data-rep-main-tab]").forEach((b) => b.addEventListener("click", () => {
+        reportState.tab = b.getAttribute("data-rep-main-tab");
+        renderReports(container);
+      }));
       container.querySelector("#vs-rep-go-ch")?.addEventListener("click", () => navigate("channels"));
       return;
     }
@@ -2205,7 +2826,7 @@
       <div class="vs-page">
         <header class="vs-page-head">
           <div>
-            <h1 class="vs-h1">Content Strategy Audit</h1>
+            <h1 class="vs-h1">Reports</h1>
             <p class="vs-sub">Real outlier performance broken down by creative dimension across ${rows.length} video${rows.length === 1 ? "" : "s"}.</p>
           </div>
           <div class="vs-head-controls">
@@ -2220,6 +2841,8 @@
             </div>
           </div>
         </header>
+
+        ${tabBarHtml}
 
         <div class="vs-split-2">
           <section class="vs-card-box">
@@ -2296,6 +2919,10 @@
         </section>
       </div>`;
 
+    container.querySelectorAll("[data-rep-main-tab]").forEach((b) => b.addEventListener("click", () => {
+      reportState.tab = b.getAttribute("data-rep-main-tab");
+      renderReports(container);
+    }));
     if (selected) bindVideoCardClicks(container, selected.videos);
     container.querySelector("#vs-rep-channel")?.addEventListener("change", (e) => { reportState.channel = e.target.value; reportState.selectedLabel = null; renderReports(container); });
     container.querySelectorAll("[data-rep-dim]").forEach((b) => b.addEventListener("click", () => { reportState.dim = b.getAttribute("data-rep-dim"); reportState.selectedLabel = null; renderReports(container); }));
@@ -2506,12 +3133,263 @@
     "All", "Authority", "Trap Mistake", "Question", "Contrarian",
     "Case Study", "Comparison", "Problem", "List", "Secret Reveal", "Personal Experience",
   ];
-  const hookState = { q: "", cat: "All", savedOnly: false };
+  const hookState = { mode: "vault", q: "", cat: "All", savedOnly: false };
+
+  function detectHookPatternCluster(reel) {
+    const rawFormula = sanitizeLabel(reel.breakdown?.hook?.formula || "").trim();
+    const rawCat = sanitizeLabel(reel.breakdown?.hook?.category || "Authority").trim();
+    const spoken = (reel.breakdown?.hook?.spokenHook || reel.hook || "").trim();
+    const isFallbackFormula = /^stop doing \[common mistake\]/i.test(rawFormula);
+
+    if (rawFormula && !isFallbackFormula) {
+      const normKey = rawFormula
+        .toLowerCase()
+        .replace(/\[[^\]]+\]/g, "[slot]")
+        .replace(/[^a-z0-9\[\]\s]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      return {
+        key: "formula::" + normKey,
+        title: rawFormula,
+        category: rawCat,
+      };
+    }
+
+    const low = spoken.toLowerCase();
+    let archetype = `${rawCat} Opener`;
+    let template = rawFormula || `${rawCat} Hook Pattern`;
+    if (/^(stop|don't|never|quit)\b/.test(low)) {
+      archetype = "Pattern Interrupt: Stop / Don't";
+      template = "Stop [Common Habit] — do [Higher-Leverage Fix] instead";
+    } else if (/^(how to|how i|here'?s how)\b/.test(low)) {
+      archetype = "Tactical How-To Promise";
+      template = "How to [Desirable Result] without [Painful Friction]";
+    } else if (/^(\d+|three|five|seven|top \d+)\b/.test(low)) {
+      archetype = "Numbered Listicle Opener";
+      template = "[Number] [Lessons / Tools / Mistakes] that [Outcome]";
+    } else if (/^(why|the real reason|nobody tells you|what nobody)\b/.test(low)) {
+      archetype = "Contrarian Reason / Secret Reveal";
+      template = "The real reason [Common Outcome] happens (and what fixes it)";
+    } else if (/^(i tried|i tested|i spent|i audited|i built|we tested|after \d+)\b/.test(low)) {
+      archetype = "First-Hand Experiment / Proof Hook";
+      template = "I tested [Experiment / Metric] so you don't have to — here's what worked";
+    } else if (/\?$/.test(spoken) || /^(did you know|have you ever|what if|would you)\b/.test(low)) {
+      archetype = "Direct Curiosity Question";
+      template = "What happens when you [Unexpected Action] for [Timeframe]?";
+    } else if (/^(if you|most people|everyone)\b/.test(low)) {
+      archetype = "Audience Call-Out / Reframe";
+      template = "If you [Target Audience Situation], fix this 1 bottleneck first";
+    } else {
+      archetype = `${rawCat} Breakout Pattern`;
+      template = `${rawCat}: Lead with concrete tension in the first 3 seconds`;
+    }
+
+    return {
+      key: "cat::" + rawCat.toLowerCase() + "::" + archetype.toLowerCase(),
+      title: template,
+      subtitle: archetype,
+      category: rawCat,
+    };
+  }
+
+  function computeTrendingHookRadar(rows) {
+    const groups = new Map();
+    rows.forEach((r) => {
+      const ratio = Number(r.ratio || 0);
+      if (ratio < 2) return;
+      const cluster = detectHookPatternCluster(r);
+      const creator = String(r.creator_username || r.creator_handle || "").replace(/^@/, "").toLowerCase();
+      if (!creator) return;
+      if (!groups.has(cluster.key)) {
+        groups.set(cluster.key, {
+          key: cluster.key,
+          title: cluster.title,
+          subtitle: cluster.subtitle || cluster.category,
+          category: cluster.category,
+          creators: new Set(),
+          videos: [],
+        });
+      }
+      const g = groups.get(cluster.key);
+      g.creators.add(creator);
+      g.videos.push(r);
+    });
+
+    const patterns = [];
+    groups.forEach((g) => {
+      if (g.creators.size < 2) return;
+      const avgRatio = g.videos.reduce((s, v) => s + Number(v.ratio || 0), 0) / g.videos.length;
+      if (avgRatio < 2) return;
+      const avgViews = g.videos.reduce((s, v) => s + Number(v.plays || 0), 0) / g.videos.length;
+      const sortedVideos = g.videos.slice().sort((a, b) => Number(b.ratio || 0) - Number(a.ratio || 0) || Number(b.plays || 0) - Number(a.plays || 0));
+      const exampleHooks = [];
+      const seenCreators = new Set();
+      sortedVideos.forEach((v) => {
+        const cr = v.creator_username;
+        const hk = (v.breakdown?.hook?.spokenHook || v.hook || "").trim();
+        if (hk && !seenCreators.has(cr) && exampleHooks.length < 3) {
+          seenCreators.add(cr);
+          exampleHooks.push({ creator: cr, hook: hk, ratio: v.ratio, plays: v.plays });
+        }
+      });
+      patterns.push({
+        ...g,
+        creatorCount: g.creators.size,
+        videoCount: g.videos.length,
+        avgRatio,
+        avgViews,
+        videos: sortedVideos,
+        exampleHooks,
+      });
+    });
+
+    return patterns.sort((a, b) => b.creatorCount - a.creatorCount || b.avgRatio - a.avgRatio || b.videoCount - a.videoCount);
+  }
 
   function renderHooks(container) {
-    setBreadcrumb([{ label: "Swipe Hook Vault", route: "hooks" }]);
+    setBreadcrumb([{ label: hookState.mode === "radar" ? "Trending Hook Radar" : "Swipe Hook Vault", route: "hooks" }]);
     const st = getStudioState();
     const rows = getWorkspaceRows();
+
+    const modeSwitchHtml = `
+      <div class="vs-seg" role="tablist" aria-label="Hook View Mode">
+        <button type="button" role="tab" class="${hookState.mode === "vault" ? "active" : ""}" data-hk-mode="vault" aria-selected="${hookState.mode === "vault"}">Hook Vault</button>
+        <button type="button" role="tab" class="${hookState.mode === "radar" ? "active" : ""}" data-hk-mode="radar" aria-selected="${hookState.mode === "radar"}">🔥 Trending Hook Radar</button>
+      </div>`;
+
+    if (hookState.mode === "radar") {
+      const radarPatterns = computeTrendingHookRadar(rows);
+      const q = hookState.q.trim().toLowerCase();
+      const filteredRadar = radarPatterns.filter((p) => {
+        if (hookState.cat !== "All" && !p.category.toLowerCase().includes(hookState.cat.toLowerCase())) return false;
+        if (q && !`${p.title} ${p.subtitle} ${p.category} ${p.exampleHooks.map((e) => e.hook + " " + e.creator).join(" ")}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const buildWeeklyBrief = () => {
+        const ws = activeWorkspace();
+        const lines = [
+          `# Weekly Trending Hook Radar — ${ws.name}`,
+          `Criteria: Multi-creator breakout patterns (≥2 distinct creators beating baseline ≥2.0×)`,
+          "",
+        ];
+        filteredRadar.forEach((p, idx) => {
+          lines.push(`## ${idx + 1}. ${p.title}`);
+          lines.push(`- Category: ${p.category} | ${p.creatorCount} distinct creators | ${p.avgRatio.toFixed(1)}× avg outlier (${p.videoCount} videos)`);
+          p.exampleHooks.forEach((ex) => {
+            lines.push(`  - @${ex.creator} (${Number(ex.ratio || 0).toFixed(1)}×, ${fmtNum(ex.plays)} views): "${ex.hook}"`);
+          });
+          lines.push("");
+        });
+        return lines.join("\n");
+      };
+
+      container.innerHTML = `
+        <div class="vs-page">
+          <header class="vs-page-head">
+            <div>
+              <h1 class="vs-h1">Trending Hook Radar</h1>
+              <p class="vs-sub">${filteredRadar.length} cross-creator breakout hook pattern${filteredRadar.length === 1 ? "" : "s"} where ≥2 distinct creators beat baseline by ≥2.0×.</p>
+            </div>
+            <div class="vs-head-controls">
+              ${modeSwitchHtml}
+              <input type="search" id="vs-hk-q" class="vs-input vs-input-sm" value="${esc(hookState.q)}" placeholder="Filter radar patterns…" />
+              <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-hk-copy-brief" ${filteredRadar.length ? "" : "disabled"}>📋 Copy Weekly Hook Brief</button>
+            </div>
+          </header>
+
+          <div class="vs-info-banner">
+            <span>🔥</span>
+            <span>Strictly filtered for real cross-channel breakouts: only patterns validated by <strong>2+ distinct creators</strong> at <strong>≥2.0× median</strong> surface here.</span>
+          </div>
+
+          <div class="vs-chip-row vs-mb-16">
+            ${HOOK_CATEGORIES.map((c) => `
+              <button type="button" class="vs-filter-chip ${hookState.cat === c ? "active" : ""}" data-hk-cat="${esc(c)}">${esc(c)}</button>
+            `).join("")}
+          </div>
+
+          ${filteredRadar.length ? `
+            <div class="vs-stack-md">
+              ${filteredRadar.map((p, i) => `
+                <article class="vs-card-box vs-stack-sm">
+                  <div class="vs-row-between vs-wrap">
+                    <div class="vs-row-gap-xs vs-wrap">
+                      <span class="vs-pill vs-pill-yellow">${esc(p.category)}</span>
+                      <span class="vs-pill vs-pill-green">🔥 ${p.creatorCount} creators</span>
+                      <span class="vs-pill vs-pill-blue">${p.avgRatio.toFixed(1)}× avg outlier</span>
+                      <span class="vs-pill vs-pill-neutral">${p.videoCount} breakout video${p.videoCount === 1 ? "" : "s"}</span>
+                    </div>
+                    <div class="vs-row-gap-xs">
+                      <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-radar-copy="${i}">Copy Pattern</button>
+                      <button type="button" class="vs-btn vs-btn-primary vs-btn-xs" data-radar-use="${i}">Use in Script Builder →</button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div class="vs-hook-formula">${esc(p.title)}</div>
+                    ${p.subtitle && p.subtitle !== p.title ? `<div class="vs-muted-xs vs-mt-4">${esc(p.subtitle)} · avg ${esc(fmtNum(p.avgViews))} views</div>` : ""}
+                  </div>
+
+                  <div class="vs-stack-xs">
+                    <div class="vs-eyebrow">Example Spoken Hooks Across Creators</div>
+                    ${p.exampleHooks.map((ex) => `
+                      <div class="vs-radar-quote">
+                        <span>“${esc(ex.hook)}”</span>
+                        <span class="vs-muted-xs">— <strong>@${esc(ex.creator)}</strong> (${Number(ex.ratio || 0).toFixed(1)}×)</span>
+                      </div>
+                    `).join("")}
+                  </div>
+
+                  <div>
+                    <div class="vs-eyebrow vs-mb-6">Proof Videos (click to open Breakdown Studio)</div>
+                    <div class="vs-chip-row">
+                      ${p.videos.slice(0, 6).map((v) => `
+                        <button type="button" class="vs-proof-pill" data-radar-open-vid="${esc(v.shortCode)}">
+                          <strong>@${esc(v.creator_username)}</strong>
+                          <span>${Number(v.ratio || 0).toFixed(1)}×</span>
+                          <span class="vs-muted-xs">${esc(fmtNum(v.plays))}</span>
+                        </button>
+                      `).join("")}
+                    </div>
+                  </div>
+                </article>
+              `).join("")}
+            </div>
+          ` : `
+            <div class="vs-empty-box">
+              <strong>No multi-creator breakout patterns detected yet</strong>
+              <p class="vs-muted-sm vs-mt-6">Track at least 2 creators with ≥2.0× outlier videos in this workspace (or clear the category filter) to light up the Trending Hook Radar.</p>
+              <div class="vs-mt-12"><button type="button" class="vs-btn vs-btn-primary" id="vs-radar-go-ch">Discover Channels</button></div>
+            </div>
+          `}
+        </div>`;
+
+      container.querySelectorAll("[data-hk-mode]").forEach((b) => b.addEventListener("click", () => {
+        hookState.mode = b.getAttribute("data-hk-mode");
+        renderHooks(container);
+      }));
+      container.querySelector("#vs-hk-q")?.addEventListener("input", (e) => { hookState.q = e.target.value; renderHooks(container); });
+      container.querySelectorAll("[data-hk-cat]").forEach((b) => b.addEventListener("click", () => { hookState.cat = b.getAttribute("data-hk-cat"); renderHooks(container); }));
+      container.querySelector("#vs-hk-copy-brief")?.addEventListener("click", () => copyText(buildWeeklyBrief(), "Weekly Hook Brief copied"));
+      container.querySelector("#vs-radar-go-ch")?.addEventListener("click", () => navigate("channels"));
+      container.querySelectorAll("[data-radar-copy]").forEach((b) => b.addEventListener("click", () => {
+        const p = filteredRadar[Number(b.getAttribute("data-radar-copy"))];
+        if (p) copyText(p.title, "Breakout hook pattern copied");
+      }));
+      container.querySelectorAll("[data-radar-use]").forEach((b) => b.addEventListener("click", () => {
+        const p = filteredRadar[Number(b.getAttribute("data-radar-use"))];
+        if (!p) return;
+        pendingScriptSeed = { topic: p.title, hook: p.title, sourceReel: p.videos[0] || null };
+        navigate("scripts/new");
+      }));
+      container.querySelectorAll("[data-radar-open-vid]").forEach((b) => b.addEventListener("click", () => {
+        const sc = b.getAttribute("data-radar-open-vid");
+        const reel = rows.find((r) => r.shortCode === sc);
+        if (reel) openVideoBreakdown(reel, rows);
+      }));
+      return;
+    }
 
     const savedSet = new Set(st.swipeHooks.map((h) => `${h.shortCode}::${h.formula}`));
     const items = [];
@@ -2558,6 +3436,7 @@
             <p class="vs-sub">${filtered.length} parameterized opening formulas extracted from analyzed outliers.</p>
           </div>
           <div class="vs-head-controls">
+            ${modeSwitchHtml}
             <input type="search" id="vs-hk-q" class="vs-input vs-input-sm" value="${esc(hookState.q)}" placeholder="Search formulas or @creator…" />
             <button type="button" class="vs-btn ${hookState.savedOnly ? "vs-btn-primary" : "vs-btn-ghost"} vs-btn-sm" id="vs-hk-saved-only">★ Saved Only (${st.swipeHooks.length})</button>
           </div>
@@ -2596,6 +3475,10 @@
         </div>
       </div>`;
 
+    container.querySelectorAll("[data-hk-mode]").forEach((b) => b.addEventListener("click", () => {
+      hookState.mode = b.getAttribute("data-hk-mode");
+      renderHooks(container);
+    }));
     container.querySelector("#vs-hk-q")?.addEventListener("input", (e) => { hookState.q = e.target.value; renderHooks(container); });
     container.querySelector("#vs-hk-saved-only")?.addEventListener("click", () => { hookState.savedOnly = !hookState.savedOnly; renderHooks(container); });
     container.querySelectorAll("[data-hk-cat]").forEach((b) => b.addEventListener("click", () => { hookState.cat = b.getAttribute("data-hk-cat"); renderHooks(container); }));
@@ -3777,7 +4660,106 @@
     results: [],
     note: "",
     loadedSuggested: false,
+    lookalikeSeed: "",
+    lookalikeCustom: "",
+    lookalikePlatform: "all",
+    lookalikeLoading: false,
+    lookalikeResults: [],
+    lookalikeNote: "",
+    brandQuery: "",
+    brandPlatform: "all",
+    brandLoading: false,
+    brandSummary: "",
+    brandDeals: [],
+    brandNote: "",
   };
+
+  async function runLookalikeSearch(container) {
+    const seed = (chanState.lookalikeCustom || chanState.lookalikeSeed || "").trim();
+    if (!seed) {
+      toast("Select a creator or type a @handle / niche first", "warn");
+      return;
+    }
+    chanState.lookalikeLoading = true;
+    chanState.lookalikeNote = "";
+    renderChannels(container, true);
+    try {
+      const res = await apiPost("/api/research/lookalikes", {
+        seed,
+        platform: chanState.lookalikePlatform || "all",
+        limit: 12,
+      });
+      const list = Array.isArray(res?.creators) ? res.creators.slice() : [];
+      list.sort((a, b) => Number(b.medianViews || 0) - Number(a.medianViews || 0));
+      chanState.lookalikeResults = list;
+      chanState.lookalikeNote = res?.note || `Ranked ${list.length} lookalike creator${list.length === 1 ? "" : "s"} by Median Views (not follower count).`;
+    } catch (err) {
+      chanState.lookalikeNote = err.message || "Could not reach /api/research/lookalikes";
+      toast(chanState.lookalikeNote, "error");
+    } finally {
+      chanState.lookalikeLoading = false;
+      renderChannels(container, true);
+    }
+  }
+
+  async function runBrandDealSpy(container) {
+    const brand = (chanState.brandQuery || "").trim();
+    if (!brand) {
+      toast("Enter a brand name to inspect (e.g. Notion, Gymshark, Claude)", "warn");
+      return;
+    }
+    chanState.brandLoading = true;
+    chanState.brandNote = "";
+    renderChannels(container, true);
+    try {
+      const res = await apiPost("/api/research/brand-deals", {
+        brand,
+        platform: chanState.brandPlatform || "all",
+        limit: 15,
+      });
+      chanState.brandDeals = Array.isArray(res?.creators) ? res.creators : (Array.isArray(res?.deals) ? res.deals : []);
+      if (res?.summary && typeof res.summary === "object") {
+        const s = res.summary;
+        const parts = [
+          `${s.totalCreators || chanState.brandDeals.length} creators (${s.totalPostsAnalyzed || 0} posts)`,
+          s.repeatPaidPartners ? `${s.repeatPaidPartners} Repeat Paid Rebooks` : "",
+          s.paidAffiliatePartners ? `${s.paidAffiliatePartners} Paid / Affiliate` : "",
+          s.likelyPaidBoosts ? `${s.likelyPaidBoosts} Paid-Boost Anomalies` : "",
+          s.highEngagementOrganicFans ? `${s.highEngagementOrganicFans} High-Eng Organic Fans` : "",
+          s.campaignWaveCount ? `${s.campaignWaveCount} Campaign Wave${s.campaignWaveCount === 1 ? "" : "s"}` : "",
+          s.avgRealEngagementScore != null ? `Avg Real Eng Score: ${s.avgRealEngagementScore}/100` : "",
+        ].filter(Boolean);
+        chanState.brandSummary = parts.join(" · ");
+      } else {
+        chanState.brandSummary = String(res?.summary || "");
+      }
+      chanState.brandNote = res?.note || "";
+    } catch (err) {
+      chanState.brandNote = err.message || "Could not reach /api/research/brand-deals";
+      toast(chanState.brandNote, "error");
+    } finally {
+      chanState.brandLoading = false;
+      renderChannels(container, true);
+    }
+  }
+
+  function brandClassTone(cls) {
+    const low = String(cls || "").toLowerCase();
+    if (low.includes("repeat") || low.includes("rebooked")) return "vs-pill-yellow";
+    if (low.includes("boost") || low.includes("whitelisted")) return "vs-pill-amber";
+    if (low.includes("paid") || low.includes("affiliate") || low.includes("discount")) return "vs-pill-blue";
+    if (low.includes("high-engagement") || low.includes("organic fan")) return "vs-pill-green";
+    return "vs-pill-neutral";
+  }
+
+  function brandSignalTone(sig) {
+    const low = String(sig || "").toLowerCase();
+    if (low.includes("rebook")) return "vs-pill-yellow";
+    if (low.includes("anomaly") || low.includes("boost") || low.includes("low eng")) return "vs-pill-amber";
+    if (low.includes("utm") || low.includes("affiliate") || low.includes("promo") || low.includes("code") || low.includes("sponsor") || low.includes("paid")) return "vs-pill-blue";
+    if (low.includes("passion") || low.includes("organic") || low.includes("high")) return "vs-pill-green";
+    return "vs-pill-neutral";
+  }
 
   async function runChannelDiscovery(container) {
     chanState.loading = true;
@@ -3886,6 +4868,8 @@
                 ["describe", "Describe"],
                 ["search", "Search"],
                 ["url", "Add URL"],
+                ["lookalikes", "Lookalikes"],
+                ["brands", "Brand Deal Spy"],
               ].map(([k, lbl]) => `<button type="button" class="vs-tab ${chanState.tab === k ? "active" : ""}" data-ch-tab="${k}">${lbl}</button>`).join("")}
             </div>
 
@@ -3900,6 +4884,155 @@
                   <span class="vs-muted-sm">Pulls recent videos directly into ${esc(ws.name)}.</span>
                 </div>
               </form>
+            ` : chanState.tab === "lookalikes" ? `
+              <form id="vs-ch-look-form" class="vs-stack-sm">
+                <div class="vs-inline-form">
+                  <select id="vs-ch-look-seed" class="vs-select">
+                    <option value="">Pick a tracked creator…</option>
+                    ${creators.map((c) => `<option value="@${esc(c.username)}" ${chanState.lookalikeSeed === "@" + c.username ? "selected" : ""}>@${esc(c.username)} (${esc(platformLabel(c.platform || "instagram"))})</option>`).join("")}
+                  </select>
+                  <input type="text" id="vs-ch-look-custom" value="${esc(chanState.lookalikeCustom)}" placeholder="Or type any @handle or niche seed (e.g. @alexhormozi or B2B AI founders)…" />
+                  <select id="vs-ch-look-plat" class="vs-select">
+                    <option value="all" ${chanState.lookalikePlatform === "all" ? "selected" : ""}>All Platforms</option>
+                    <option value="youtube" ${chanState.lookalikePlatform === "youtube" ? "selected" : ""}>YouTube</option>
+                    <option value="tiktok" ${chanState.lookalikePlatform === "tiktok" ? "selected" : ""}>TikTok</option>
+                    <option value="instagram" ${chanState.lookalikePlatform === "instagram" ? "selected" : ""}>Instagram</option>
+                    <option value="facebook" ${chanState.lookalikePlatform === "facebook" ? "selected" : ""}>Facebook</option>
+                  </select>
+                  <button type="submit" class="vs-btn vs-btn-primary" ${chanState.lookalikeLoading ? "disabled" : ""}>${chanState.lookalikeLoading ? "Finding Lookalikes…" : "Find Lookalikes"}</button>
+                </div>
+                <div class="vs-muted-xs">Lookalikes are ranked by <strong>Median Views</strong> (real distribution power), not vanity follower counts.</div>
+              </form>
+
+              ${chanState.lookalikeNote ? `<div class="vs-muted-sm">${esc(chanState.lookalikeNote)}</div>` : ""}
+
+              <div class="vs-disc-grid">
+                ${chanState.lookalikeLoading
+                  ? `<div class="vs-empty-inline vs-span-full">Discovering lookalike creators &amp; ranking by median views…</div>`
+                  : chanState.lookalikeResults.length
+                    ? chanState.lookalikeResults.map((c, i) => {
+                        const h = String(c.handle || c.name || "").replace(/^@/, "").toLowerCase();
+                        const tracked = trackedSet.has(h);
+                        const medDisp = c.medianViewsFormatted || (c.medianViews ? fmtNum(c.medianViews) : "—");
+                        return `
+                          <article class="vs-disc-card vs-stack-xs">
+                            <div class="vs-row-between">
+                              <div>
+                                <div class="vs-row-gap-xs">
+                                  <span class="vs-mono-chip">#${i + 1}</span>
+                                  <strong>${esc(c.name || c.handle)}</strong>
+                                </div>
+                                <div class="vs-muted-sm vs-mt-4">@${esc(h)} · ${esc(platformLabel(c.platform || "youtube"))}</div>
+                              </div>
+                              <button type="button" class="vs-btn ${tracked ? "vs-btn-ghost" : "vs-btn-primary"} vs-btn-xs" data-look-track="${i}" ${tracked ? "disabled" : ""}>${tracked ? "✓ Tracked" : "+ Track"}</button>
+                            </div>
+                            <div class="vs-metric-row vs-mt-4">
+                              <span class="vs-pill vs-pill-green">Med ${esc(medDisp)} views</span>
+                              ${c.maxViews ? `<span class="vs-pill vs-pill-blue">Peak ${esc(fmtNum(c.maxViews))}</span>` : ""}
+                              ${c.followers ? `<span class="vs-pill vs-pill-neutral">${esc(typeof c.followers === "number" ? fmtNum(c.followers) : c.followers)} followers</span>` : ""}
+                            </div>
+                            ${c.matchReason ? `<p class="vs-muted-sm vs-mt-4">${esc(sanitizeLabel(c.matchReason))}</p>` : ""}
+                            ${c.topVideoTitle ? `
+                              <div class="vs-muted-xs vs-mt-4">
+                                Top clip: ${c.topVideoUrl
+                                  ? `<a href="${esc(c.topVideoUrl)}" target="_blank" rel="noopener noreferrer" class="vs-link-sm">${esc(c.topVideoTitle)} ↗</a>`
+                                  : `<span>${esc(c.topVideoTitle)}</span>`}
+                              </div>
+                            ` : ""}
+                          </article>`;
+                      }).join("")
+                    : `<div class="vs-empty-inline vs-span-full">Select a tracked creator or type a @handle / niche above to uncover high-median-view lookalikes.</div>`}
+              </div>
+            ` : chanState.tab === "brands" ? `
+              <form id="vs-ch-brand-form" class="vs-stack-sm">
+                <div class="vs-inline-form">
+                  <input type="search" id="vs-ch-brand-q" value="${esc(chanState.brandQuery)}" placeholder="Enter any brand name (e.g. Gymshark, Notion, Higgsfield, Claude)…" />
+                  <select id="vs-ch-brand-plat" class="vs-select">
+                    <option value="all" ${chanState.brandPlatform === "all" ? "selected" : ""}>All Platforms</option>
+                    <option value="youtube" ${chanState.brandPlatform === "youtube" ? "selected" : ""}>YouTube</option>
+                    <option value="tiktok" ${chanState.brandPlatform === "tiktok" ? "selected" : ""}>TikTok</option>
+                    <option value="instagram" ${chanState.brandPlatform === "instagram" ? "selected" : ""}>Instagram</option>
+                  </select>
+                  <button type="submit" class="vs-btn vs-btn-primary" ${chanState.brandLoading ? "disabled" : ""}>${chanState.brandLoading ? "Running Forensic Scan…" : "Spy Brand Deals"}</button>
+                </div>
+                <div class="vs-muted-xs">Separates repeat rebooked sponsors, affiliate/discount deals, paid-boost anomalies, and genuine high-engagement organic fans.</div>
+              </form>
+
+              ${chanState.brandSummary ? `<div class="vs-info-banner"><span>🕵️</span><span>${esc(sanitizeLabel(chanState.brandSummary))}</span></div>` : ""}
+              ${chanState.brandNote ? `<div class="vs-muted-sm">${esc(chanState.brandNote)}</div>` : ""}
+
+              <div class="vs-stack-sm">
+                ${chanState.brandLoading
+                  ? `<div class="vs-empty-inline">Scanning creator mentions, UTM/promo codes, rebooking frequency, and engagement anomalies…</div>`
+                  : chanState.brandDeals.length
+                    ? chanState.brandDeals.map((d, i) => {
+                        const rawCreator = String(d.creator || d.handle || "").replace(/^@/, "");
+                        const h = rawCreator.toLowerCase();
+                        const tracked = trackedSet.has(h);
+                        const cls = d.classification || "Organic Mention";
+                        const engScore = d.realEngagementScore != null ? Number(d.realEngagementScore) : (d.engagementScore != null ? Number(d.engagementScore) : null);
+                        const engTone = engScore == null ? "vs-score-neutral" : engScore >= 70 ? "vs-score-high" : engScore >= 45 ? "vs-score-mid" : "vs-score-low";
+                        const conf = d.dealConfidence || d.confidence || "";
+                        const signals = Array.isArray(d.evidenceSignals) ? d.evidenceSignals : (Array.isArray(d.signals) ? d.signals : []);
+                        const receipts = Array.isArray(d.receipts) ? d.receipts : [];
+                        return `
+                          <article class="vs-disc-card vs-stack-sm">
+                            <div class="vs-row-between vs-wrap">
+                              <div class="vs-row-gap-xs vs-wrap">
+                                <strong>@${esc(rawCreator || "creator")}</strong>
+                                <span class="vs-plat-pill vs-plat-${esc((d.platform || "youtube").toLowerCase())}">${esc(platformLabel((d.platform || "youtube").toLowerCase()))}</span>
+                                <span class="vs-pill ${brandClassTone(cls)}">${esc(sanitizeLabel(cls))}</span>
+                              </div>
+                              <div class="vs-row-gap-xs">
+                                ${conf ? `<span class="vs-pill vs-pill-neutral">Confidence: ${esc(String(conf))}</span>` : ""}
+                                <button type="button" class="vs-btn ${tracked ? "vs-btn-ghost" : "vs-btn-primary"} vs-btn-xs" data-brand-track="${i}" ${tracked ? "disabled" : ""}>${tracked ? "✓ Tracked" : "+ Track"}</button>
+                              </div>
+                            </div>
+
+                            <div class="vs-brand-metrics-row">
+                              ${engScore != null ? `
+                                <div class="vs-brand-eng-box">
+                                  <div class="vs-row-between">
+                                    <span class="vs-eyebrow">Real Engagement Score</span>
+                                    <span class="vs-score-badge ${engTone}" style="padding:2px 9px;font-size:12px;">${Math.round(engScore)} / 100</span>
+                                  </div>
+                                  <div class="vs-bar-track vs-mt-6"><div class="vs-bar-fill" style="width:${Math.min(100, Math.max(4, Math.round(engScore)))}%"></div></div>
+                                </div>
+                              ` : ""}
+                              <div class="vs-metric-row">
+                                <span class="vs-pill vs-pill-neutral">${Number(d.postCount || receipts.length || 1)} post${Number(d.postCount || receipts.length || 1) === 1 ? "" : "s"}</span>
+                                <span class="vs-pill vs-pill-blue">${esc(fmtNum(d.totalViews || 0))} total views</span>
+                              </div>
+                            </div>
+
+                            ${signals.length ? `
+                              <div>
+                                <div class="vs-eyebrow vs-mb-6">Forensic Evidence Signals</div>
+                                <div class="vs-chip-row">
+                                  ${signals.map((s) => `<span class="vs-pill ${brandSignalTone(s)}">${esc(sanitizeLabel(s))}</span>`).join("")}
+                                </div>
+                              </div>
+                            ` : ""}
+
+                            ${receipts.length ? `
+                              <div>
+                                <div class="vs-eyebrow vs-mb-6">Proof Receipts (${receipts.length})</div>
+                                <div class="vs-stack-xs">
+                                  ${receipts.slice(0, 5).map((r) => `
+                                    <div class="vs-receipt-row">
+                                      ${r.url
+                                        ? `<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" class="vs-link-sm">${esc(r.title || r.url)} ↗</a>`
+                                        : `<span>${esc(r.title || "Receipt")}</span>`}
+                                      <span class="vs-muted-xs">${esc(platformLabel((r.platform || d.platform || "youtube").toLowerCase()))}${r.views ? ` · ${esc(fmtNum(r.views))} views` : ""}</span>
+                                    </div>
+                                  `).join("")}
+                                </div>
+                              </div>
+                            ` : ""}
+                          </article>`;
+                      }).join("")
+                    : `<div class="vs-empty-inline">Enter any competitor or partner brand name above to inspect who is actually getting paid, rebooked, or boosting content.</div>`}
+              </div>
             ` : `
               <form id="vs-ch-disc-form" class="vs-stack-sm">
                 <div class="vs-inline-form">
@@ -4011,6 +5144,51 @@
       b.disabled = true;
       b.textContent = "Syncing…";
       await trackCreatorInWorkspace(card, true);
+      renderChannels(container, true);
+    }));
+
+    container.querySelector("#vs-ch-look-seed")?.addEventListener("change", (e) => {
+      chanState.lookalikeSeed = e.target.value;
+      if (e.target.value) {
+        chanState.lookalikeCustom = "";
+        const customInp = container.querySelector("#vs-ch-look-custom");
+        if (customInp) customInp.value = "";
+      }
+    });
+    container.querySelector("#vs-ch-look-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      chanState.lookalikeSeed = container.querySelector("#vs-ch-look-seed")?.value || "";
+      chanState.lookalikeCustom = container.querySelector("#vs-ch-look-custom")?.value || "";
+      chanState.lookalikePlatform = container.querySelector("#vs-ch-look-plat")?.value || "all";
+      runLookalikeSearch(container);
+    });
+    container.querySelectorAll("[data-look-track]").forEach((b) => b.addEventListener("click", async () => {
+      const card = chanState.lookalikeResults[Number(b.getAttribute("data-look-track"))];
+      if (!card) return;
+      b.disabled = true;
+      b.textContent = "Syncing…";
+      await trackCreatorInWorkspace(card, true);
+      renderChannels(container, true);
+    }));
+
+    container.querySelector("#vs-ch-brand-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      chanState.brandQuery = container.querySelector("#vs-ch-brand-q")?.value || "";
+      chanState.brandPlatform = container.querySelector("#vs-ch-brand-plat")?.value || "all";
+      runBrandDealSpy(container);
+    });
+    container.querySelectorAll("[data-brand-track]").forEach((b) => b.addEventListener("click", async () => {
+      const deal = chanState.brandDeals[Number(b.getAttribute("data-brand-track"))];
+      if (!deal) return;
+      b.disabled = true;
+      b.textContent = "Syncing…";
+      const handle = String(deal.creator || deal.handle || "").replace(/^@/, "");
+      await trackCreatorInWorkspace({
+        handle,
+        name: handle,
+        platform: (deal.platform || "youtube").toLowerCase(),
+        url: deal.url || "",
+      }, true);
       renderChannels(container, true);
     }));
 
@@ -4381,7 +5559,7 @@
         el.innerHTML = conns.map((c) => `<span class="vs-pill vs-pill-green">✓ ${esc(c.toolkitName || c.toolkitSlug)}</span>`).join(" ");
       } else {
         el.textContent = res?.configured
-          ? "No completed OAuth connections yet — click Manage OAuth in Composio to authorize YouTube, Instagram, or vidIQ MCP."
+          ? "No completed OAuth connections yet — click Manage OAuth in Composio to authorize YouTube, Instagram, or connected analytics."
           : "Composio not configured yet.";
       }
     }).catch(() => {});
@@ -4403,6 +5581,730 @@
       } catch {}
       toast(`Disconnected ${s.handle}`);
       renderSocials(container);
+    }));
+  }
+
+  /* ───────────────────────────── 12. REEL ANALYZER (PRE-POST AUDIT) ──────── */
+
+  const analyzerState = {
+    wsId: null,
+    drafts: [],
+    loadingDrafts: false,
+    loadedOnce: false,
+    selectedDraftId: null,
+    selectedVersion: null,
+    mode: "upload", // "upload" | "report"
+    parentDraftId: "",
+    selectedFile: null,
+    selectedClipCode: "",
+    title: "",
+    scriptHint: "",
+    running: false,
+    progressText: "",
+    errorText: "",
+  };
+
+  function getCapturedWorkspaceClips() {
+    const all = [...getOwnedVideosList(), ...getWorkspaceRows()];
+    const map = new Map();
+    all.forEach((r) => {
+      if (r && r.hasClip && r.shortCode && !map.has(r.shortCode)) {
+        map.set(r.shortCode, r);
+      }
+    });
+    return Array.from(map.values());
+  }
+
+  function formatBytes(bytes) {
+    const b = Number(bytes || 0);
+    if (!b) return "0 B";
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+    if (b >= 1024) return Math.round(b / 1024) + " KB";
+    return b + " B";
+  }
+
+  async function loadAnalyzerDrafts(container) {
+    const ws = activeWorkspace();
+    analyzerState.wsId = ws.id;
+    analyzerState.loadingDrafts = true;
+    analyzerState.loadedOnce = true;
+    renderAnalyzer(container, true);
+    try {
+      const res = await apiGet(`/api/analyzer/drafts?workspace=${encodeURIComponent(ws.id)}`);
+      const list = Array.isArray(res?.drafts) ? res.drafts : [];
+      analyzerState.drafts = list;
+      if (analyzerState.selectedDraftId && !list.some((d) => d.draftId === analyzerState.selectedDraftId)) {
+        analyzerState.selectedDraftId = null;
+        analyzerState.selectedVersion = null;
+      }
+      if (!analyzerState.selectedDraftId && list.length && analyzerState.mode !== "upload") {
+        analyzerState.selectedDraftId = list[0].draftId;
+      }
+    } catch {
+      analyzerState.drafts = [];
+    } finally {
+      analyzerState.loadingDrafts = false;
+      renderAnalyzer(container, true);
+    }
+  }
+
+  function computeDeltaSummary(curVer, prevVer) {
+    const a = curVer?.analysis;
+    if (!a) return null;
+    if (a.versionDelta && typeof a.versionDelta === "object") return a.versionDelta;
+    const p = prevVer?.analysis;
+    if (!p) return null;
+    const delta = {
+      fromVersion: prevVer.version || 1,
+      toVersion: curVer.version || 2,
+      overallDelta: Number(a.overallScore || 0) - Number(p.overallScore || 0),
+      scoresDelta: {},
+    };
+    ["hook", "pacing", "audio", "visuals", "cta"].forEach((k) => {
+      if (a.scores?.[k] != null && p.scores?.[k] != null) {
+        delta.scoresDelta[k] = Number(a.scores[k]) - Number(p.scores[k]);
+      }
+    });
+    return delta;
+  }
+
+  function renderAnalyzer(container, skipFetch) {
+    setBreadcrumb([{ label: "Reel Analyzer", route: "analyzer" }]);
+    const ws = activeWorkspace();
+    if (!skipFetch && (analyzerState.wsId !== ws.id || !analyzerState.loadedOnce)) {
+      analyzerState.selectedDraftId = null;
+      analyzerState.selectedVersion = null;
+      analyzerState.parentDraftId = "";
+      analyzerState.mode = "upload";
+      loadAnalyzerDrafts(container);
+      return;
+    }
+
+    const drafts = analyzerState.drafts || [];
+    const clips = getCapturedWorkspaceClips();
+    const activeDraft = drafts.find((d) => d.draftId === analyzerState.selectedDraftId) || null;
+    const versions = Array.isArray(activeDraft?.versions) ? activeDraft.versions : [];
+    const activeVersionObj = activeDraft
+      ? (versions.find((v) => Number(v.version) === Number(analyzerState.selectedVersion)) || versions[versions.length - 1] || null)
+      : null;
+    const activeVerIdx = activeVersionObj ? versions.indexOf(activeVersionObj) : -1;
+    const prevVersionObj = activeVerIdx > 0 ? versions[activeVerIdx - 1] : null;
+    const parentDraft = analyzerState.parentDraftId
+      ? drafts.find((d) => d.draftId === analyzerState.parentDraftId)
+      : null;
+
+    const showReport = analyzerState.mode === "report" && activeDraft && activeVersionObj;
+    const analysis = showReport ? (activeVersionObj.analysis || null) : null;
+
+    const renderScoreReport = () => {
+      if (!analysis) {
+        return `
+          <section class="vs-card-box vs-stack-md">
+            <div class="vs-row-between vs-wrap">
+              <div>
+                <div class="vs-eyebrow">Draft v${esc(String(activeVersionObj.version || 1))} · Uploaded</div>
+                <h2 class="vs-h2 vs-mt-4">${esc(activeDraft.title || "Untitled Draft")}</h2>
+              </div>
+              <button type="button" class="vs-btn vs-btn-primary" id="vs-az-run-existing" ${analyzerState.running ? "disabled" : ""}>
+                ${analyzerState.running ? "⏳ Running Analysis…" : "⚡ Analyze Draft Second-by-Second"}
+              </button>
+            </div>
+            ${activeVersionObj.videoUrl ? `
+              <div class="vs-az-video-wrap">
+                <video controls playsinline preload="metadata" src="${esc(activeVersionObj.videoUrl)}"></video>
+              </div>
+            ` : ""}
+            ${analyzerState.progressText ? `<div class="vs-card-box vs-tint-butter"><strong>${esc(analyzerState.progressText)}</strong></div>` : ""}
+            ${analyzerState.errorText ? `<div class="vs-err">${esc(analyzerState.errorText)}</div>` : ""}
+          </section>`;
+      }
+
+      const overall = Number(analysis.overallScore || 0);
+      const overallTone = overall >= 78 ? "vs-score-high" : overall >= 58 ? "vs-score-mid" : "vs-score-low";
+      const scores = analysis.scores || {};
+      const partMeters = [
+        ["Hook", Number(scores.hook ?? 0)],
+        ["Pacing", Number(scores.pacing ?? 0)],
+        ["Audio", Number(scores.audio ?? 0)],
+        ["Visuals", Number(scores.visuals ?? 0)],
+        ["CTA", Number(scores.cta ?? 0)],
+      ];
+      const timeline = Array.isArray(analysis.timeline) ? analysis.timeline : [];
+      const energyDips = Array.isArray(analysis.energyDips) ? analysis.energyDips : [];
+      const fixes = Array.isArray(analysis.fixesBeforePosting) ? analysis.fixesBeforePosting : [];
+      const rewrittenHooks = Array.isArray(analysis.rewrittenHooks) ? analysis.rewrittenHooks : [];
+      const rewrittenCtas = Array.isArray(analysis.rewrittenCtas) ? analysis.rewrittenCtas : [];
+      const onScreen = Array.isArray(analysis.onScreenTextDetected) ? analysis.onScreenTextDetected : [];
+      const predRange = analysis.predictedViewsRange || null;
+      const delta = computeDeltaSummary(activeVersionObj, prevVersionObj);
+      const overallDeltaVal = delta
+        ? Number(delta.overallDelta ?? delta.overall ?? delta.delta ?? 0)
+        : null;
+
+      return `
+        <div class="vs-stack-md">
+          <section class="vs-card-box vs-stack-md">
+            <div class="vs-row-between vs-wrap">
+              <div class="vs-row-gap vs-wrap">
+                <span class="vs-score-badge ${overallTone}" style="font-size:20px;padding:8px 16px;">${overall} / 100</span>
+                <div>
+                  <div class="vs-row-gap-xs vs-wrap">
+                    <h2 class="vs-h2">${esc(activeDraft.title || "Untitled Draft")}</h2>
+                    <span class="vs-pill vs-pill-neutral">v${esc(String(activeVersionObj.version || 1))}</span>
+                  </div>
+                  <div class="vs-muted-xs vs-mt-4">Analyzed ${esc(relDate(activeVersionObj.createdAt))}</div>
+                </div>
+              </div>
+              <div class="vs-row-gap-xs vs-wrap">
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-az-upload-v2">↑ Upload Draft v${versions.length + 1} to Compare</button>
+                <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-az-save-pred" ${predRange ? "" : "title='Saves score and forecast to Reports tracker'"}>★ Save Prediction to Tracker</button>
+              </div>
+            </div>
+
+            ${versions.length > 1 ? `
+              <div class="vs-row-gap-xs vs-wrap">
+                <span class="vs-eyebrow">Versions:</span>
+                ${versions.map((v) => `
+                  <button type="button" class="vs-filter-chip ${Number(v.version) === Number(activeVersionObj.version) ? "active" : ""}" data-az-ver="${esc(String(v.version))}">
+                    v${esc(String(v.version))}${v.analysis?.overallScore != null ? ` · ${v.analysis.overallScore}/100` : ""}
+                  </button>
+                `).join("")}
+              </div>
+            ` : ""}
+
+            ${delta && overallDeltaVal != null ? `
+              <div class="vs-delta-banner ${overallDeltaVal >= 0 ? "is-up" : "is-down"}">
+                <div class="vs-row-between vs-wrap">
+                  <div class="vs-row-gap">
+                    <strong>v${esc(String(delta.fromVersion || Math.max(1, (activeVersionObj.version || 2) - 1)))} → v${esc(String(delta.toVersion || activeVersionObj.version || 2))} Score Delta</strong>
+                    <span class="vs-pill ${overallDeltaVal >= 0 ? "vs-pill-green" : "vs-pill-amber"}">${overallDeltaVal >= 0 ? "+" : ""}${overallDeltaVal} pts overall</span>
+                  </div>
+                  <div class="vs-chip-row">
+                    ${Object.entries(delta.scoresDelta || delta.parts || {}).map(([k, val]) => {
+                      const n = Number(val || 0);
+                      return `<span class="vs-pill ${n > 0 ? "vs-pill-green" : n < 0 ? "vs-pill-amber" : "vs-pill-neutral"}">${esc(k.charAt(0).toUpperCase() + k.slice(1))} ${n >= 0 ? "+" : ""}${n}</span>`;
+                    }).join("")}
+                  </div>
+                </div>
+                ${delta.summary ? `<div class="vs-muted-sm vs-mt-6">${esc(sanitizeLabel(delta.summary))}</div>` : ""}
+              </div>
+            ` : ""}
+
+            <div class="vs-az-meters-grid">
+              ${partMeters.map(([label, val]) => {
+                const clamped = Math.min(100, Math.max(0, Math.round(val)));
+                const fillTone = clamped >= 78 ? "var(--green,#15803d)" : clamped >= 58 ? "var(--gold,#ffc71d)" : "var(--amber,#b45309)";
+                return `
+                  <div class="vs-az-meter">
+                    <div class="vs-row-between">
+                      <span class="vs-eyebrow">${esc(label)}</span>
+                      <strong class="vs-mono-chip">${clamped}</strong>
+                    </div>
+                    <div class="vs-bar-track vs-mt-6">
+                      <div class="vs-bar-fill" style="width:${Math.max(4, clamped)}%;background:${fillTone}"></div>
+                    </div>
+                  </div>`;
+              }).join("")}
+            </div>
+
+            ${analysis.summary ? `
+              <div class="vs-summary-card">
+                <div class="vs-eyebrow">Pre-Post Verdict</div>
+                <p>${esc(sanitizeLabel(analysis.summary))}</p>
+              </div>
+            ` : ""}
+
+            ${predRange ? `
+              <div class="vs-subcard vs-row-between vs-wrap">
+                <div>
+                  <div class="vs-eyebrow">Predicted Views Range</div>
+                  <div class="vs-val-lg">${esc(fmtNum(predRange.low || 0))} – ${esc(fmtNum(predRange.high || 0))} views</div>
+                  ${predRange.rationale ? `<div class="vs-muted-sm vs-mt-4">${esc(sanitizeLabel(predRange.rationale))}</div>` : ""}
+                </div>
+                ${predRange.confidence ? `<span class="vs-pill vs-pill-blue">${esc(String(predRange.confidence))} confidence</span>` : ""}
+              </div>
+            ` : ""}
+
+            ${activeVersionObj.videoUrl ? `
+              <details class="vs-subcard">
+                <summary class="vs-summary-toggle"><strong>▶ Preview Draft Cut (v${esc(String(activeVersionObj.version || 1))})</strong></summary>
+                <div class="vs-az-video-wrap vs-mt-10">
+                  <video controls playsinline preload="metadata" src="${esc(activeVersionObj.videoUrl)}"></video>
+                </div>
+              </details>
+            ` : ""}
+          </section>
+
+          <section class="vs-card-box vs-stack-md">
+            <div class="vs-row-between vs-wrap">
+              <div>
+                <div class="vs-eyebrow">Second-by-Second Audit</div>
+                <h3 class="vs-h2 vs-mt-4">Keyframe Timeline &amp; Retention Beats</h3>
+              </div>
+              <span class="vs-muted-sm">${timeline.length} keyframe checkpoint${timeline.length === 1 ? "" : "s"}</span>
+            </div>
+
+            ${timeline.length ? `
+              <div class="vs-timeline-strip">
+                ${timeline.map((t, i) => {
+                  const stLow = String(t.status || "Watch").toLowerCase();
+                  const stPill = stLow.includes("strong") || stLow.includes("high") || stLow.includes("good")
+                    ? "vs-pill-green"
+                    : stLow.includes("dip") || stLow.includes("drop") || stLow.includes("weak")
+                      ? "vs-pill-amber"
+                      : "vs-pill-blue";
+                  return `
+                    <article class="vs-tl-card">
+                      <div class="vs-kf-img-wrap">
+                        ${t.frameUrl
+                          ? `<img src="${esc(t.frameUrl)}" alt="Keyframe ${esc(t.timeLabel || fmtDur(t.sec || i))}" loading="lazy" />`
+                          : `<div class="vs-kf-placeholder">${esc(t.timeLabel || fmtDur(t.sec || 0))}</div>`}
+                        <span class="vs-kf-time">${esc(t.timeLabel || fmtDur(t.sec || 0))}</span>
+                        ${t.score != null ? `<span class="vs-kf-score">${Math.round(Number(t.score))}</span>` : ""}
+                      </div>
+                      <div class="vs-tl-body">
+                        <span class="vs-pill ${stPill}">${esc(t.status || "Watch")}</span>
+                        <p class="vs-muted-sm vs-mt-6">${esc(sanitizeLabel(t.note || ""))}</p>
+                      </div>
+                    </article>`;
+                }).join("")}
+              </div>
+            ` : `<div class="vs-empty-inline">No keyframe timeline returned for this draft cut.</div>`}
+
+            <div class="vs-subcard">
+              <div class="vs-row-between vs-wrap">
+                <div class="vs-eyebrow">Detected Audio Energy Dips (Dead Air / Silence)</div>
+                <span class="vs-pill ${energyDips.length ? "vs-pill-amber" : "vs-pill-green"}">${energyDips.length ? `${energyDips.length} dip${energyDips.length === 1 ? "" : "s"} flagged` : "Clean audio energy"}</span>
+              </div>
+              ${energyDips.length ? `
+                <div class="vs-chip-row vs-mt-8">
+                  ${energyDips.map((d) => {
+                    const start = typeof d.start === "number" ? fmtDur(d.start) : (d.start || "0:00");
+                    const end = typeof d.end === "number" ? fmtDur(d.end) : (d.end || "—");
+                    const dur = d.duration != null ? `${Number(d.duration).toFixed(1)}s` : "";
+                    return `<span class="vs-pill vs-pill-amber">🔇 ${esc(start)} – ${esc(end)}${dur ? ` (${esc(dur)})` : ""}</span>`;
+                  }).join("")}
+                </div>
+              ` : `<div class="vs-muted-sm vs-mt-6">No prolonged silent pauses or energy drops detected in the audio track.</div>`}
+            </div>
+          </section>
+
+          <section class="vs-card-box vs-stack-md">
+            <div>
+              <div class="vs-eyebrow">Actionable Edit List</div>
+              <h3 class="vs-h2 vs-mt-4">Fix Before Posting</h3>
+            </div>
+            ${fixes.length ? `
+              <div class="vs-stack-sm">
+                ${fixes.map((fx, i) => {
+                  const pr = String(fx.priority || `P${i + 1}`);
+                  const prTone = /high|p1|1|critical/i.test(pr) ? "vs-pill-amber" : "vs-pill-yellow";
+                  return `
+                    <article class="vs-fix-card">
+                      <div class="vs-row-between vs-wrap">
+                        <div class="vs-row-gap-xs">
+                          <span class="vs-move-num">#${i + 1}</span>
+                          <span class="vs-pill ${prTone}">${esc(pr)}</span>
+                          ${fx.timestamp ? `<span class="vs-mono-chip">@ ${esc(fx.timestamp)}</span>` : ""}
+                        </div>
+                      </div>
+                      <div class="vs-mt-8"><strong>Issue:</strong> ${esc(sanitizeLabel(fx.issue || ""))}</div>
+                      <div class="vs-mt-4 vs-muted-body"><strong>Fix:</strong> ${esc(sanitizeLabel(fx.fix || ""))}</div>
+                    </article>`;
+                }).join("")}
+              </div>
+            ` : `<div class="vs-empty-inline">No blocking edits flagged — this draft is ready to publish!</div>`}
+          </section>
+
+          <div class="vs-split-2">
+            <section class="vs-card-box vs-stack-sm">
+              <div class="vs-eyebrow">Rewritten Hooks (1-Click Copy)</div>
+              ${rewrittenHooks.length ? rewrittenHooks.map((hk, i) => `
+                <div class="vs-rewrite-row">
+                  <span>${esc(sanitizeLabel(typeof hk === "string" ? hk : (hk.text || hk.hook || "")))}</span>
+                  <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-az-copy-hook="${i}">Copy</button>
+                </div>
+              `).join("") : `<div class="vs-muted-sm">No alternative hooks generated.</div>`}
+            </section>
+
+            <section class="vs-card-box vs-stack-sm">
+              <div class="vs-eyebrow">Rewritten CTAs (1-Click Copy)</div>
+              ${rewrittenCtas.length ? rewrittenCtas.map((cta, i) => `
+                <div class="vs-rewrite-row">
+                  <span>${esc(sanitizeLabel(typeof cta === "string" ? cta : (cta.text || cta.cta || "")))}</span>
+                  <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-az-copy-cta="${i}">Copy</button>
+                </div>
+              `).join("") : `<div class="vs-muted-sm">No alternative CTAs generated.</div>`}
+            </section>
+          </div>
+
+          ${onScreen.length ? `
+            <section class="vs-card-box vs-stack-sm">
+              <div class="vs-eyebrow">Detected On-Screen Text</div>
+              <div class="vs-chip-row">
+                ${onScreen.map((txt) => `<span class="vs-tag-pill">${esc(sanitizeLabel(txt))}</span>`).join("")}
+              </div>
+            </section>
+          ` : ""}
+        </div>`;
+    };
+
+    const renderUploadCard = () => `
+      <section class="vs-card-box vs-stack-md">
+        <div class="vs-row-between vs-wrap">
+          <div>
+            <div class="vs-eyebrow">${parentDraft ? `Compare New Version · ${esc(parentDraft.title || "Draft")}` : "Pre-Post Draft Audit"}</div>
+            <h2 class="vs-h2 vs-mt-4">${parentDraft ? `Upload Draft v${(parentDraft.versions?.length || 1) + 1} to Compare` : "Audit an Unposted Cut Before Publishing"}</h2>
+            <p class="vs-muted-sm vs-mt-4">Drop any <code>.mp4</code>, <code>.mov</code>, or <code>.webm</code> draft (up to 150 MB) for second-by-second keyframe scoring, audio dip detection, and fix-before-posting priorities.</p>
+          </div>
+          ${parentDraft ? `<button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-az-cancel-v2">← Back to v${parentDraft.versions?.length || 1} Report</button>` : ""}
+        </div>
+
+        <form id="vs-az-upload-form" class="vs-form">
+          <div class="vs-dropzone ${analyzerState.selectedFile ? "has-file" : ""}" id="vs-az-dropzone" tabindex="0" role="button" aria-label="Choose or drop video draft">
+            <input type="file" id="vs-az-file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" hidden />
+            ${analyzerState.selectedFile ? `
+              <div class="vs-stack-xs" style="align-items:center;">
+                <span class="vs-pill vs-pill-green">✓ Draft Video Ready</span>
+                <strong>${esc(analyzerState.selectedFile.name)}</strong>
+                <span class="vs-muted-xs">${esc(formatBytes(analyzerState.selectedFile.size))} · Click to replace</span>
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-mt-4" id="vs-az-clear-file">Remove File</button>
+              </div>
+            ` : `
+              <div class="vs-stack-xs" style="align-items:center;">
+                <div style="font-size:26px;">🎬</div>
+                <strong>Drag &amp; drop your unposted <code>.mp4</code>, <code>.mov</code>, or <code>.webm</code> cut here</strong>
+                <span class="vs-muted-sm">or click to browse from your computer (up to 150 MB)</span>
+              </div>
+            `}
+          </div>
+
+          <div class="vs-az-or-divider"><span>OR audit an already-captured local clip from ${esc(ws.name)}</span></div>
+
+          <label class="vs-field">
+            <span>Captured Workspace Clip (optional alternative to file upload)</span>
+            <select id="vs-az-clip-select" class="vs-select">
+              <option value="">— None (use uploaded draft file above) —</option>
+              ${clips.map((c) => `
+                <option value="${esc(c.shortCode)}" ${analyzerState.selectedClipCode === c.shortCode ? "selected" : ""}>
+                  @${esc(c.creator_username)} · ${esc(fmtNum(c.plays))} views · ${esc((c.hook || c.caption || c.shortCode).slice(0, 62))}
+                </option>
+              `).join("")}
+            </select>
+          </label>
+
+          <div class="vs-form-row-2">
+            <label class="vs-field">
+              <span>Draft Title</span>
+              <input type="text" id="vs-az-title" value="${esc(analyzerState.title)}" placeholder="e.g. Hook v1 — Why AI Agents Beat Zapier" />
+            </label>
+            <label class="vs-field">
+              <span>Script / Goal Hint (optional)</span>
+              <input type="text" id="vs-az-hint" value="${esc(analyzerState.scriptHint)}" placeholder="e.g. Goal: drive comment keyword 'AUDIT' from agency owners" />
+            </label>
+          </div>
+
+          ${analyzerState.running ? `
+            <div class="vs-card-box vs-tint-butter">
+              <strong>⏳ ${esc(analyzerState.progressText || "Extracting keyframes, detecting audio dips & running multimodal vision…")}</strong>
+              <div class="vs-muted-sm vs-mt-4">This stays 100% private in your local workspace. Please keep this tab open while frames and audio are scored.</div>
+            </div>
+          ` : ""}
+
+          ${analyzerState.errorText ? `<div class="vs-err">${esc(analyzerState.errorText)}</div>` : ""}
+
+          <div class="vs-row-end">
+            <button type="submit" class="vs-btn vs-btn-primary" id="vs-az-submit" ${analyzerState.running ? "disabled" : ""}>
+              ${analyzerState.running ? "⏳ Analyzing Draft…" : "⚡ Analyze Draft Second-by-Second"}
+            </button>
+          </div>
+        </form>
+      </section>`;
+
+    container.innerHTML = `
+      <div class="vs-page">
+        <header class="vs-page-head">
+          <div>
+            <h1 class="vs-h1">Reel Analyzer</h1>
+            <p class="vs-sub">Audit unposted draft cuts before publishing — score Hook, Pacing, Audio, Visuals &amp; CTA, catch dead-air dips, and compare v1 → v2.</p>
+          </div>
+          <div class="vs-head-controls">
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-az-refresh">↻ Refresh Drafts</button>
+            <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-az-new-top">+ New Draft Upload</button>
+          </div>
+        </header>
+
+        <div class="vs-analyzer-layout">
+          <aside class="vs-analyzer-rail">
+            <button type="button" class="vs-btn vs-btn-primary vs-btn-full" id="vs-az-new-rail">+ New Draft Upload</button>
+            <div class="vs-row-between vs-mt-12">
+              <span class="vs-eyebrow">Saved Drafts</span>
+              <span class="vs-pill vs-pill-neutral">${drafts.length}</span>
+            </div>
+            <div class="vs-stack-xs vs-mt-8">
+              ${analyzerState.loadingDrafts
+                ? `<div class="vs-muted-sm">Loading saved drafts…</div>`
+                : drafts.length
+                  ? drafts.map((d) => {
+                      const vers = Array.isArray(d.versions) ? d.versions : [];
+                      const latest = vers[vers.length - 1] || {};
+                      const sc = latest.analysis?.overallScore;
+                      const isSel = analyzerState.mode === "report" && analyzerState.selectedDraftId === d.draftId;
+                      return `
+                        <button type="button" class="vs-draft-item ${isSel ? "active" : ""}" data-az-draft="${esc(d.draftId)}">
+                          <div class="vs-row-between">
+                            <strong class="vs-draft-title">${esc(d.title || "Untitled Draft")}</strong>
+                            ${sc != null ? `<span class="vs-mono-chip">${sc}</span>` : ""}
+                          </div>
+                          <div class="vs-muted-xs vs-mt-4">
+                            v${vers.length || 1} · ${esc(relDate(latest.createdAt || d.createdAt))}
+                          </div>
+                        </button>`;
+                    }).join("")
+                  : `<div class="vs-empty-inline">No draft cuts audited in ${esc(ws.name)} yet.</div>`}
+            </div>
+          </aside>
+
+          <main class="vs-analyzer-main">
+            ${showReport ? renderScoreReport() : renderUploadCard()}
+          </main>
+        </div>
+      </div>`;
+
+    const startNewUpload = (pDraftId, presetTitle) => {
+      analyzerState.mode = "upload";
+      analyzerState.parentDraftId = pDraftId || "";
+      analyzerState.selectedFile = null;
+      analyzerState.selectedClipCode = "";
+      analyzerState.title = presetTitle || "";
+      analyzerState.errorText = "";
+      renderAnalyzer(container, true);
+    };
+
+    container.querySelector("#vs-az-refresh")?.addEventListener("click", () => loadAnalyzerDrafts(container));
+    container.querySelector("#vs-az-new-top")?.addEventListener("click", () => startNewUpload("", ""));
+    container.querySelector("#vs-az-new-rail")?.addEventListener("click", () => startNewUpload("", ""));
+    container.querySelector("#vs-az-cancel-v2")?.addEventListener("click", () => {
+      analyzerState.parentDraftId = "";
+      analyzerState.mode = "report";
+      renderAnalyzer(container, true);
+    });
+
+    container.querySelectorAll("[data-az-draft]").forEach((btn) => btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-az-draft");
+      const found = drafts.find((d) => d.draftId === id);
+      const vers = found?.versions || [];
+      analyzerState.selectedDraftId = id;
+      analyzerState.selectedVersion = vers.length ? vers[vers.length - 1].version : 1;
+      analyzerState.parentDraftId = "";
+      analyzerState.mode = "report";
+      analyzerState.errorText = "";
+      renderAnalyzer(container, true);
+    }));
+
+    container.querySelectorAll("[data-az-ver]").forEach((btn) => btn.addEventListener("click", () => {
+      analyzerState.selectedVersion = Number(btn.getAttribute("data-az-ver"));
+      renderAnalyzer(container, true);
+    }));
+
+    const dz = container.querySelector("#vs-az-dropzone");
+    const fileInput = container.querySelector("#vs-az-file");
+    const applyFile = (file) => {
+      if (!file) return;
+      if (file.size > 150 * 1024 * 1024) {
+        toast("Draft exceeds 150 MB limit — compress slightly and retry", "error");
+        return;
+      }
+      analyzerState.selectedFile = file;
+      analyzerState.selectedClipCode = "";
+      if (!analyzerState.title.trim()) {
+        analyzerState.title = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ");
+      }
+      analyzerState.errorText = "";
+      renderAnalyzer(container, true);
+    };
+
+    if (dz && fileInput) {
+      dz.addEventListener("click", (e) => {
+        if (e.target.closest("#vs-az-clear-file")) return;
+        fileInput.click();
+      });
+      dz.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          fileInput.click();
+        }
+      });
+      dz.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        dz.classList.add("is-dragover");
+      });
+      dz.addEventListener("dragleave", () => dz.classList.remove("is-dragover"));
+      dz.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dz.classList.remove("is-dragover");
+        const f = e.dataTransfer?.files?.[0];
+        if (f) applyFile(f);
+      });
+      fileInput.addEventListener("change", (e) => {
+        const f = e.target.files?.[0];
+        if (f) applyFile(f);
+      });
+    }
+
+    container.querySelector("#vs-az-clear-file")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      analyzerState.selectedFile = null;
+      renderAnalyzer(container, true);
+    });
+
+    container.querySelector("#vs-az-clip-select")?.addEventListener("change", (e) => {
+      analyzerState.selectedClipCode = e.target.value;
+      if (e.target.value) {
+        analyzerState.selectedFile = null;
+        const cl = clips.find((c) => c.shortCode === e.target.value);
+        if (cl && !analyzerState.title.trim()) {
+          analyzerState.title = (cl.hook || cl.caption || cl.shortCode).slice(0, 70);
+        }
+      }
+      renderAnalyzer(container, true);
+    });
+
+    container.querySelector("#vs-az-title")?.addEventListener("input", (e) => { analyzerState.title = e.target.value; });
+    container.querySelector("#vs-az-hint")?.addEventListener("input", (e) => { analyzerState.scriptHint = e.target.value; });
+
+    const runAnalysisForDraft = async (draftId, title, scriptHint) => {
+      analyzerState.running = true;
+      analyzerState.progressText = "Extracting keyframes, detecting audio dips & running multimodal vision…";
+      analyzerState.errorText = "";
+      renderAnalyzer(container, true);
+      try {
+        const runRes = await apiPost("/api/analyzer/run", {
+          draftId,
+          workspaceId: ws.id,
+          title,
+          scriptHint,
+        });
+        if (!runRes || (!runRes.ok && !runRes.analysis)) {
+          throw new Error(runRes?.message || "Draft analysis failed");
+        }
+        toast(`Draft analyzed: ${runRes.analysis?.overallScore ?? "—"}/100`, "success");
+        const listRes = await apiGet(`/api/analyzer/drafts?workspace=${encodeURIComponent(ws.id)}`).catch(() => null);
+        if (listRes && Array.isArray(listRes.drafts)) {
+          analyzerState.drafts = listRes.drafts;
+        }
+        analyzerState.selectedDraftId = runRes.draftId || draftId;
+        analyzerState.selectedVersion = runRes.version || 1;
+        analyzerState.parentDraftId = "";
+        analyzerState.selectedFile = null;
+        analyzerState.selectedClipCode = "";
+        analyzerState.mode = "report";
+      } catch (err) {
+        analyzerState.errorText = err.message || "Draft analysis failed — confirm local server is running";
+        toast(analyzerState.errorText, "error");
+      } finally {
+        analyzerState.running = false;
+        analyzerState.progressText = "";
+        renderAnalyzer(container, true);
+      }
+    };
+
+    container.querySelector("#vs-az-upload-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const title = (container.querySelector("#vs-az-title")?.value || analyzerState.title || "").trim() || "Untitled Draft";
+      const scriptHint = (container.querySelector("#vs-az-hint")?.value || analyzerState.scriptHint || "").trim();
+      analyzerState.title = title;
+      analyzerState.scriptHint = scriptHint;
+
+      if (!analyzerState.selectedFile && !analyzerState.selectedClipCode) {
+        analyzerState.errorText = "Select an unposted .mp4/.mov/.webm draft file or pick a captured workspace clip first.";
+        renderAnalyzer(container, true);
+        return;
+      }
+
+      analyzerState.running = true;
+      analyzerState.progressText = "Uploading draft cut…";
+      analyzerState.errorText = "";
+      renderAnalyzer(container, true);
+
+      try {
+        let upRes;
+        if (analyzerState.selectedFile) {
+          const qs = new URLSearchParams({
+            workspace: ws.id,
+            filename: analyzerState.selectedFile.name || "draft.mp4",
+          });
+          if (analyzerState.parentDraftId) qs.set("parentDraftId", analyzerState.parentDraftId);
+          const resp = await fetch(`/api/analyzer/upload?${qs.toString()}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream", Accept: "application/json" },
+            body: analyzerState.selectedFile,
+          });
+          upRes = await resp.json().catch(() => ({}));
+          if (!resp.ok || (!upRes.ok && !upRes.draftId)) {
+            throw new Error(upRes.message || upRes.error || `Upload failed (${resp.status})`);
+          }
+        } else {
+          upRes = await apiPost("/api/analyzer/upload", {
+            shortCode: analyzerState.selectedClipCode,
+            workspaceId: ws.id,
+            parentDraftId: analyzerState.parentDraftId || undefined,
+          });
+          if (!upRes || (!upRes.ok && !upRes.draftId)) {
+            throw new Error(upRes?.message || "Clip registration failed");
+          }
+        }
+        await runAnalysisForDraft(upRes.draftId, title, scriptHint);
+      } catch (err) {
+        analyzerState.running = false;
+        analyzerState.progressText = "";
+        analyzerState.errorText = err.message || "Draft upload failed";
+        toast(analyzerState.errorText, "error");
+        renderAnalyzer(container, true);
+      }
+    });
+
+    container.querySelector("#vs-az-run-existing")?.addEventListener("click", () => {
+      if (!activeDraft) return;
+      runAnalysisForDraft(activeDraft.draftId, activeDraft.title || "Untitled Draft", analyzerState.scriptHint || "");
+    });
+
+    container.querySelector("#vs-az-upload-v2")?.addEventListener("click", () => {
+      if (!activeDraft) return;
+      startNewUpload(activeDraft.draftId, activeDraft.title || "");
+    });
+
+    container.querySelector("#vs-az-save-pred")?.addEventListener("click", () => {
+      if (!activeDraft || !analysis) return;
+      const pr = analysis.predictedViewsRange || {};
+      const cur = getStudioState();
+      const entry = {
+        id: "pred_" + Date.now(),
+        draftId: activeDraft.draftId,
+        version: activeVersionObj.version || 1,
+        title: `${activeDraft.title || "Untitled Draft"} (v${activeVersionObj.version || 1})`,
+        low: Number(pr.low || 0),
+        high: Number(pr.high || 0),
+        confidence: pr.confidence || "Medium",
+        rationale: pr.rationale || analysis.summary || "",
+        score: Number(analysis.overallScore ?? 0),
+        source: "Reel Analyzer",
+        createdAt: new Date().toISOString(),
+        matchedShortCode: "",
+        actualViews: null,
+      };
+      updateStudioState({ predictions: [entry, ...cur.predictions] });
+      toast("Saved prediction to Reports → Account Audit & Predictions", "success");
+    });
+
+    container.querySelectorAll("[data-az-copy-hook]").forEach((btn) => btn.addEventListener("click", () => {
+      const hk = (analysis?.rewrittenHooks || [])[Number(btn.getAttribute("data-az-copy-hook"))];
+      if (hk) copyText(typeof hk === "string" ? hk : (hk.text || hk.hook || ""), "Rewritten hook copied");
+    }));
+
+    container.querySelectorAll("[data-az-copy-cta]").forEach((btn) => btn.addEventListener("click", () => {
+      const cta = (analysis?.rewrittenCtas || [])[Number(btn.getAttribute("data-az-copy-cta"))];
+      if (cta) copyText(typeof cta === "string" ? cta : (cta.text || cta.cta || ""), "Rewritten CTA copied");
     }));
   }
 
@@ -4687,10 +6589,63 @@
       .vs-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
       .vs-fallback-toast { position: fixed; bottom: 20px; right: 20px; z-index: 1500; background: #18181b; color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 700; box-shadow: 0 10px 30px rgba(0,0,0,0.2); }
 
+      /* Strategy Upgrades: Reel Analyzer, Visual Vision, Account Audit, Radar, Forensic Spy */
+      .vs-tint-amber { background: var(--amber-soft, rgba(180,83,9,0.11)); border-color: rgba(180,83,9,0.3); }
+      .vs-kf-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+      .vs-kf-card { margin: 0; border-radius: 12px; overflow: hidden; border: 1px solid var(--border, #e7e5df); background: #141416; }
+      .vs-kf-img-wrap { position: relative; aspect-ratio: 9 / 14; background: #18181b; overflow: hidden; }
+      .vs-kf-img-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .vs-kf-placeholder { width: 100%; height: 100%; display: grid; place-items: center; color: #a1a1aa; font-family: var(--font-mono, monospace); font-size: 13px; }
+      .vs-kf-time { position: absolute; bottom: 6px; left: 6px; background: rgba(18,18,22,0.84); color: #fff; font-family: var(--font-mono, monospace); font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; }
+      .vs-kf-score { position: absolute; top: 6px; right: 6px; background: var(--gold, #ffc71d); color: #18181b; font-family: var(--font-mono, monospace); font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 999px; }
+
+      .vs-analyzer-layout { display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 18px; align-items: start; }
+      .vs-analyzer-rail { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 16px; padding: 16px; position: sticky; top: 18px; }
+      .vs-analyzer-main { min-width: 0; }
+      .vs-draft-item { text-align: left; width: 100%; padding: 11px 12px; border-radius: 12px; border: 1px solid var(--border, #e7e5df); background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); cursor: pointer; transition: all 0.14s ease; }
+      .vs-draft-item:hover { border-color: var(--border-strong, #d4d1c7); }
+      .vs-draft-item.active { background: var(--gold-soft, rgba(255,199,29,0.2)); border-color: var(--gold-border, #eab308); }
+      .vs-draft-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 175px; }
+      .vs-dropzone { border: 2px dashed var(--border-strong, #d4d1c7); border-radius: 16px; padding: 30px 20px; text-align: center; background: var(--surface-2, #f2f0ea); cursor: pointer; transition: all 0.15s ease; }
+      .vs-dropzone:hover, .vs-dropzone.is-dragover { border-color: var(--gold, #ffc71d); background: var(--gold-soft, rgba(255,199,29,0.14)); }
+      .vs-dropzone.has-file { border-style: solid; border-color: var(--tier-a-border, rgba(21,128,61,0.45)); background: var(--green-soft, rgba(21,128,61,0.08)); }
+      .vs-az-or-divider { display: flex; align-items: center; gap: 10px; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted, #6b6a65); }
+      .vs-az-or-divider::before, .vs-az-or-divider::after { content: ""; flex: 1; height: 1px; background: var(--border, #e7e5df); }
+      .vs-az-meters-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+      .vs-az-meter { background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); border-radius: 12px; padding: 11px 12px; }
+      .vs-az-video-wrap { max-width: 300px; border-radius: 14px; overflow: hidden; background: #141416; }
+      .vs-az-video-wrap video { width: 100%; display: block; max-height: 440px; }
+      .vs-delta-banner { border-radius: 12px; padding: 12px 14px; border: 1px solid var(--border, #e7e5df); }
+      .vs-delta-banner.is-up { background: var(--green-soft, rgba(21,128,61,0.1)); border-color: var(--tier-a-border, rgba(21,128,61,0.35)); }
+      .vs-delta-banner.is-down { background: var(--amber-soft, rgba(180,83,9,0.1)); border-color: rgba(180,83,9,0.35); }
+      .vs-timeline-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
+      .vs-tl-card { background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+      .vs-tl-body { padding: 10px; }
+      .vs-fix-card { background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); border-left: 4px solid var(--amber, #b45309); border-radius: 12px; padding: 13px 14px; }
+      .vs-rewrite-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); font-size: 13.5px; line-height: 1.45; }
+
+      .vs-audit-hero { display: flex; gap: 22px; align-items: center; flex-wrap: wrap; padding: 16px; border-radius: 14px; background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); }
+      .vs-audit-score-ring { min-width: 170px; text-align: center; padding: 12px 16px; border-radius: 14px; background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); display: flex; flex-direction: column; align-items: center; gap: 6px; }
+      .vs-audit-score-big { font-family: var(--font-display, "Sora", sans-serif); font-size: 40px; font-weight: 700; letter-spacing: -0.04em; line-height: 1; color: var(--ink, #18181b); }
+      .vs-audit-score-big span { font-size: 16px; color: var(--muted, #6b6a65); font-weight: 600; }
+      .vs-pillar-row { display: flex; flex-direction: column; gap: 5px; }
+      .vs-move-card { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); font-size: 13.5px; line-height: 1.45; }
+      .vs-move-num { display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 24px; padding: 0 7px; border-radius: 999px; background: var(--ink, #18181b); color: var(--gold, #ffc71d); font-family: var(--font-mono, monospace); font-size: 11.5px; font-weight: 800; flex-shrink: 0; }
+
+      .vs-radar-quote { padding: 8px 11px; border-radius: 10px; background: var(--surface-2, #f2f0ea); border: 1px solid var(--border, #e7e5df); font-size: 13px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+      .vs-proof-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--border-strong, #d4d1c7); background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); font-size: 12px; cursor: pointer; transition: all 0.14s ease; }
+      .vs-proof-pill:hover { border-color: var(--gold-border, #eab308); background: var(--gold-soft, rgba(255,199,29,0.2)); }
+
+      .vs-brand-metrics-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+      .vs-brand-eng-box { flex: 1; min-width: 210px; max-width: 340px; padding: 10px 12px; border-radius: 10px; background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); }
+      .vs-receipt-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 10px; border-radius: 8px; background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); font-size: 12.5px; }
+
       @media (max-width: 1080px) {
         .vs-kpi-grid, .vs-video-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .vs-card-grid-3, .vs-cta-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-        .vs-split-2, .vs-master-detail, .vs-channels-layout { grid-template-columns: 1fr; }
+        .vs-split-2, .vs-master-detail, .vs-channels-layout, .vs-analyzer-layout { grid-template-columns: 1fr; }
+        .vs-analyzer-rail { position: static; }
+        .vs-az-meters-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
         .vs-bd-grid { grid-template-columns: 1fr; overflow-y: auto; }
         .vs-bd-left { border-right: none; border-bottom: 1px solid var(--border, #e7e5df); overflow: visible; }
         .vs-bd-right { overflow: visible; }
@@ -4701,7 +6656,7 @@
       }
       @media (max-width: 680px) {
         .vs-page { padding: 16px 14px 48px; }
-        .vs-kpi-grid, .vs-video-grid-4, .vs-card-grid-3, .vs-card-grid-2, .vs-disc-grid, .vs-cta-grid-3, .vs-form-row-2, .vs-detail-grid { grid-template-columns: 1fr; }
+        .vs-kpi-grid, .vs-video-grid-4, .vs-card-grid-3, .vs-card-grid-2, .vs-disc-grid, .vs-cta-grid-3, .vs-form-row-2, .vs-detail-grid, .vs-kf-grid, .vs-az-meters-grid { grid-template-columns: 1fr; }
         .vs-span-2 { grid-column: auto; }
         .vs-stepper { grid-template-columns: repeat(2, 1fr); }
       }
@@ -4726,6 +6681,7 @@
     OL.registerRoute("collections", renderCollections);
     OL.registerRoute("collections/:id", renderCollectionDetail);
     OL.registerRoute("seo", renderSeo);
+    OL.registerRoute("analyzer", renderAnalyzer);
     OL.registerRoute("scripts", renderScriptsList);
     OL.registerRoute("scripts/:id", renderScriptBuilder);
     OL.registerRoute("projects", renderProjects);

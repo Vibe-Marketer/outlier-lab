@@ -1,0 +1,1249 @@
+#!/usr/bin/env python3
+"""
+Outlier Lab — Pre-Post Reel Analyzer & Multimodal Frame Watching Engine.
+
+Combines local ffmpeg/ffprobe video telemetry, real audio silence/pacing-dip
+detection, optional local Whisper transcription, and Claude Sonnet multimodal
+visual frame inspection (--allowedTools "Read") to evaluate unpublished draft
+videos and published clips before or after posting.
+
+Pure stdlib — no pip installs required.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import ai_engine
+
+ROOT = Path(__file__).resolve().parent
+DATA_DIR = ROOT / "data"
+DRAFTS_DIR = DATA_DIR / "drafts"
+CLIPS_DIR = ROOT / "clips"
+THUMBS_FRAMES_DIR = ROOT / "thumbs" / "frames"
+AI_BREAKDOWNS_DIR = DATA_DIR / "ai_breakdowns"
+
+MAX_UPLOAD_BYTES = 150 * 1024 * 1024  # 150 MB
+ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
+
+
+# ───────────────────────── low-level helpers ─────────────────────────
+
+def _find_bin(name, fallbacks=()):
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in fallbacks:
+        if Path(candidate).exists():
+            return str(candidate)
+    return None
+
+
+def _ffmpeg_bin():
+    return _find_bin("ffmpeg", ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"))
+
+
+def _ffprobe_bin():
+    return _find_bin("ffprobe", ("/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"))
+
+
+def _whisper_bin():
+    mlx = _find_bin("mlx_whisper", ("/Users/admin/.local/bin/mlx_whisper", "/opt/homebrew/bin/mlx_whisper"))
+    if mlx:
+        return ("mlx_whisper", mlx)
+    wh = _find_bin("whisper", ("/opt/homebrew/bin/whisper", "/usr/local/bin/whisper", "/Users/admin/.local/bin/whisper"))
+    if wh:
+        return ("whisper", wh)
+    return (None, None)
+
+
+def _safe_id(raw, fallback="draft"):
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw or "").strip()).strip("_")
+    return cleaned[:80] or fallback
+
+
+def _safe_workspace_id(raw):
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", str(raw or "aisimple").strip().lower()).strip("-")
+    return cleaned[:60] or "aisimple"
+
+
+def _fmt_time(sec):
+    total = max(0, int(round(float(sec or 0))))
+    mins, rem = divmod(total, 60)
+    return f"{mins}:{rem:02d}"
+
+
+def _rel_url(path):
+    try:
+        return Path(path).resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return Path(path).name
+
+
+def _atomic_write_json(path, payload, mode=0o600):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, delete=False
+        ) as stream:
+            tmp_name = stream.name
+            json.dump(payload, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, target)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return target
+
+
+def _parse_fps(raw_rate):
+    text = str(raw_rate or "").strip()
+    if not text or text in {"0/0", "N/A"}:
+        return 0.0
+    if "/" in text:
+        num_s, den_s = text.split("/", 1)
+        try:
+            num = float(num_s)
+            den = float(den_s)
+            return round(num / den, 2) if den > 0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return round(float(text), 2)
+    except ValueError:
+        return 0.0
+
+
+def _clamp_int(val, lo=0, hi=100, default=0):
+    try:
+        return max(lo, min(hi, int(round(float(val)))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _summarize_brain(workspace_brain):
+    if not isinstance(workspace_brain, dict) or not workspace_brain:
+        return ""
+    lines = []
+    ws = workspace_brain.get("workspace") if isinstance(workspace_brain.get("workspace"), dict) else {}
+    brand_name = ws.get("name") or workspace_brain.get("name") or ""
+    if brand_name:
+        lines.append(f"Brand / Workspace: {brand_name}")
+    tagline = ws.get("tagline") or ws.get("positioning") or ws.get("niche") or ""
+    if tagline:
+        lines.append(f"Positioning: {str(tagline)[:240]}")
+
+    persona = workspace_brain.get("persona") if isinstance(workspace_brain.get("persona"), dict) else {}
+    if not persona and isinstance(workspace_brain.get("personas"), list) and workspace_brain["personas"]:
+        first_p = workspace_brain["personas"][0]
+        if isinstance(first_p, dict):
+            persona = first_p
+    if persona:
+        voice = persona.get("voice") or persona.get("tone") or persona.get("bio") or persona.get("summary") or ""
+        if voice:
+            lines.append(f"Creator Voice: {str(voice)[:260]}")
+
+    avatars = workspace_brain.get("avatars") if isinstance(workspace_brain.get("avatars"), list) else []
+    if avatars:
+        av_bits = []
+        for av in avatars[:2]:
+            if isinstance(av, dict):
+                nm = av.get("name") or av.get("title") or ""
+                pain = av.get("pains") or av.get("painPoints") or av.get("summary") or ""
+                if isinstance(pain, list):
+                    pain = "; ".join(str(x) for x in pain[:3])
+                av_bits.append(f"{nm}: {str(pain)[:140]}".strip(": "))
+        if av_bits:
+            lines.append("Target Audience: " + " | ".join(av_bits))
+
+    offers = workspace_brain.get("offers") or workspace_brain.get("products") or []
+    if isinstance(offers, list) and offers:
+        off_bits = []
+        for off in offers[:2]:
+            if isinstance(off, dict):
+                off_bits.append(str(off.get("name") or off.get("title") or off.get("headline") or "")[:100])
+        off_bits = [x for x in off_bits if x]
+        if off_bits:
+            lines.append("Core Offers: " + ", ".join(off_bits))
+
+    return "\n".join(lines)[:1200]
+
+
+# ───────────────────────── video telemetry & extraction ─────────────────────────
+
+def probe_video(video_path):
+    """Run ffprobe on a video file and return {duration, width, height, fps, hasAudio, sizeBytes}."""
+    vp = Path(video_path)
+    if not vp.is_file():
+        raise FileNotFoundError(f"Video file not found: {vp}")
+
+    size_bytes = vp.stat().st_size
+    ffprobe = _ffprobe_bin()
+    if not ffprobe:
+        raise RuntimeError("ffprobe is not installed on this machine.")
+
+    cmd = [
+        ffprobe,
+        "-v", "quiet",
+        "-print_format", "json",
+        "-show_format",
+        "-show_streams",
+        str(vp),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {(proc.stderr or 'invalid media file').strip()[:200]}")
+
+    try:
+        info = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"ffprobe returned unreadable JSON: {exc}") from exc
+
+    streams = info.get("streams") or []
+    fmt = info.get("format") or {}
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+
+    dur_raw = fmt.get("duration") or (video_stream.get("duration") if video_stream else 0) or 0
+    try:
+        duration = round(float(dur_raw), 2)
+    except (TypeError, ValueError):
+        duration = 0.0
+
+    width = int(video_stream.get("width") or 0) if video_stream else 0
+    height = int(video_stream.get("height") or 0) if video_stream else 0
+    fps = _parse_fps(
+        (video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate")) if video_stream else ""
+    )
+    if not size_bytes and fmt.get("size"):
+        try:
+            size_bytes = int(fmt["size"])
+        except (TypeError, ValueError):
+            pass
+
+    return {
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "hasAudio": bool(has_audio),
+        "sizeBytes": int(size_bytes),
+    }
+
+
+def detect_audio_energy_dips(video_path, noise_db="-32dB", min_duration=0.6):
+    """Detect real silence / dead-air pacing dips using ffmpeg silencedetect."""
+    vp = Path(video_path)
+    if not vp.is_file():
+        return []
+    ffmpeg = _ffmpeg_bin()
+    if not ffmpeg:
+        return []
+
+    meta = None
+    try:
+        meta = probe_video(vp)
+        if not meta.get("hasAudio"):
+            return []
+    except Exception:
+        pass
+
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-i", str(vp),
+        "-af", f"silencedetect=noise={noise_db}:d={min_duration}",
+        "-f", "null",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except Exception:
+        return []
+
+    stderr = proc.stderr or ""
+    dips = []
+    cur_start = None
+    for line in stderr.splitlines():
+        m_start = re.search(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)", line)
+        if m_start:
+            cur_start = float(m_start.group(1))
+            continue
+        m_end = re.search(
+            r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)\s*\|\s*silence_duration:\s*([0-9]+(?:\.[0-9]+)?)",
+            line,
+        )
+        if m_end:
+            end_s = float(m_end.group(1))
+            dur_s = float(m_end.group(2))
+            start_s = cur_start if cur_start is not None else max(0.0, end_s - dur_s)
+            dips.append({
+                "start": round(start_s, 2),
+                "end": round(end_s, 2),
+                "duration": round(dur_s, 2),
+                "timeLabel": f"{_fmt_time(start_s)}–{_fmt_time(end_s)}",
+            })
+            cur_start = None
+
+    if cur_start is not None and meta and meta.get("duration", 0) > cur_start:
+        end_s = float(meta["duration"])
+        dur_s = end_s - cur_start
+        if dur_s >= float(min_duration):
+            dips.append({
+                "start": round(cur_start, 2),
+                "end": round(end_s, 2),
+                "duration": round(dur_s, 2),
+                "timeLabel": f"{_fmt_time(cur_start)}–{_fmt_time(end_s)}",
+            })
+
+    return dips
+
+
+def extract_frames(video_path, out_dir, max_frames=8, prefix="frame"):
+    """Extract evenly spaced high-quality JPEG keyframes across the video."""
+    vp = Path(video_path)
+    if not vp.is_file():
+        raise FileNotFoundError(f"Video file not found: {vp}")
+    ffmpeg = _ffmpeg_bin()
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is not installed on this machine.")
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    meta = probe_video(vp)
+    duration = float(meta.get("duration") or 0.0)
+    count = max(1, min(12, int(max_frames or 8)))
+
+    if duration <= 0.4:
+        timestamps = [0.0]
+    elif duration <= 1.2:
+        n = min(count, 3)
+        start_t = 0.1
+        end_t = max(start_t, duration - 0.1)
+        if n == 1 or end_t <= start_t:
+            timestamps = [round(start_t, 2)]
+        else:
+            step = (end_t - start_t) / (n - 1)
+            timestamps = [round(start_t + i * step, 2) for i in range(n)]
+    else:
+        start_t = min(0.5, duration * 0.1)
+        end_t = max(start_t, duration - min(0.5, duration * 0.1))
+        n = min(count, max(2, int(round(duration * 1.5))))
+        if duration < 2.5:
+            n = min(count, 4)
+        if n == 1 or end_t <= start_t:
+            timestamps = [round(start_t, 2)]
+        else:
+            step = (end_t - start_t) / (n - 1)
+            timestamps = [round(start_t + i * step, 2) for i in range(n)]
+
+    frames = []
+    for idx, sec in enumerate(timestamps, start=1):
+        fname = f"{prefix}_{idx:02d}.jpg"
+        fpath = out_path / fname
+        if fpath.exists():
+            try:
+                fpath.unlink()
+            except OSError:
+                pass
+
+        # Fast keyframe seek before -i first
+        cmd_fast = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-ss", f"{sec:.2f}",
+            "-i", str(vp),
+            "-frames:v", "1",
+            "-q:v", "2",
+            "-vf", "scale='min(960,iw)':-2",
+            str(fpath),
+        ]
+        subprocess.run(cmd_fast, capture_output=True, text=True, timeout=25)
+
+        if not fpath.is_file() or fpath.stat().st_size == 0:
+            # Accurate fallback seek after -i
+            cmd_acc = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-i", str(vp),
+                "-ss", f"{sec:.2f}",
+                "-frames:v", "1",
+                "-q:v", "2",
+                "-vf", "scale='min(960,iw)':-2",
+                str(fpath),
+            ]
+            subprocess.run(cmd_acc, capture_output=True, text=True, timeout=30)
+
+        if fpath.is_file() and fpath.stat().st_size > 0:
+            frames.append({
+                "index": len(frames) + 1,
+                "sec": round(sec, 2),
+                "timeLabel": _fmt_time(sec),
+                "path": str(fpath.resolve()),
+                "relUrl": _rel_url(fpath),
+            })
+
+    return frames
+
+
+def transcribe_draft_local(video_path, timeout=75):
+    """Transcribe local video with mlx_whisper or whisper CLI if installed; return '' gracefully otherwise."""
+    vp = Path(video_path)
+    if not vp.is_file():
+        return ""
+    try:
+        meta = probe_video(vp)
+        if not meta.get("hasAudio"):
+            return ""
+    except Exception:
+        return ""
+
+    kind, bin_path = _whisper_bin()
+    if not bin_path:
+        return ""
+
+    tmp_dir = tempfile.mkdtemp(prefix="outlier_whisper_")
+    try:
+        if kind == "mlx_whisper":
+            cmd = [
+                bin_path,
+                str(vp),
+                "--output-format", "txt",
+                "--output-dir", tmp_dir,
+            ]
+        else:
+            cmd = [
+                bin_path,
+                str(vp),
+                "--model", "tiny",
+                "--output_format", "txt",
+                "--output_dir", tmp_dir,
+                "--fp16", "False",
+            ]
+        env = {**os.environ}
+        env["PATH"] = f"{Path(bin_path).parent}:/opt/homebrew/bin:{env.get('PATH', '/usr/bin:/bin')}"
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        if proc.returncode != 0:
+            return ""
+        txt_files = sorted(Path(tmp_dir).glob("*.txt"))
+        if not txt_files:
+            return ""
+        text = txt_files[0].read_text(encoding="utf-8", errors="ignore").strip()
+        return re.sub(r"\s+", " ", text)[:12000]
+    except Exception:
+        return ""
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ───────────────────────── multimodal Claude Sonnet vision ─────────────────────────
+
+def _call_claude_vision_json(prompt, image_paths, timeout=160, model="sonnet"):
+    """
+    Invoke local Claude CLI with Read tool enabled so Claude Sonnet visually
+    inspects every extracted JPEG frame and returns strictly valid JSON.
+    """
+    info = ai_engine.detect_providers()
+    if not info.get("claude"):
+        raise RuntimeError("Claude CLI is not installed on this machine.")
+
+    valid_paths = [str(Path(p).resolve()) for p in (image_paths or []) if Path(p).is_file()]
+    if not valid_paths:
+        raise RuntimeError("No extracted frame files available for visual inspection.")
+
+    chosen_model = (model or info.get("claudeModel") or "sonnet").strip() or "sonnet"
+    cmd = [
+        info["claudePath"],
+        "-p",
+        "--model", chosen_model,
+        "--output-format", "text",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--permission-mode", "bypassPermissions",
+        "--allowedTools", "Read",
+        "--strict-mcp-config",
+        "--mcp-config", '{"mcpServers":{}}',
+    ]
+    env = {**os.environ}
+    env["PATH"] = f"{Path(info['claudePath']).parent}:{env.get('PATH', '/usr/bin:/bin')}"
+
+    proc = subprocess.run(
+        cmd,
+        input=prompt,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        env=env,
+        cwd=str(ROOT),
+    )
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0 and not stdout:
+        raise RuntimeError((stderr or f"Claude vision CLI exited with code {proc.returncode}").strip()[:300])
+    if not stdout and stderr:
+        ai_engine._check_cli_output_errors(stderr, f"Claude vision ({chosen_model})", returncode=proc.returncode)
+    cleaned = ai_engine._check_cli_output_errors(stdout, f"Claude vision ({chosen_model})", returncode=proc.returncode)
+    parsed = ai_engine._extract_json_object(cleaned)
+    return (f"claude-vision:{chosen_model}", parsed)
+
+
+# ───────────────────────── pre-post reel analyzer ─────────────────────────
+
+def _draft_dir(draft_id):
+    return DRAFTS_DIR / _safe_id(draft_id, "draft")
+
+
+def _draft_analysis_path(draft_id):
+    return _draft_dir(draft_id) / "analysis.json"
+
+
+def _load_draft_record(draft_id):
+    ap = _draft_analysis_path(draft_id)
+    if not ap.is_file():
+        return None
+    try:
+        doc = json.loads(ap.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _heuristic_draft_analysis(meta, audio_dips, frames, transcript, script_hint, prev_analysis):
+    dur = float(meta.get("duration") or 0)
+    dip_total = sum(float(d.get("duration") or 0) for d in audio_dips)
+    has_audio = bool(meta.get("hasAudio"))
+    text_body = (transcript or script_hint or "").strip()
+
+    hook_score = 72 if dur > 0 else 60
+    if audio_dips and audio_dips[0]["start"] < 2.0:
+        hook_score -= 12
+    pacing_score = max(45, min(92, int(86 - len(audio_dips) * 7 - dip_total * 3)))
+    audio_score = 80 if (has_audio and len(audio_dips) <= 1) else (62 if has_audio else 45)
+    visuals_score = 74 if (meta.get("height", 0) >= meta.get("width", 0) and meta.get("width", 0) >= 540) else 65
+    cta_score = 72 if any(k in text_body.lower() for k in ("comment", "follow", "link", "dm", "save", "share", "subscribe")) else 58
+    overall = int(round((hook_score * 0.28 + pacing_score * 0.22 + audio_score * 0.16 + visuals_score * 0.18 + cta_score * 0.16)))
+
+    timeline = []
+    for f in frames:
+        in_dip = any(d["start"] <= f["sec"] <= d["end"] for d in audio_dips)
+        sc = max(48, pacing_score - 14) if in_dip else min(90, hook_score + (4 if f["index"] == 1 else 0))
+        timeline.append({
+            "sec": f["sec"],
+            "timeLabel": f["timeLabel"],
+            "frameUrl": f["relUrl"],
+            "score": sc,
+            "status": "dip" if in_dip else ("strong" if sc >= 75 else "watch"),
+            "note": "Detected audio silence dip near this beat; tighten the cut." if in_dip else "Key visual beat captured from draft timeline.",
+        })
+
+    fixes = []
+    if audio_dips:
+        d0 = audio_dips[0]
+        fixes.append({
+            "priority": 1,
+            "timestamp": d0["timeLabel"],
+            "issue": f"Dead-air pause lasting {d0['duration']}s interrupts retention momentum.",
+            "fix": "Jump-cut the silence gap or insert a B-roll pattern interrupt immediately.",
+        })
+    fixes.append({
+        "priority": len(fixes) + 1,
+        "timestamp": "0:00–0:03",
+        "issue": "Opening frame must telegraph the core payoff before viewers swipe.",
+        "fix": "Overlay a 4-to-7 word bold headline hook and tighten the first breath.",
+    })
+    if cta_score < 70:
+        fixes.append({
+            "priority": len(fixes) + 1,
+            "timestamp": f"{_fmt_time(max(0, dur - 4))}–{_fmt_time(dur)}",
+            "issue": "No explicit next-step CTA detected in the closing seconds.",
+            "fix": "End on a single-action CTA tied to the exact payoff promised in the hook.",
+        })
+
+    prev_overall = None
+    if isinstance(prev_analysis, dict):
+        prev_overall = prev_analysis.get("overallScore")
+    delta = int(overall - int(prev_overall)) if prev_overall is not None else 0
+
+    return {
+        "overallScore": overall,
+        "scores": {
+            "hook": hook_score,
+            "pacing": pacing_score,
+            "audio": audio_score,
+            "visuals": visuals_score,
+            "cta": cta_score,
+        },
+        "summary": f"Telemetry baseline across {dur:.1f}s ({len(frames)} keyframes, {len(audio_dips)} audio energy dips).",
+        "onScreenTextDetected": [],
+        "timeline": timeline,
+        "fixesBeforePosting": fixes,
+        "rewrittenHooks": [
+            "Stop scrolling if you are still doing this the slow way — here is the 30-second fix.",
+            "Most creators miss this one detail in the first 3 seconds (and it costs half their reach).",
+            "I tested this exact workflow so you do not have to — watch what happens next.",
+        ],
+        "rewrittenCtas": [
+            "Save this checklist before you film your next video.",
+            "Comment the word GUIDE and I will send you the exact template.",
+        ],
+        "predictedViewsRange": {
+            "low": 1500,
+            "high": 8500,
+            "confidence": "low",
+            "rationale": "Estimated from video length, resolution, and pacing telemetry without live vision model.",
+        },
+        "versionDelta": {
+            "overallDelta": delta,
+            "summary": (
+                f"Score shifted by {delta:+d} points compared to previous version."
+                if prev_overall is not None
+                else "Initial v1 baseline recorded."
+            ),
+        },
+    }
+
+
+def _normalize_draft_analysis(raw, frames, prev_analysis):
+    scores_in = raw.get("scores") if isinstance(raw.get("scores"), dict) else {}
+    scores = {
+        "hook": _clamp_int(scores_in.get("hook"), 0, 100, 70),
+        "pacing": _clamp_int(scores_in.get("pacing"), 0, 100, 70),
+        "audio": _clamp_int(scores_in.get("audio"), 0, 100, 70),
+        "visuals": _clamp_int(scores_in.get("visuals"), 0, 100, 70),
+        "cta": _clamp_int(scores_in.get("cta"), 0, 100, 70),
+    }
+    avg_score = int(round(sum(scores.values()) / 5))
+    overall = _clamp_int(raw.get("overallScore"), 0, 100, avg_score)
+
+    raw_tl = raw.get("timeline") if isinstance(raw.get("timeline"), list) else []
+    timeline = []
+    for i, f in enumerate(frames):
+        item = raw_tl[i] if i < len(raw_tl) and isinstance(raw_tl[i], dict) else {}
+        status = str(item.get("status") or "watch").strip().lower()
+        if status not in {"strong", "watch", "dip"}:
+            status = "strong" if _clamp_int(item.get("score"), 0, 100, 70) >= 75 else "watch"
+        timeline.append({
+            "sec": f["sec"],
+            "timeLabel": f["timeLabel"],
+            "frameUrl": f["relUrl"],
+            "score": _clamp_int(item.get("score"), 0, 100, overall),
+            "status": status,
+            "note": str(item.get("note") or "").strip()[:320] or "Visual beat inspected.",
+        })
+
+    fixes_in = raw.get("fixesBeforePosting") if isinstance(raw.get("fixesBeforePosting"), list) else []
+    fixes = []
+    for idx, fx in enumerate(fixes_in[:8], start=1):
+        if isinstance(fx, dict):
+            fixes.append({
+                "priority": _clamp_int(fx.get("priority"), 1, 10, idx),
+                "timestamp": str(fx.get("timestamp") or "0:00–0:03").strip()[:40],
+                "issue": str(fx.get("issue") or "").strip()[:280],
+                "fix": str(fx.get("fix") or "").strip()[:320],
+            })
+    fixes = [f for f in fixes if f["issue"] or f["fix"]]
+
+    hooks = [str(h).strip()[:220] for h in (raw.get("rewrittenHooks") or []) if str(h).strip()][:5]
+    ctas = [str(c).strip()[:220] for c in (raw.get("rewrittenCtas") or []) if str(c).strip()][:4]
+    on_screen = [str(t).strip()[:200] for t in (raw.get("onScreenTextDetected") or []) if str(t).strip()][:20]
+
+    pred_in = raw.get("predictedViewsRange") if isinstance(raw.get("predictedViewsRange"), dict) else {}
+    low_v = max(100, _clamp_int(pred_in.get("low"), 100, 50_000_000, 2500))
+    high_v = max(low_v, _clamp_int(pred_in.get("high"), low_v, 100_000_000, max(low_v * 3, 12000)))
+    conf = str(pred_in.get("confidence") or "medium").strip().lower()
+    if conf not in {"low", "medium", "high"}:
+        conf = "medium"
+
+    prev_overall = prev_analysis.get("overallScore") if isinstance(prev_analysis, dict) else None
+    delta_in = raw.get("versionDelta") if isinstance(raw.get("versionDelta"), dict) else {}
+    computed_delta = int(overall - int(prev_overall)) if prev_overall is not None else 0
+    delta_summary = str(delta_in.get("summary") or "").strip()[:280]
+    if not delta_summary:
+        delta_summary = (
+            f"Overall score changed by {computed_delta:+d} points vs previous draft."
+            if prev_overall is not None
+            else "Initial v1 pre-post baseline."
+        )
+
+    return {
+        "overallScore": overall,
+        "scores": scores,
+        "summary": str(raw.get("summary") or "").strip()[:600],
+        "onScreenTextDetected": on_screen,
+        "timeline": timeline,
+        "fixesBeforePosting": fixes,
+        "rewrittenHooks": hooks,
+        "rewrittenCtas": ctas,
+        "predictedViewsRange": {
+            "low": low_v,
+            "high": high_v,
+            "confidence": conf,
+            "rationale": str(pred_in.get("rationale") or "").strip()[:320],
+        },
+        "versionDelta": {
+            "overallDelta": computed_delta,
+            "summary": delta_summary,
+        },
+    }
+
+
+def analyze_reel_draft(
+    draft_id,
+    video_path,
+    title="",
+    workspace_brain=None,
+    script_hint="",
+    prev_analysis=None,
+    workspace_id="aisimple",
+):
+    """
+    Run full pre-post strategy & multimodal frame inspection on a draft video.
+    Extracts up to 8 real keyframes, probes metadata, detects audio energy dips,
+    transcribes locally when Whisper is installed, and asks Claude Sonnet to
+    visually inspect every frame via the Read tool before returning strict JSON.
+    """
+    did = _safe_id(draft_id, f"draft_{int(time.time())}")
+    vp = Path(video_path)
+    if not vp.is_file():
+        raise FileNotFoundError(f"Draft video not found: {vp}")
+
+    existing = _load_draft_record(did) or {}
+    if prev_analysis is None and isinstance(existing.get("analysis"), dict):
+        prev_analysis = existing.get("analysis")
+
+    ws_id = _safe_workspace_id(workspace_id or existing.get("workspaceId") or "aisimple")
+    existing_versions = list(existing.get("versions") or [])
+    cur_version = int(existing.get("latestVersion") or max(1, len(existing_versions)))
+    draft_title = (title or existing.get("title") or vp.stem).strip()[:140]
+
+    meta = probe_video(vp)
+    audio_dips = detect_audio_energy_dips(vp)
+    frames_dir = _draft_dir(did) / "frames"
+    frames = extract_frames(vp, frames_dir, max_frames=8, prefix=f"v{cur_version}_frame")
+    transcript = transcribe_draft_local(vp)
+
+    brain_block = _summarize_brain(workspace_brain)
+    frame_manifest = "\n".join(
+        f"- Frame {f['index']} at {f['timeLabel']} ({f['sec']}s): {f['path']} (relUrl: {f['relUrl']})"
+        for f in frames
+    )
+    dips_text = (
+        "\n".join(f"- Silence dip {d['timeLabel']} ({d['duration']}s)" for d in audio_dips[:10])
+        if audio_dips
+        else "None detected (clean audio energy / no >=0.6s dead-air pauses)."
+    )
+    prev_block = ""
+    if isinstance(prev_analysis, dict) and prev_analysis.get("overallScore") is not None:
+        prev_block = (
+            f"\nPREVIOUS VERSION BENCHMARK:\n"
+            f"Overall Score: {prev_analysis.get('overallScore')}\n"
+            f"Sub-scores: {json.dumps(prev_analysis.get('scores', {}))}\n"
+            f"Previous Fixes: {json.dumps((prev_analysis.get('fixesBeforePosting') or [])[:3])}\n"
+        )
+
+    schema_prompt = f"""You are a senior short-form video strategist conducting a PRE-POST retention, hook, visual-framing, and conversion audit.
+
+STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:
+{frame_manifest}
+
+VIDEO TELEMETRY:
+- Title: {draft_title}
+- Duration: {meta['duration']}s | Resolution: {meta['width']}x{meta['height']} | FPS: {meta['fps']} | Has Audio: {meta['hasAudio']}
+- Detected Audio Energy Dips (silencedetect -32dB >=0.6s):
+{dips_text}
+- Local Audio Transcript: {transcript[:2500] or "(no local speech transcript detected)"}
+- Script / Notes Hint: {(script_hint or '')[:2000] or "(none provided)"}
+{f"{chr(10)}ACTIVE WORKSPACE BRAND CONTEXT:{chr(10)}{brain_block}" if brain_block else ""}{prev_block}
+
+STEP 2: Return ONLY strictly valid JSON (no markdown fences, no commentary) matching this EXACT schema:
+{{
+  "overallScore": 78,
+  "scores": {{"hook": 82, "pacing": 71, "audio": 80, "visuals": 76, "cta": 74}},
+  "summary": "2-3 sentence executive diagnosis grounded in what you literally saw in the frames, text overlays, and audio pacing.",
+  "onScreenTextDetected": ["Exact text overlay phrases read directly from the inspected frames"],
+  "timeline": [
+    {{"sec": 0.5, "timeLabel": "0:00", "frameUrl": "data/drafts/.../v1_frame_01.jpg", "score": 84, "status": "strong|watch|dip", "note": "Specific visual + retention critique of this exact frame"}}
+  ],
+  "fixesBeforePosting": [
+    {{"priority": 1, "timestamp": "0:00–0:03", "issue": "Concrete retention/visual/pacing problem", "fix": "Exact edit or reshoot instruction before publishing"}}
+  ],
+  "rewrittenHooks": ["High-retention alternative hook 1", "Alternative hook 2", "Alternative hook 3"],
+  "rewrittenCtas": ["Stronger closing CTA 1", "Stronger closing CTA 2"],
+  "predictedViewsRange": {{"low": 5000, "high": 18000, "confidence": "low|medium|high", "rationale": "Why this draft sits in this view range"}},
+  "versionDelta": {{"overallDelta": 0, "summary": "Comparison against previous version or initial baseline note"}}
+}}
+
+Rules:
+- Provide one timeline entry per extracted frame in chronological order.
+- Reference concrete visual details from the actual frames you read (framing, text legibility, contrast, movement, pattern interrupts).
+- Provide 3 to 5 prioritized fixesBeforePosting, 3 rewrittenHooks, and 2 rewrittenCtas tailored to the Brand Context if provided.
+- Never mention third-party competitor tool names. Return valid JSON only.
+"""
+
+    engine_used = "telemetry-fallback"
+    vision_inspected = False
+    raw_result = None
+
+    try:
+        engine_used, raw_result = _call_claude_vision_json(
+            schema_prompt,
+            [f["path"] for f in frames],
+            timeout=160,
+            model="sonnet",
+        )
+        vision_inspected = True
+    except Exception:
+        # Clean fallback to text-only ai_engine.call_llm_json with full telemetry
+        try:
+            fallback_prompt = schema_prompt.replace(
+                "STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:",
+                "EXTRACTED FRAME TIMESTAMPS (vision tool unavailable — score strictly from video telemetry, audio dips, transcript, and script):",
+            )
+            engine_used, raw_result = ai_engine.call_llm_json(fallback_prompt, provider="auto", timeout=120)
+            engine_used = f"{engine_used} (telemetry-fallback)"
+        except Exception:
+            raw_result = _heuristic_draft_analysis(meta, audio_dips, frames, transcript, script_hint, prev_analysis)
+            engine_used = "heuristic-telemetry"
+
+    analysis = _normalize_draft_analysis(raw_result or {}, frames, prev_analysis)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    video_url = _rel_url(vp)
+
+    version_snapshot = {
+        "version": cur_version,
+        "videoUrl": video_url,
+        "analyzedAt": now_iso,
+        "engine": engine_used,
+        "visionInspected": vision_inspected,
+        "overallScore": analysis["overallScore"],
+        "scores": analysis["scores"],
+        "summary": analysis["summary"],
+        "duration": meta["duration"],
+        "audioDipCount": len(audio_dips),
+    }
+
+    updated_versions = [v for v in existing_versions if int(v.get("version") or 0) != cur_version]
+    updated_versions.append(version_snapshot)
+    updated_versions.sort(key=lambda v: int(v.get("version") or 0))
+
+    record = {
+        "draftId": did,
+        "workspaceId": ws_id,
+        "title": draft_title,
+        "latestVersion": cur_version,
+        "videoUrl": video_url,
+        "videoPath": str(vp.resolve()),
+        "scriptHint": (script_hint or "")[:4000],
+        "transcript": transcript,
+        "meta": meta,
+        "audioDips": audio_dips,
+        "frames": [
+            {"index": f["index"], "sec": f["sec"], "timeLabel": f["timeLabel"], "url": f["relUrl"]}
+            for f in frames
+        ],
+        "engine": engine_used,
+        "visionInspected": vision_inspected,
+        "analysis": analysis,
+        "versions": updated_versions,
+        "createdAt": existing.get("createdAt") or now_iso,
+        "updatedAt": now_iso,
+    }
+    _atomic_write_json(_draft_analysis_path(did), record, mode=0o600)
+
+    return {
+        "ok": True,
+        **record,
+        **analysis,
+    }
+
+
+# ───────────────────────── published video frame watching ─────────────────────────
+
+def watch_published_video_frames(short_code, reel_meta=None, force=False):
+    """
+    Extract 6 keyframes from clips/<short_code>.mp4 into thumbs/frames/<short_code>_v{i}.jpg
+    and run Claude Sonnet multimodal vision inspection to read visual hooks, on-screen text,
+    shot pacing, visual proof, and per-frame notes. Cached in data/ai_breakdowns/<sc>_vision.json.
+    """
+    sc = _safe_id(short_code, "")
+    if not sc:
+        return {"ok": False, "message": "Provide a valid shortCode."}
+
+    clip_path = CLIPS_DIR / f"{sc}.mp4"
+    if not clip_path.is_file():
+        return {
+            "ok": False,
+            "shortCode": sc,
+            "message": "Capture MP4 first in Video Breakdown Studio to watch published video frames.",
+        }
+
+    cache_path = AI_BREAKDOWNS_DIR / f"{sc}_vision.json"
+    if cache_path.is_file() and not force:
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("ok") and cached.get("frames"):
+                first_url = cached["frames"][0].get("url") or ""
+                if first_url and (ROOT / first_url).is_file():
+                    cached["cached"] = True
+                    return cached
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    meta = probe_video(clip_path)
+    audio_dips = detect_audio_energy_dips(clip_path)
+    THUMBS_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
+    raw_frames = extract_frames(clip_path, THUMBS_FRAMES_DIR, max_frames=6, prefix=f"{sc}_v")
+
+    # Rename to exact <short_code>_v{i}.jpg convention cleanly
+    frames = []
+    for i, f in enumerate(raw_frames, start=1):
+        target_file = THUMBS_FRAMES_DIR / f"{sc}_v{i}.jpg"
+        src_file = Path(f["path"])
+        if src_file.resolve() != target_file.resolve():
+            os.replace(src_file, target_file)
+        frames.append({
+            "index": i,
+            "sec": f["sec"],
+            "timeLabel": f["timeLabel"],
+            "path": str(target_file.resolve()),
+            "url": _rel_url(target_file),
+        })
+
+    rm = reel_meta if isinstance(reel_meta, dict) else {}
+    caption = str(rm.get("caption") or rm.get("hook") or rm.get("title") or "").strip()[:800]
+    transcript = str(rm.get("transcript") or "").strip()[:1800]
+    creator = str(rm.get("creator_username") or rm.get("creator") or rm.get("ownerUsername") or "").strip()
+
+    frame_manifest = "\n".join(
+        f"- Frame {f['index']} at {f['timeLabel']} ({f['sec']}s): {f['path']} (url: {f['url']})"
+        for f in frames
+    )
+
+    prompt = f"""You are a senior short-form creative strategist visually watching a published video frame-by-frame to decode WHY it held attention.
+
+STEP 1 (MANDATORY): Call the Read tool on EVERY JPEG frame listed below to inspect the actual visuals, camera framing, movement, props, graphics, and on-screen text overlays:
+{frame_manifest}
+
+PUBLISHED CLIP CONTEXT:
+- ShortCode: {sc} | Creator: {creator or "unknown"}
+- Duration: {meta['duration']}s | Resolution: {meta['width']}x{meta['height']} | FPS: {meta['fps']} | Audio Dips: {len(audio_dips)}
+- Caption/Title: {caption or "(none provided)"}
+- Transcript: {transcript or "(none provided)"}
+
+STEP 2: Return ONLY strictly valid JSON (no markdown fences, no prose) matching this EXACT schema:
+{{
+  "summary": "2-3 sentence synthesis of the visual storytelling strategy and why the visuals work (or fail).",
+  "visualHooks": ["Specific visual hook tactic observed in the opening frames (e.g., bold headline banner, rapid angle shift, prop reveal)"],
+  "onScreenText": ["Exact text overlays read directly from the frames"],
+  "shotPacing": {{
+    "paceRating": "fast|medium|slow",
+    "estimatedCutStyle": "Description of camera angles, movement, B-roll, and visual pattern interrupts",
+    "retentionRisk": "Any static stretches or visual friction noticed"
+  }},
+  "visualProof": ["Concrete visual proof elements seen (dashboards, physical demos, before/after, receipts, screen recordings, facial reactions)"],
+  "frameNotes": [
+    {{"index": 1, "sec": 0.5, "timeLabel": "0:00", "url": "thumbs/frames/{sc}_v1.jpg", "onScreenText": "exact text in this frame or empty", "visualNote": "What is shown and its strategic retention role"}}
+  ]
+}}
+
+Rules:
+- Ground every observation in the actual JPEG frames you opened with Read.
+- Include one frameNotes entry for each extracted frame.
+- Never mention competitor brand names. Return strict JSON only.
+"""
+
+    engine_used = "telemetry-fallback"
+    vision_inspected = False
+    parsed = None
+
+    try:
+        engine_used, parsed = _call_claude_vision_json(
+            prompt,
+            [f["path"] for f in frames],
+            timeout=150,
+            model="sonnet",
+        )
+        vision_inspected = True
+    except Exception:
+        try:
+            fb_prompt = prompt.replace(
+                "STEP 1 (MANDATORY): Call the Read tool on EVERY JPEG frame listed below to inspect the actual visuals, camera framing, movement, props, graphics, and on-screen text overlays:",
+                "EXTRACTED KEYFRAME TIMESTAMPS (vision tool unavailable — analyze from metadata, caption, and transcript):",
+            )
+            engine_used, parsed = ai_engine.call_llm_json(fb_prompt, provider="auto", timeout=100)
+            engine_used = f"{engine_used} (fallback)"
+        except Exception:
+            parsed = {
+                "summary": f"Extracted {len(frames)} keyframes across {meta['duration']}s ({meta['width']}x{meta['height']}).",
+                "visualHooks": ["Opening visual frame captured for manual inspection."],
+                "onScreenText": [],
+                "shotPacing": {
+                    "paceRating": "medium",
+                    "estimatedCutStyle": f"{meta['width']}x{meta['height']} at {meta['fps']}fps across {meta['duration']}s.",
+                    "retentionRisk": f"{len(audio_dips)} audio silence dips detected." if audio_dips else "No major audio dead air detected.",
+                },
+                "visualProof": [],
+                "frameNotes": [],
+            }
+            engine_used = "heuristic-telemetry"
+
+    raw_notes = parsed.get("frameNotes") if isinstance(parsed.get("frameNotes"), list) else []
+    frame_notes = []
+    for i, f in enumerate(frames):
+        n = raw_notes[i] if i < len(raw_notes) and isinstance(raw_notes[i], dict) else {}
+        frame_notes.append({
+            "index": f["index"],
+            "sec": f["sec"],
+            "timeLabel": f["timeLabel"],
+            "url": f["url"],
+            "onScreenText": str(n.get("onScreenText") or "").strip()[:240],
+            "visualNote": str(n.get("visualNote") or "").strip()[:360] or "Keyframe inspected.",
+        })
+
+    pacing_in = parsed.get("shotPacing") if isinstance(parsed.get("shotPacing"), dict) else {}
+    shot_pacing = {
+        "paceRating": str(pacing_in.get("paceRating") or "medium").strip().lower(),
+        "estimatedCutStyle": str(pacing_in.get("estimatedCutStyle") or "").strip()[:320],
+        "retentionRisk": str(pacing_in.get("retentionRisk") or "").strip()[:320],
+    }
+
+    result = {
+        "ok": True,
+        "shortCode": sc,
+        "engine": engine_used,
+        "visionInspected": vision_inspected,
+        "cached": False,
+        "meta": meta,
+        "audioDips": audio_dips,
+        "frames": [
+            {"index": f["index"], "sec": f["sec"], "timeLabel": f["timeLabel"], "url": f["url"]}
+            for f in frames
+        ],
+        "visualHooks": [str(x).strip()[:240] for x in (parsed.get("visualHooks") or []) if str(x).strip()][:8],
+        "onScreenText": [str(x).strip()[:240] for x in (parsed.get("onScreenText") or []) if str(x).strip()][:20],
+        "shotPacing": shot_pacing,
+        "visualProof": [str(x).strip()[:240] for x in (parsed.get("visualProof") or []) if str(x).strip()][:8],
+        "frameNotes": frame_notes,
+        "summary": str(parsed.get("summary") or "").strip()[:600],
+        "analyzedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+    _atomic_write_json(cache_path, result, mode=0o600)
+    return result
+
+
+# ───────────────────────── draft upload & persistence ─────────────────────────
+
+def _transcode_to_mp4(src_path, dst_path):
+    ffmpeg = _ffmpeg_bin()
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required to transcode non-MP4 uploads.")
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-i", str(src_path),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-movflags", "+faststart",
+        str(dst_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0 or not Path(dst_path).is_file():
+        raise RuntimeError(f"Transcode failed: {(proc.stderr or 'unknown error').strip()[:240]}")
+
+
+def save_uploaded_draft(filename, raw_bytes, workspace_id="aisimple", parent_draft_id="", title=""):
+    """
+    Safely store an uploaded .mp4/.mov/.m4v/.webm (up to 150 MB) into
+    data/drafts/<draft_id>/v{n}.mp4 so HTML5 <video> plays it cleanly.
+    """
+    if not raw_bytes:
+        raise ValueError("Uploaded video payload is empty.")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+
+    safe_name = Path(str(filename or "draft.mp4")).name
+    ext = Path(safe_name).suffix.lower() or ".mp4"
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise ValueError(f"Unsupported video format '{ext}'. Allowed: .mp4, .mov, .m4v, .webm.")
+
+    ws_id = _safe_workspace_id(workspace_id)
+    existing = None
+    if parent_draft_id:
+        pid = _safe_id(parent_draft_id, "")
+        if pid and _draft_dir(pid).exists():
+            draft_id = pid
+            existing = _load_draft_record(pid) or {}
+        else:
+            draft_id = pid or f"draft_{int(time.time())}_{hashlib.sha1(raw_bytes[:2048]).hexdigest()[:6]}"
+    else:
+        digest = hashlib.sha1(raw_bytes[:4096] + str(time.time()).encode()).hexdigest()[:6]
+        draft_id = f"draft_{int(time.time())}_{digest}"
+
+    ddir = _draft_dir(draft_id)
+    ddir.mkdir(parents=True, exist_ok=True)
+
+    existing_v_files = sorted(ddir.glob("v*.mp4"))
+    max_v = int((existing or {}).get("latestVersion") or 0)
+    for vf in existing_v_files:
+        m = re.fullmatch(r"v(\d+)\.mp4", vf.name)
+        if m:
+            max_v = max(max_v, int(m.group(1)))
+    version = max_v + 1
+
+    final_mp4 = ddir / f"v{version}.mp4"
+    if ext == ".mp4":
+        final_mp4.write_bytes(raw_bytes)
+        os.chmod(final_mp4, 0o600)
+    else:
+        raw_tmp = ddir / f"_upload_v{version}{ext}"
+        try:
+            raw_tmp.write_bytes(raw_bytes)
+            _transcode_to_mp4(raw_tmp, final_mp4)
+            os.chmod(final_mp4, 0o600)
+        finally:
+            raw_tmp.unlink(missing_ok=True)
+
+    # Validate playable video via ffprobe
+    try:
+        meta = probe_video(final_mp4)
+        if meta["duration"] <= 0 and meta["width"] <= 0:
+            raise RuntimeError("Uploaded file does not contain a readable video stream.")
+    except Exception:
+        final_mp4.unlink(missing_ok=True)
+        raise
+
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    video_url = _rel_url(final_mp4)
+    draft_title = (title or (existing or {}).get("title") or Path(safe_name).stem.replace("_", " ").replace("-", " ").strip() or draft_id)[:140]
+
+    record = dict(existing or {})
+    record.update({
+        "draftId": draft_id,
+        "workspaceId": ws_id,
+        "title": draft_title,
+        "latestVersion": version,
+        "videoUrl": video_url,
+        "videoPath": str(final_mp4.resolve()),
+        "meta": meta,
+        "createdAt": record.get("createdAt") or now_iso,
+        "updatedAt": now_iso,
+    })
+    record.setdefault("versions", [])
+    _atomic_write_json(_draft_analysis_path(draft_id), record, mode=0o600)
+
+    return {
+        "ok": True,
+        "draftId": draft_id,
+        "workspaceId": ws_id,
+        "version": version,
+        "title": draft_title,
+        "videoUrl": video_url,
+        "meta": meta,
+    }
+
+
+def create_draft_from_clip(short_code, workspace_id="aisimple", parent_draft_id="", title=""):
+    """Create a pre-post analyzer draft directly from an already-captured clips/<shortCode>.mp4."""
+    sc = _safe_id(short_code, "")
+    if not sc:
+        raise ValueError("Provide a valid shortCode.")
+    clip_path = CLIPS_DIR / f"{sc}.mp4"
+    if not clip_path.is_file():
+        raise FileNotFoundError(f"Captured clip not found: clips/{sc}.mp4")
+    raw_bytes = clip_path.read_bytes()
+    return save_uploaded_draft(
+        filename=f"{sc}.mp4",
+        raw_bytes=raw_bytes,
+        workspace_id=workspace_id,
+        parent_draft_id=parent_draft_id,
+        title=title or f"Clip {sc}",
+    )
+
+
+def list_drafts(workspace_id="aisimple"):
+    """Return saved drafts for a workspace sorted newest-first."""
+    if not DRAFTS_DIR.is_dir():
+        return []
+    ws_filter = "" if str(workspace_id or "").strip().lower() in {"", "all"} else _safe_workspace_id(workspace_id)
+    drafts = []
+    for ap in DRAFTS_DIR.glob("*/analysis.json"):
+        try:
+            doc = json.loads(ap.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                continue
+        except (OSError, json.JSONDecodeError):
+            continue
+        doc_ws = _safe_workspace_id(doc.get("workspaceId") or "aisimple")
+        if ws_filter and doc_ws != ws_filter:
+            continue
+        analysis = doc.get("analysis") if isinstance(doc.get("analysis"), dict) else None
+        frames = doc.get("frames") if isinstance(doc.get("frames"), list) else []
+        drafts.append({
+            "draftId": doc.get("draftId") or ap.parent.name,
+            "workspaceId": doc_ws,
+            "title": doc.get("title") or ap.parent.name,
+            "latestVersion": int(doc.get("latestVersion") or 1),
+            "videoUrl": doc.get("videoUrl") or "",
+            "thumbUrl": (frames[0].get("url") if frames and isinstance(frames[0], dict) else ""),
+            "meta": doc.get("meta") or {},
+            "overallScore": analysis.get("overallScore") if analysis else None,
+            "scores": analysis.get("scores") if analysis else None,
+            "summary": analysis.get("summary") if analysis else "",
+            "visionInspected": bool(doc.get("visionInspected")),
+            "engine": doc.get("engine") or "",
+            "versionCount": len(doc.get("versions") or []),
+            "versions": doc.get("versions") or [],
+            "analysis": analysis,
+            "frames": frames,
+            "audioDips": doc.get("audioDips") or [],
+            "transcript": doc.get("transcript") or "",
+            "createdAt": doc.get("createdAt") or "",
+            "updatedAt": doc.get("updatedAt") or "",
+        })
+    drafts.sort(key=lambda d: d.get("updatedAt") or d.get("createdAt") or "", reverse=True)
+    return drafts
+
+
+def resolve_draft_video_path(draft_id):
+    """Resolve the latest version MP4 path for a saved draft."""
+    did = _safe_id(draft_id, "")
+    if not did:
+        return None
+    record = _load_draft_record(did)
+    if record:
+        vp = record.get("videoPath")
+        if vp and Path(vp).is_file():
+            return Path(vp)
+        vurl = record.get("videoUrl")
+        if vurl and (ROOT / vurl).is_file():
+            return ROOT / vurl
+    ddir = _draft_dir(did)
+    if ddir.is_dir():
+        candidates = sorted(ddir.glob("v*.mp4"), reverse=True)
+        if candidates:
+            return candidates[0]
+    return None
