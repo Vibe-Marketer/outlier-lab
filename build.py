@@ -6649,11 +6649,12 @@ def main():
                     pdt = datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
                 except ValueError:
                     pdt = None
+                thumb_local = THUMBS / f"{sc}.jpg"
                 row = {
                     "shortCode": sc,
                     "platform": it.get("platform") or plat,
                     "url": it.get("url") or "",
-                    "thumb": None,
+                    "thumb": thumb_local.name if (thumb_local.exists() and thumb_local.stat().st_size > 1200) else None,
                     "thumbUrl": it.get("thumbUrl") or "",
                     "hook": hook_of(tr, cap),
                     "transcript": tr,
@@ -6675,6 +6676,7 @@ def main():
                     "creator_username": it.get("creator_username") or handle,
                     "creator_avatar": None,
                     "creator_verified": False,
+                    "hasClip": (ROOT / "clips" / f"{sc}.mp4").exists(),
                 }
                 row["breakdown"] = it.get("breakdown") or analyze_reel(row)
                 norm_items.append(row)
@@ -6690,6 +6692,7 @@ def main():
                     "medianViews": doc.get("medianViews") or 0,
                     "totalViews": doc.get("totalViews") or 0,
                     "note": doc.get("note") or "",
+                    "history": doc.get("history") or [],
                     "items": norm_items,
                 })
 

@@ -762,11 +762,14 @@ def sync_social_account(platform, handle_or_url, workspace_id="aisimple", role="
     slug = _slug(f"{workspace_id}_{role}_{plat}_{bare}")
     out_file = SOCIALS_DIR / f"{slug}.json"
 
-    # Preserve any previously saved AI breakdowns on re-sync
+    # Preserve any previously saved AI breakdowns & historical analytics snapshots
     prev_breakdowns = {}
+    prev_history = []
     if out_file.exists():
         try:
             old_doc = json.loads(out_file.read_text())
+            if isinstance(old_doc.get("history"), list):
+                prev_history = old_doc["history"][-89:]
             for it in old_doc.get("items") or []:
                 if it.get("shortCode") and it.get("breakdown"):
                     prev_breakdowns[it["shortCode"]] = it["breakdown"]
@@ -857,6 +860,42 @@ def sync_social_account(platform, handle_or_url, workspace_id="aisimple", role="
     total_views = sum(int(i.get("plays") or 0) for i in items)
     outliers_2x = sum(1 for i in items if (i.get("ratio") or 0) >= 2.0)
 
+    # Capture durable local JPEG thumbnails in parallel so previews never break or turn black
+    try:
+        import media_capture
+        def _dl_thumb(item):
+            sc = item.get("shortCode") or ""
+            if not sc:
+                return
+            res = media_capture.ensure_thumbnail(
+                sc,
+                url=item.get("url") or "",
+                platform=item.get("platform") or plat,
+                thumb_url=item.get("thumbUrl") or "",
+            )
+            if res.get("ok") and res.get("thumb"):
+                item["thumb"] = Path(res["thumb"]).name
+            if (media_capture.CLIPS / f"{media_capture._safe_code(sc)}.mp4").exists():
+                item["hasClip"] = True
+        if items:
+            with ThreadPoolExecutor(max_workers=min(8, len(items))) as ex:
+                list(ex.map(_dl_thumb, items))
+    except Exception:
+        pass
+
+    synced_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    today_key = synced_at[:10]
+    snapshot = {
+        "date": today_key,
+        "syncedAt": synced_at,
+        "followerCount": follower_count,
+        "videoCount": len(items),
+        "medianViews": median,
+        "totalViews": total_views,
+        "outlierCount": outliers_2x,
+    }
+    history = [h for h in prev_history if h.get("date") != today_key] + [snapshot]
+
     record = {
         "workspaceId": workspace_id,
         "role": role,
@@ -865,7 +904,7 @@ def sync_social_account(platform, handle_or_url, workspace_id="aisimple", role="
         "handle": display_handle,
         "creatorName": detected_name or display_handle,
         "sourceUrl": urls[0] if urls else handle_or_url,
-        "syncedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "syncedAt": synced_at,
         "followerCount": follower_count,
         "followers": _format_compact_num(follower_count),
         "videoCount": len(items),
@@ -875,6 +914,7 @@ def sync_social_account(platform, handle_or_url, workspace_id="aisimple", role="
         "outlierCount": outliers_2x,
         "enrichedCount": enriched_count,
         "note": note,
+        "history": history[-90:],
         "items": items,
     }
     write_json(out_file, record)

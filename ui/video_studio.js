@@ -682,18 +682,21 @@
     const ai = isAiAnalyzed(reel);
     const age = reel.posted_ts ? relDate(reel.posted_ts) : (reel.posted_human || "—");
     const snippet = reel.caption || reel.hook || "Untitled video";
+    const hookHeadline = (reel.hook || snippet || "").slice(0, 82);
     return `
-      <article class="vs-video-card" data-open-video="${esc(reel.shortCode)}" tabindex="0" role="button" aria-label="Open breakdown for ${esc(snippet.slice(0, 60))}">
+      <article class="vs-video-card" data-open-video="${esc(reel.shortCode)}" data-has-clip="${reel.hasClip ? "1" : "0"}" tabindex="0" role="button" aria-label="Open breakdown for ${esc(snippet.slice(0, 60))}">
         <div class="vs-thumb-wrap">
           ${thumb
             ? `<img src="${esc(thumb)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">`
             : ""}
-          <div class="vs-thumb-fallback" style="${thumb ? "display:none" : "display:flex"}">
-            <span class="vs-thumb-fallback-icon">▶</span>
-            <span>@${esc(reel.creator_username)}</span>
+          <div class="vs-thumb-fallback vs-thumb-poster" style="${thumb ? "display:none" : "display:flex"}">
+            <span class="vs-poster-eyebrow">@${esc(reel.creator_username)} · ${esc(platformLabel(plat))}</span>
+            <span class="vs-poster-quote">“${esc(hookHeadline)}”</span>
+            <span class="vs-poster-hint">Click to inspect &amp; capture preview</span>
           </div>
           <span class="vs-plat-pill vs-plat-${esc(plat)}">${esc(platformLabel(plat))}</span>
-          ${ai ? `<span class="vs-ai-badge">✦ AI Analyzed</span>` : ""}
+          ${reel.hasClip ? `<span class="vs-preview-pill" title="Hover to preview · Playable MP4 captured">▶ Preview</span>` : ""}
+          ${ai ? `<span class="vs-ai-badge">✦ AI</span>` : ""}
           ${reel.duration ? `<span class="vs-dur-pill">${esc(fmtDur(reel.duration))}</span>` : ""}
           ${opts.removeBtn ? `<button type="button" class="vs-card-remove" data-remove-from-project="${esc(reel.shortCode)}" title="Remove from folder">✕</button>` : ""}
         </div>
@@ -712,9 +715,9 @@
   function bindVideoCardClicks(rootEl, list) {
     const byCode = new Map(list.map((r) => [r.shortCode, r]));
     rootEl.querySelectorAll("[data-open-video]").forEach((card) => {
+      const sc = card.getAttribute("data-open-video");
       const open = (e) => {
         if (e.target.closest("[data-remove-from-project]")) return;
-        const sc = card.getAttribute("data-open-video");
         const reel = byCode.get(sc);
         if (reel) openVideoBreakdown(reel, list);
       };
@@ -725,6 +728,35 @@
           open(e);
         }
       });
+      // Smooth hover-to-play muted video preview when local MP4 clip is captured
+      if (card.getAttribute("data-has-clip") === "1") {
+        let hoverTimer = null;
+        card.addEventListener("mouseenter", () => {
+          hoverTimer = setTimeout(() => {
+            const wrap = card.querySelector(".vs-thumb-wrap");
+            if (!wrap || wrap.querySelector("video.vs-hover-video")) return;
+            const vid = document.createElement("video");
+            vid.className = "vs-hover-video";
+            vid.src = `clips/${encodeURIComponent(sc)}.mp4`;
+            vid.muted = true;
+            vid.loop = true;
+            vid.playsInline = true;
+            vid.autoplay = true;
+            vid.preload = "metadata";
+            wrap.appendChild(vid);
+            vid.play().catch(() => {});
+          }, 180);
+        });
+        card.addEventListener("mouseleave", () => {
+          if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+          const vid = card.querySelector("video.vs-hover-video");
+          if (vid) {
+            try { vid.pause(); } catch {}
+            vid.removeAttribute("src");
+            vid.remove();
+          }
+        });
+      }
     });
   }
 
@@ -1064,8 +1096,8 @@
                 ${current.hasClip
                   ? `<video controls playsinline preload="metadata" poster="${esc(thumb)}" src="clips/${esc(current.shortCode)}.mp4"></video>`
                   : thumb
-                    ? `<img src="${esc(thumb)}" alt="" />`
-                    : `<div class="vs-thumb-fallback" style="display:flex"><span class="vs-thumb-fallback-icon">▶</span><span>@${esc(current.creator_username)}</span></div>`
+                    ? `<img src="${esc(thumb)}" alt="" /><button type="button" class="vs-capture-overlay-btn" id="vs-stage-capture">⬇ Capture Playable Video (MP4)</button>`
+                    : `<div class="vs-thumb-fallback vs-thumb-poster" style="display:flex"><span class="vs-poster-eyebrow">@${esc(current.creator_username)}</span><span class="vs-poster-quote">“${esc((current.hook || current.caption || "").slice(0, 90))}”</span><button type="button" class="vs-btn vs-btn-primary vs-btn-xs vs-mt-8" id="vs-stage-capture">⬇ Capture Video &amp; Preview</button></div>`
                 }
               </div>
 
@@ -1087,6 +1119,10 @@
                 <button type="button" class="vs-action-btn vs-action-primary" id="vs-act-script">
                   <span>✦ Create Script</span><kbd>C</kbd>
                 </button>
+                ${current.hasClip
+                  ? `<a class="vs-action-btn" id="vs-act-download" href="clips/${esc(current.shortCode)}.mp4" download="${esc(current.creator_username)}_${esc(current.shortCode)}.mp4" style="text-decoration:none"><span>⬇ Download Video (MP4)</span><kbd>MP4</kbd></a>`
+                  : `<button type="button" class="vs-action-btn" id="vs-act-capture"><span>⬇ Capture Video (MP4)</span><kbd>V</kbd></button>`
+                }
                 <button type="button" class="vs-action-btn ${isShort ? "is-active" : ""}" id="vs-act-shortlist">
                   <span>${isShort ? "★ Shortlisted Idea" : "☆ Shortlist Idea"}</span><kbd>S</kbd>
                 </button>
@@ -1242,7 +1278,35 @@
         if (current.url) window.open(current.url, "_blank", "noopener,noreferrer");
       };
 
+      const doCaptureClip = async () => {
+        const b1 = overlay.querySelector("#vs-act-capture");
+        const b2 = overlay.querySelector("#vs-stage-capture");
+        [b1, b2].forEach((b) => { if (b) { b.disabled = true; b.innerHTML = `<span>⏳ Capturing preview &amp; MP4…</span>`; } });
+        try {
+          const res = await apiPost("/api/media/capture", {
+            shortCode: current.shortCode,
+            url: current.url || "",
+            platform: getPlatform(current),
+            thumbUrl: current.thumbUrl || "",
+          });
+          if (res?.thumbUrl) current.thumb = res.thumbUrl;
+          if (res?.ok && res?.hasClip) {
+            current.hasClip = true;
+            toast("Captured playable MP4 — ready to watch & download!", "success");
+            renderOverlay();
+          } else {
+            toast(res?.message || "Captured thumbnail preview (MP4 requires source login or unsupported host)", res?.thumbUrl ? "info" : "error");
+            renderOverlay();
+          }
+        } catch (err) {
+          toast(err.message || "Capture failed — confirm local server is running on :4747", "error");
+          renderOverlay();
+        }
+      };
+
       overlay.querySelector("#vs-act-script").addEventListener("click", doCreateScript);
+      overlay.querySelector("#vs-act-capture")?.addEventListener("click", doCaptureClip);
+      overlay.querySelector("#vs-stage-capture")?.addEventListener("click", doCaptureClip);
       overlay.querySelector("#vs-act-shortlist").addEventListener("click", doShortlist);
       overlay.querySelector("#vs-act-project").addEventListener("click", doAddProject);
       overlay.querySelector("#vs-act-hook").addEventListener("click", doSaveHook);
@@ -1756,6 +1820,7 @@
           </div>
           <div class="vs-head-controls">
             <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-vid-add-url">+ Add Video URL</button>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-capture-thumbs" title="Download any missing local video thumbnails">↻ Capture Previews</button>
             <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-channels">Manage Channels</button>
             <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-toggle-filters">${f.open ? "Hide Filters" : "Show Filters"}</button>
             <select id="vs-vid-sort" class="vs-select vs-select-sm" aria-label="Sort videos">
@@ -1868,6 +1933,21 @@
     bindVideoCardClicks(container, filtered);
 
     container.querySelector("#vs-vid-add-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderVideos(container)));
+    container.querySelector("#vs-vid-capture-thumbs")?.addEventListener("click", async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      b.textContent = "Capturing…";
+      try {
+        const res = await apiPost("/api/media/backfill-thumbs", {});
+        toast(`Previews ready: captured ${res.captured || 0} new (${res.totalThumbsOnDisk || 0} total on disk)`, "success");
+        if (res.captured > 0) setTimeout(() => location.reload(), 600);
+      } catch (err) {
+        toast(err.message || "Preview capture failed", "error");
+      } finally {
+        b.disabled = false;
+        b.textContent = "↻ Capture Previews";
+      }
+    });
     container.querySelector("#vs-vid-channels")?.addEventListener("click", () => navigate("channels"));
     container.querySelector("#vs-vid-toggle-filters")?.addEventListener("click", () => { f.open = !f.open; renderVideos(container); });
     container.querySelector("#vs-vid-sort")?.addEventListener("change", (e) => { f.sort = e.target.value; refreshGridOnly(); });
@@ -3782,12 +3862,20 @@
     const cur = getStudioState();
     const plat = (account.platform || "instagram").toLowerCase();
     const handle = String(account.handle || "").replace(/^@/, "");
+    const safeItems = (Array.isArray(items) && items.length ? items : (account.items || [])).map((it) => normalizeRow({
+      ...it,
+      platform: it.platform || plat,
+      creator_username: it.creator_username || handle,
+      creator_handle: it.creator_handle || handle,
+    }, cur.breakdownOverrides));
     const record = {
       ...account,
       platform: plat,
       handle: "@" + handle,
-      videoCount: Number(account.videoCount != null ? account.videoCount : items.length),
+      videoCount: Number(account.videoCount != null ? account.videoCount : safeItems.length),
       syncedAt: account.syncedAt || new Date().toISOString(),
+      history: Array.isArray(account.history) ? account.history : [],
+      items: safeItems,
     };
     const nextSocials = [
       record,
@@ -3801,7 +3889,7 @@
       videoCount: record.videoCount,
       followers: record.followers || fmtNum(record.followerCount || 0),
       medianViews: record.medianViewsFormatted || fmtNum(record.medianViews || 0),
-      note: record.note || `Pulled ${items.length} real videos via live sync`,
+      note: record.note || `Pulled ${safeItems.length} real videos via live sync`,
     };
     updateStudioState({
       connectedSocials: nextSocials,
@@ -3932,6 +4020,64 @@
             <div class="vs-mt-12"><button type="button" class="vs-btn vs-btn-primary" id="vs-soc-empty-btn">+ Connect Social Account</button></div>
           </div>`}
 
+        ${(() => {
+          const ownedVideos = [];
+          const seenOwn = new Set();
+          socials.forEach((s) => {
+            (s.items || []).forEach((it) => {
+              const nr = normalizeRow({ ...it, platform: it.platform || s.platform, creator_username: it.creator_username || String(s.handle || "").replace(/^@/, "") }, st.breakdownOverrides);
+              if (nr.shortCode && !seenOwn.has(nr.shortCode)) {
+                seenOwn.add(nr.shortCode);
+                ownedVideos.push(nr);
+              }
+            });
+          });
+          ownedVideos.sort((a, b) => (b.ratio || 0) - (a.ratio || 0) || (b.plays || 0) - (a.plays || 0));
+          return `
+            <section class="vs-stack-sm vs-mt-16">
+              <div class="vs-row-between">
+                <div>
+                  <h2 class="vs-h2">Your Account Videos &amp; Previews (${ownedVideos.length})</h2>
+                  <p class="vs-muted-sm">Click any video to open Breakdown Studio, watch/capture the local MP4, or repurpose into a new script.</p>
+                </div>
+              </div>
+              ${ownedVideos.length
+                ? `<div class="vs-video-grid-4" id="vs-own-videos-grid">${ownedVideos.map((r) => renderVideoCardHtml(r)).join("")}</div>`
+                : `<div class="vs-empty-box"><strong>No synced account videos yet</strong><p class="vs-muted-sm">Click <strong>↻ Sync Now</strong> on any connected account above (or <strong>+ Connect Social Account</strong>) to pull your real videos and local thumbnails here.</p></div>`
+              }
+            </section>
+          `;
+        })()}
+
+        <section class="vs-card-box vs-mt-16 vs-stack-sm">
+          <div class="vs-row-between">
+            <div>
+              <span class="vs-eyebrow">Analytics Coverage</span>
+              <h3 class="vs-h3">Live Public Analytics Today + Full Private Creator Analytics</h3>
+            </div>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-soc-open-composio">Connect OAuth Analytics →</button>
+          </div>
+          <div class="vs-split-2">
+            <div class="vs-card-box" style="background:var(--surface-2, #f7f6f2)">
+              <strong style="font-size:13.5px">✓ Working Live Today ($0 · No API Key)</strong>
+              <ul class="vs-muted-sm vs-mt-6" style="padding-left:18px;line-height:1.65">
+                <li>Real Followers / Subscribers, Views, Likes, Comments &amp; Engagement Rate</li>
+                <li>Outlier Multiple vs your own channel median + Views-Per-Hour (VPH)</li>
+                <li>Automatic daily snapshot history stored every time you sync</li>
+                <li>Content Strategy Audits by Topic, Hook, Format &amp; Scriptwriting Tactics</li>
+              </ul>
+            </div>
+            <div class="vs-card-box" style="background:var(--surface-2, #f7f6f2)">
+              <strong style="font-size:13.5px">⚡ Full Private Analytics (OAuth via Composio)</strong>
+              <ul class="vs-muted-sm vs-mt-6" style="padding-left:18px;line-height:1.65">
+                <li><strong>YouTube Analytics:</strong> Watch time, AVD / retention curves, Impressions &amp; CTR, Traffic sources, Revenue</li>
+                <li><strong>Instagram / Facebook Insights:</strong> Reach, Saves, Shares, Profile visits, Non-follower %, Demographics</li>
+                <li><strong>Meta Ads:</strong> Spend, ROAS, Thumbstop rate, CPA &amp; active ad creative performance</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
         <details class="vs-card-box vs-mt-16" ${st.syncLogs.length ? "open" : ""}>
           <summary class="vs-summary-toggle"><strong>Sync Log</strong> <span class="vs-muted-sm">(${st.syncLogs.length} verified sync event${st.syncLogs.length === 1 ? "" : "s"})</span></summary>
           ${st.syncLogs.length ? `
@@ -3958,6 +4104,13 @@
 
     container.querySelector("#vs-soc-add-btn")?.addEventListener("click", () => openConnectSocialModal(() => renderSocials(container)));
     container.querySelector("#vs-soc-empty-btn")?.addEventListener("click", () => openConnectSocialModal(() => renderSocials(container)));
+    container.querySelector("#vs-soc-open-composio")?.addEventListener("click", () => navigate("settings"));
+    const ownGrid = container.querySelector("#vs-own-videos-grid");
+    if (ownGrid) {
+      const ownList = [];
+      socials.forEach((s) => (s.items || []).forEach((it) => ownList.push(normalizeRow({ ...it, platform: it.platform || s.platform, creator_username: it.creator_username || String(s.handle || "").replace(/^@/, "") }, st.breakdownOverrides))));
+      bindVideoCardClicks(ownGrid, ownList);
+    }
 
     container.querySelectorAll("[data-sync-own]").forEach((b) => b.addEventListener("click", async () => {
       const s = socials[Number(b.getAttribute("data-sync-own"))];
@@ -4086,16 +4239,24 @@
       .vs-video-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md, 0 10px 30px rgba(24,24,27,0.08)); border-color: var(--border-strong, #d4d1c7); }
       .vs-thumb-wrap { position: relative; aspect-ratio: 9 / 14; background: #19191b; overflow: hidden; }
       .vs-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .vs-hover-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; background: #000; }
       .vs-thumb-fallback { position: absolute; inset: 0; align-items: center; justify-content: center; flex-direction: column; gap: 6px; color: #ddd; background: linear-gradient(155deg, #252529, #151517); font-size: 13px; font-weight: 700; }
+      .vs-thumb-poster { padding: 18px 14px; text-align: left; align-items: flex-start; justify-content: flex-end; gap: 8px; background: linear-gradient(155deg, #2b2926 0%, #1c1b19 60%, #141312 100%); }
+      .vs-poster-eyebrow { font-size: 10.5px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; color: var(--gold, #ffc71d); }
+      .vs-poster-quote { font-family: var(--font-display, "Sora", sans-serif); font-size: 13.5px; font-weight: 600; line-height: 1.4; color: #f7f6f2; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+      .vs-poster-hint { font-size: 11px; font-weight: 600; color: rgba(247,246,242,0.58); }
       .vs-thumb-fallback-icon { width: 40px; height: 40px; border-radius: 999px; background: rgba(255,199,29,0.2); color: var(--gold, #ffc71d); display: grid; place-items: center; font-size: 16px; }
-      .vs-plat-pill { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.03em; background: rgba(20,20,22,0.78); color: #fff; }
+      .vs-preview-pill { position: absolute; bottom: 8px; left: 8px; z-index: 3; background: rgba(24,24,27,0.82); color: #ffc71d; border: 1px solid rgba(255,199,29,0.35); padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.02em; backdrop-filter: blur(4px); }
+      .vs-capture-overlay-btn { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); z-index: 3; background: rgba(24,24,27,0.88); color: #ffc71d; border: 1px solid rgba(255,199,29,0.45); padding: 7px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; backdrop-filter: blur(6px); box-shadow: 0 6px 20px rgba(0,0,0,0.35); }
+      .vs-capture-overlay-btn:hover { background: #18181b; border-color: #ffc71d; }
+      .vs-plat-pill { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.03em; background: rgba(20,20,22,0.78); color: #fff; z-index: 3; }
       .vs-thumb-wrap .vs-plat-pill { position: absolute; top: 10px; left: 10px; }
       .vs-plat-youtube { background: #dc2626; color: #fff; }
       .vs-plat-instagram { background: #c026d3; color: #fff; }
       .vs-plat-tiktok { background: #111827; color: #fff; }
       .vs-plat-facebook { background: #2563eb; color: #fff; }
-      .vs-ai-badge { position: absolute; top: 10px; right: 10px; background: var(--gold, #ffc71d); color: #18181b; padding: 3px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; }
-      .vs-dur-pill { position: absolute; bottom: 8px; right: 8px; background: rgba(16,16,18,0.78); color: #fff; font-family: var(--font-mono, monospace); font-size: 10.5px; padding: 2px 6px; border-radius: 6px; }
+      .vs-ai-badge { position: absolute; top: 10px; right: 10px; z-index: 3; background: var(--gold, #ffc71d); color: #18181b; padding: 3px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; }
+      .vs-dur-pill { position: absolute; bottom: 8px; right: 8px; z-index: 3; background: rgba(16,16,18,0.78); color: #fff; font-family: var(--font-mono, monospace); font-size: 10.5px; padding: 2px 6px; border-radius: 6px; }
       .vs-card-remove { position: absolute; bottom: 8px; left: 8px; width: 24px; height: 24px; border-radius: 999px; background: rgba(20,20,22,0.82); color: #fff; font-size: 11px; font-weight: 800; }
       .vs-card-body { padding: 12px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
       .vs-card-caption { font-size: 13px; font-weight: 600; line-height: 1.4; color: var(--ink, #18181b); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 36px; }

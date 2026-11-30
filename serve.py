@@ -39,6 +39,7 @@ import social_sync
 import vidiq_engine
 import zerodrive_bridge
 import composio_bridge
+import media_capture
 
 ROOT = Path(__file__).resolve().parent
 ENV_FILE = ROOT / ".env"
@@ -396,10 +397,43 @@ class AdminHandler(BaseHTTPRequestHandler):
                 ".jpg": "image/jpeg",
                 ".jpeg": "image/jpeg",
                 ".png": "image/png",
+                ".webp": "image/webp",
                 ".mp4": "video/mp4",
                 ".svg": "image/svg+xml",
             }.get(ext, "application/octet-stream")
-            self._html(200, safe_path.read_bytes(), content_type=ct)
+            file_size = safe_path.stat().st_size
+            range_hdr = self.headers.get("Range")
+            if range_hdr and range_hdr.startswith("bytes=") and file_size > 0:
+                try:
+                    spec = range_hdr.replace("bytes=", "", 1).split(",")[0].strip()
+                    start_s, end_s = spec.split("-", 1)
+                    start = int(start_s) if start_s else 0
+                    end = int(end_s) if end_s else file_size - 1
+                    start = max(0, min(start, file_size - 1))
+                    end = max(start, min(end, file_size - 1))
+                    length = end - start + 1
+                    with open(safe_path, "rb") as fh:
+                        fh.seek(start)
+                        chunk = fh.read(length)
+                    self.send_response(206)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                except Exception:
+                    pass
+            data = safe_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(len(data)))
+            if ct.startswith("text/html"):
+                self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
             return
 
         self._json(404, {"error": "not_found"})
@@ -1122,6 +1156,32 @@ class AdminHandler(BaseHTTPRequestHandler):
                 )
             self.server.refresh_process = p
             self._json(200, {"ok": True, "pid": p.pid, "logPath": str(log_path), "scope": scope, "creatorCount": len(selected)})
+            return
+
+        if path == "/api/media/capture":
+            data = self._body()
+            sc = (data.get("shortCode") or "").strip()
+            url = (data.get("url") or "").strip()
+            platform = (data.get("platform") or "").strip().lower()
+            video_url = (data.get("videoUrl") or "").strip()
+            thumb_url = (data.get("thumbUrl") or "").strip()
+            if not sc:
+                self._json(400, {"ok": False, "message": "Provide a shortCode."})
+                return
+            res = media_capture.capture_video_clip(
+                sc, url=url, platform=platform, video_url=video_url, thumb_url=thumb_url
+            )
+            self._json(200, res)
+            return
+
+        if path == "/api/media/backfill-thumbs":
+            res = media_capture.backfill_missing_thumbnails(max_workers=12)
+            if res.get("captured", 0) > 0:
+                try:
+                    subprocess.run([sys.executable, str(ROOT / "build.py")], cwd=str(ROOT), capture_output=True, timeout=90)
+                except Exception:
+                    pass
+            self._json(200, res)
             return
 
         self._json(404, {"error": "not_found"})

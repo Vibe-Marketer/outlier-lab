@@ -1,0 +1,52 @@
+{
+  "workspaceId": "aisimple",
+  "role": "owned",
+  "scope": "all",
+  "platform": "tiktok",
+  "handle": "@aisimple.co",
+  "creatorName": "aisimple.co",
+  "sourceUrl": "https://www.tiktok.com/@aisimple.co",
+  "syncedAt": "2026-11-30T18:09:12Z",
+  "followerCount": 2,
+  "followers": "2",
+  "videoCount": 1,
+  "medianViews": 717,
+  "medianViewsFormatted": "717",
+  "totalViews": 717,
+  "outlierCount": 0,
+  "enrichedCount": 1,
+  "note": "",
+  "history": [
+    {
+      "date": "2026-11-30",
+      "syncedAt": "2026-11-30T18:09:12Z",
+      "followerCount": 2,
+      "videoCount": 1,
+      "medianViews": 717,
+      "totalViews": 717,
+      "outlierCount": 0
+    }
+  ],
+  "items": [
+    {
+      "shortCode": "ti_7394965343199890719",
+      "id": "ti_7394965343199890719",
+      "platform": "tiktok",
+      "creator_username": "aisimple.co",
+      "creator_name": "aisimple.co",
+      "url": "https://www.tiktok.com/@aisimple.co/video/7394965343199890719",
+      "title": "Starting an Ai Automation Agency is the last thing you should do! #ai...",
+      "caption": "Starting an Ai Automation Agency is the last thing you should do! #aiagency #ai",
+      "transcript": "",
+      "transcript_source": "caption",
+      "plays": 717,
+      "likes": 18,
+      "comments": 0,
+      "duration": 54,
+      "timestamp": "2024-07-23T22:42:36Z",
+      "thumbUrl": "https://p19-common-sign.tiktokcdn-us.com/tos-useast8-p-0068-tx2/a4a11b2e5b0e4faf8d7ca0ff2bbc70c4_1721774558~tplv-tiktokx-origin.image?dr=9636&x-expires=1796234400&x-signature=ZI0uZQrAbGR9S%2FsBh6i0j6A89kc%3D&t=4d5b0474&ps=13740610&shp=81f88b70&shcp=43f4a2f9&idc=useast5",
+      "ratio": 1.0,
+      "thumb": "ti_7394965343199890719.jpg"
+    }
+  ]
+}
