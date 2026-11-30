@@ -3859,7 +3859,11 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           </div>
         `;
       } else if (state.tab === 'composio') {
-        const activeSlugs = new Set(state.compConns.map((c) => String(c.toolkitSlug || c.appName || '').toLowerCase()));
+        const activeConnsOnly = (state.compConns || []).filter((c) => {
+          const s = String(c.status || '').toUpperCase();
+          return s === 'ACTIVE' || s === 'CONNECTED';
+        });
+        const activeSlugs = new Set(activeConnsOnly.map((c) => String(c.toolkitSlug || c.appName || '').toLowerCase()));
         bodyHtml = `
           <div class="cos-grid-2" style="margin-bottom:18px;">
             <div class="cos-card">
@@ -3873,7 +3877,10 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             </div>
 
             <div class="cos-card">
-              <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0 0 10px;">Connected Accounts (${state.compConns.length})</h3>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">Connected Accounts (${state.compConns.length})</h3>
+                <button type="button" class="cos-btn cos-btn--sm" id="cp-refresh-conns">↻ Refresh</button>
+              </div>
               <div class="cos-list" style="max-height:190px;overflow-y:auto;">
                 ${state.compConns.length ? state.compConns.map((c) => `
                   <div class="cos-list-row" style="padding:9px 12px;">
@@ -3883,7 +3890,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
                     </div>
                     <span class="cos-pill cos-pill--ok">${esc(c.status || 'ACTIVE')}</span>
                   </div>
-                `).join('') : '<div style="font-size:13px;color:#787479;">No active OAuth connections yet. Connect any toolkit below.</div>'}
+                `).join('') : '<div style="font-size:13px;color:#787479;">No active OAuth connections yet. Connect any toolkit below, then click ↻ Refresh.</div>'}
               </div>
             </div>
           </div>
@@ -3892,18 +3899,26 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
               <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">Toolkit Gallery (${state.compToolkits.length})</h3>
               <div class="cos-row">
-                <input type="search" id="cp-tk-search" class="cos-input" style="width:220px;" placeholder="Filter toolkits…" value="${esc(state.compSearch)}" />
+                <input type="search" id="cp-tk-search" class="cos-input" style="width:220px;" placeholder="Search toolkits (youtube, instagram, tiktok)…" value="${esc(state.compSearch)}" />
                 <button type="button" class="cos-btn cos-btn--sm" id="cp-tk-go">Search</button>
               </div>
             </div>
             <div class="cos-grid-3">
               ${state.compToolkits.slice(0, 18).map((tk) => {
-                const connected = activeSlugs.has(String(tk.slug || '').toLowerCase());
+                const slugLow = String(tk.slug || '').toLowerCase();
+                const connected = activeSlugs.has(slugLow);
+                const schemes = Array.isArray(tk.authSchemes) ? tk.authSchemes.map((s) => String(s).toUpperCase()) : [];
+                const isNoAuth = schemes.length > 0 && schemes.every((s) => s === 'NO_AUTH');
                 return `
                   <div class="cos-card" style="padding:14px;">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
                       <strong style="font-size:14px;">${esc(tk.name || tk.slug)}</strong>
-                      ${connected ? '<span class="cos-pill cos-pill--ok">Connected</span>' : `<button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-cp-connect="${esc(tk.slug)}">Connect</button>`}
+                      ${connected
+                        ? '<span class="cos-pill cos-pill--ok">Connected</span>'
+                        : isNoAuth
+                          ? `<button type="button" class="cos-btn cos-btn--sm" data-cp-browse-tools="${esc(tk.slug)}" title="No OAuth needed — tools are already ready">✓ Ready · Tools</button>`
+                          : `<button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-cp-connect="${esc(tk.slug)}">Connect</button>`
+                      }
                     </div>
                     <div style="font-size:12px;color:#686469;line-height:1.4;">${esc((tk.description || tk.category || '').slice(0, 100))}</div>
                   </div>
@@ -4147,15 +4162,111 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           draw();
         });
       }
+      const cpRefresh = container.querySelector('#cp-refresh-conns');
+      if (cpRefresh) {
+        cpRefresh.addEventListener('click', async () => {
+          cpRefresh.disabled = true;
+          await loadComposioData();
+          draw();
+          OL.toast('Refreshed Composio connections', 'success');
+        });
+      }
+      const cpTkSearchInp = container.querySelector('#cp-tk-search');
+      if (cpTkSearchInp) {
+        cpTkSearchInp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            container.querySelector('#cp-tk-go')?.click();
+          }
+        });
+      }
+      container.querySelectorAll('[data-cp-browse-tools]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const slug = btn.getAttribute('data-cp-browse-tools');
+          const inp = container.querySelector('#cp-tool-tk');
+          if (inp) inp.value = slug;
+          try {
+            const res = await safeApi(`/api/composio/tools?toolkit=${encodeURIComponent(slug)}`);
+            state.compTools = res.tools || [];
+            OL.toast(`Loaded ${state.compTools.length} built-in tools for ${slug} (no OAuth required)`, 'success');
+            draw();
+          } catch (err) {
+            OL.toast(`Tool lookup failed: ${err.message}`, 'error');
+          }
+        });
+      });
+      const openCustomAuthModal = (slug, res) => {
+        const fields = Array.isArray(res.requiredFields) ? res.requiredFields : [];
+        OL.openModal({
+          title: `Connect ${slug} (${res.authScheme || 'Custom Auth'})`,
+          subtitle: res.message || `Composio requires your own app credentials for ${slug}.`,
+          width: '520px',
+          bodyHtml: `
+            <form id="cp-custom-auth-form" class="cos-stack">
+              ${fields.map((f) => `
+                <div class="cos-field">
+                  <label>${esc(f.displayName || f.name)} *</label>
+                  <input type="${/secret|key|token|password/i.test(f.name) ? 'password' : 'text'}" name="${esc(f.name)}" class="cos-input" required placeholder="${esc(f.displayName || f.name)}" />
+                  ${f.description ? `<div style="font-size:11.5px;color:#686469;margin-top:4px;">${esc(f.description.slice(0, 180))}</div>` : ''}
+                </div>
+              `).join('')}
+              <div style="font-size:12px;color:#686469;line-height:1.5;">
+                Tip: You can also configure this once inside <a href="https://platform.composio.dev" target="_blank" rel="noopener">platform.composio.dev ↗</a> under Auth Configs, then click Connect here.
+              </div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+                <button type="button" class="cos-btn" data-cp-cancel>Cancel</button>
+                <button type="submit" class="cos-btn cos-btn--primary" id="cp-custom-submit">Save &amp; Connect →</button>
+              </div>
+            </form>`,
+          onMount: (modal) => {
+            modal.querySelector('[data-cp-cancel]')?.addEventListener('click', () => OL.closeModal());
+            modal.querySelector('#cp-custom-auth-form')?.addEventListener('submit', async (ev) => {
+              ev.preventDefault();
+              const creds = {};
+              fields.forEach((f) => {
+                const el = modal.querySelector(`[name="${f.name}"]`);
+                if (el) creds[f.name] = el.value.trim();
+              });
+              const sub = modal.querySelector('#cp-custom-submit');
+              sub.disabled = true;
+              sub.textContent = 'Connecting…';
+              try {
+                const r2 = await safeApi('/api/composio/connect', {
+                  toolkit: slug,
+                  redirectUrl: window.location.href,
+                  authScheme: res.authScheme || '',
+                  credentials: creds,
+                });
+                if (r2.redirectUrl) {
+                  OL.closeModal();
+                  window.open(r2.redirectUrl, '_blank', 'noopener');
+                  OL.toast(`Opened connect window for ${slug}`, 'success');
+                } else {
+                  OL.toast(r2.message || `Connected ${slug}`, r2.ok ? 'success' : 'error');
+                  if (r2.ok) OL.closeModal();
+                }
+              } catch (err) {
+                OL.toast(`Connect failed: ${err.message}`, 'error');
+                sub.disabled = false;
+                sub.textContent = 'Save & Connect →';
+              }
+            });
+          },
+        });
+      };
       container.querySelectorAll('[data-cp-connect]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const slug = btn.getAttribute('data-cp-connect');
           btn.disabled = true;
           try {
             const res = await safeApi('/api/composio/connect', { toolkit: slug, redirectUrl: window.location.href });
-            if (res.redirectUrl) {
+            if (res.noAuth) {
+              OL.toast(res.message || `${slug} requires no auth — ready to use!`, 'success');
+            } else if (res.requiresCustomAuth) {
+              openCustomAuthModal(slug, res);
+            } else if (res.redirectUrl) {
               window.open(res.redirectUrl, '_blank', 'noopener');
-              OL.toast(`Opened OAuth connect window for ${slug}`, 'success');
+              OL.toast(`Opened connect window for ${slug} — click ↻ Refresh after approving`, 'success');
             } else {
               OL.toast(res.message || `Connection initiated for ${slug}`, res.ok ? 'success' : 'error');
             }

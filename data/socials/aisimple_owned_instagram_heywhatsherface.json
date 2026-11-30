@@ -1,0 +1,31 @@
+{
+  "workspaceId": "aisimple",
+  "role": "owned",
+  "scope": "all",
+  "platform": "instagram",
+  "handle": "@heywhatsherface",
+  "creatorName": "@heywhatsherface",
+  "sourceUrl": "https://www.instagram.com/heywhatsherface/reels/",
+  "syncedAt": "2026-11-30T19:19:10Z",
+  "followerCount": 0,
+  "followers": "",
+  "videoCount": 0,
+  "medianViews": 0,
+  "medianViewsFormatted": "",
+  "totalViews": 0,
+  "outlierCount": 0,
+  "enrichedCount": 0,
+  "note": "Instagram profile saved. Run Admin \u2192 Refresh (Apify) to pull full 28-day Instagram Reel stats.",
+  "history": [
+    {
+      "date": "2026-11-30",
+      "syncedAt": "2026-11-30T19:19:10Z",
+      "followerCount": 0,
+      "videoCount": 0,
+      "medianViews": 0,
+      "totalViews": 0,
+      "outlierCount": 0
+    }
+  ],
+  "items": []
+}

@@ -1,0 +1,31 @@
+{
+  "workspaceId": "aisimple",
+  "role": "owned",
+  "scope": "all",
+  "platform": "facebook",
+  "handle": "@andrewnaegele",
+  "creatorName": "@andrewnaegele",
+  "sourceUrl": "https://facebook.com/andrewnaegele/reels",
+  "syncedAt": "2026-11-30T19:20:11Z",
+  "followerCount": 0,
+  "followers": "",
+  "videoCount": 0,
+  "medianViews": 0,
+  "medianViewsFormatted": "",
+  "totalViews": 0,
+  "outlierCount": 0,
+  "enrichedCount": 0,
+  "note": "Facebook saved \u2014 public Page Reels sync automatically; personal profiles or login-gated Pages require setting OUTLIER_COOKIES_BROWSER=chrome in .env.",
+  "history": [
+    {
+      "date": "2026-11-30",
+      "syncedAt": "2026-11-30T19:20:11Z",
+      "followerCount": 0,
+      "videoCount": 0,
+      "medianViews": 0,
+      "totalViews": 0,
+      "outlierCount": 0
+    }
+  ],
+  "items": []
+}

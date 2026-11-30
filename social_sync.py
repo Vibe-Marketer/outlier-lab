@@ -1511,3 +1511,612 @@ def discover_creators(query="", platform="youtube", mode="search", limit=12):
             else "; ".join(notes[:2])
         ),
     }
+
+
+# ──────────────────── GLOBAL PUBLIC OUTLIER VIDEO SEARCH ($0) ────────────────────
+
+def _ddg_video_urls(site_expr, query, url_pattern, limit=10, timeout=10):
+    """Discover real public TikTok / Instagram Reel / Facebook Reel URLs via DuckDuckGo HTML."""
+    q = f"{site_expr} {query}".strip()
+    ddg_url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": q})
+    req = urllib.request.Request(
+        ddg_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    found = []
+    seen = set()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return found
+
+    # Extract redirected uddg URLs and raw hrefs + nearby title snippets
+    candidates = re.findall(r'uddg=([^&"\']+)', raw_html)
+    for enc in candidates:
+        u = urllib.parse.unquote(enc)
+        m = re.search(url_pattern, u, re.I)
+        if not m:
+            continue
+        clean = m.group(0).split("?")[0].rstrip("/") + "/"
+        if clean in seen:
+            continue
+        seen.add(clean)
+        found.append(clean)
+        if len(found) >= limit:
+            break
+    if len(found) < limit:
+        for m in re.finditer(url_pattern, raw_html, re.I):
+            clean = m.group(0).split("?")[0].rstrip("/") + "/"
+            if clean in seen:
+                continue
+            seen.add(clean)
+            found.append(clean)
+            if len(found) >= limit:
+                break
+    return found
+
+
+def _search_youtube_videos_live(query, shorts_only=False, limit=16, timeout=30):
+    ytdlp = _ytdlp_bin()
+    if not ytdlp:
+        return []
+    targets = []
+    if shorts_only:
+        tag_slug = re.sub(r"[^a-z0-9]+", "", query.lower())[:40]
+        if tag_slug:
+            targets.append(f"https://www.youtube.com/hashtag/{tag_slug}/shorts")
+        targets.append("https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(f"{query} shorts") + "&sp=EgQQARgB")
+    else:
+        targets.append(f"ytsearch{max(limit, 18)}:{query}")
+
+    out = []
+    seen = set()
+
+    def _run_target(target_url):
+        cmd = [
+            ytdlp,
+            "--flat-playlist",
+            "--playlist-end", str(max(limit, 16)),
+            "--dump-json",
+            "--no-warnings",
+            "--ignore-errors",
+            target_url,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_ytdlp_env())
+        except Exception:
+            return []
+        entries = []
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return entries
+
+    raw_entries = []
+    if len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            for chunk in pool.map(_run_target, targets):
+                raw_entries.extend(chunk)
+    else:
+        raw_entries = _run_target(targets[0])
+
+    for e in raw_entries:
+        vid = str(e.get("id") or "").strip()
+        if not vid or vid in seen or len(vid) < 6:
+            continue
+        seen.add(vid)
+        dur = int(round(float(e.get("duration") or 0))) if e.get("duration") else 0
+        url = e.get("url") or e.get("webpage_url") or f"https://www.youtube.com/watch?v={vid}"
+        if not url.startswith("http"):
+            url = f"https://www.youtube.com/watch?v={vid}"
+        is_short = ("/shorts/" in url) or (0 < dur <= 90)
+        plays = int(e.get("view_count") or 0)
+        likes = int(e.get("like_count") or 0)
+        comments = int(e.get("comment_count") or 0)
+        creator = (e.get("uploader_id") or e.get("channel") or e.get("uploader") or "youtube").lstrip("@")
+        title = (e.get("title") or "").strip()
+        if not title:
+            continue
+        thumbs = e.get("thumbnails") or []
+        thumb_url = e.get("thumbnail") or (thumbs[-1].get("url") if thumbs and isinstance(thumbs[-1], dict) else "") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        upload_date = str(e.get("upload_date") or "")
+        posted_ts = 0
+        if len(upload_date) == 8 and upload_date.isdigit():
+            try:
+                posted_ts = int(time.mktime(time.strptime(upload_date, "%Y%m%d")))
+            except Exception:
+                posted_ts = 0
+        out.append({
+            "shortCode": f"yt_{vid}",
+            "platform": "youtube",
+            "isShort": is_short,
+            "url": url,
+            "thumbUrl": thumb_url,
+            "caption": title,
+            "hook": title,
+            "transcript": "",
+            "plays": plays,
+            "likes": likes,
+            "comments": comments,
+            "engagements": likes + comments,
+            "duration": dur,
+            "posted_ts": posted_ts,
+            "creator_username": creator,
+            "creator_handle": creator,
+            "creator_name": e.get("channel") or e.get("uploader") or creator,
+            "followerCount": _extract_follower_count(e),
+            "source": "youtube_shorts_live" if is_short else "youtube_live",
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _search_tiktok_videos_live(query, limit=8):
+    urls = _ddg_video_urls(
+        "site:tiktok.com",
+        f'"{query}" video',
+        r"https?://(?:www\.)?tiktok\.com/@[A-Za-z0-9_.-]+/video/\d+",
+        limit=limit,
+    )
+    if not urls:
+        urls = _ddg_video_urls(
+            "site:tiktok.com/video",
+            query,
+            r"https?://(?:www\.)?tiktok\.com/@[A-Za-z0-9_.-]+/video/\d+",
+            limit=limit,
+        )
+    if not urls:
+        return []
+
+    def _enrich(u):
+        m = re.search(r"tiktok\.com/@([A-Za-z0-9_.-]+)/video/(\d+)", u)
+        creator = m.group(1) if m else "tiktok"
+        vid = m.group(2) if m else hashlib.sha1(u.encode()).hexdigest()[:10]
+        meta = _fetch_video_metadata_fast(u, timeout=12) or {}
+        plays = int(meta.get("view_count") or 0)
+        likes = int(meta.get("like_count") or 0)
+        comments = int(meta.get("comment_count") or 0)
+        title = (meta.get("title") or meta.get("description") or f"TikTok by @{creator} ({query})").strip()
+        thumb_url = meta.get("thumbnail") or ""
+        return {
+            "shortCode": f"ti_{vid}",
+            "platform": "tiktok",
+            "isShort": True,
+            "url": u,
+            "thumbUrl": thumb_url,
+            "caption": title,
+            "hook": title,
+            "transcript": "",
+            "plays": plays,
+            "likes": likes,
+            "comments": comments,
+            "engagements": likes + comments,
+            "duration": int(round(float(meta.get("duration") or 0))) if meta.get("duration") else 0,
+            "posted_ts": int(meta.get("timestamp") or 0),
+            "creator_username": (meta.get("uploader_id") or meta.get("uploader") or creator).lstrip("@"),
+            "creator_handle": creator,
+            "creator_name": meta.get("uploader") or creator,
+            "followerCount": _extract_follower_count(meta),
+            "source": "tiktok_live",
+        }
+
+    items = []
+    with ThreadPoolExecutor(max_workers=min(6, len(urls))) as pool:
+        futs = [pool.submit(_enrich, u) for u in urls]
+        for fut in as_completed(futs):
+            try:
+                it = fut.result()
+                if it:
+                    items.append(it)
+            except Exception:
+                pass
+    return items
+
+
+def _search_instagram_reels_live(query, limit=8):
+    urls = _ddg_video_urls(
+        "site:instagram.com/reel",
+        query,
+        r"https?://(?:www\.)?instagram\.com/(?:reel|p)/[A-Za-z0-9_-]+",
+        limit=limit,
+    )
+    if not urls:
+        return []
+    items = []
+    for u in urls:
+        m = re.search(r"instagram\.com/(?:reel|p)/([A-Za-z0-9_-]+)", u)
+        if not m:
+            continue
+        sc = m.group(1)
+        thumb = ""
+        try:
+            import media_capture
+            t_res = media_capture.ensure_thumbnail(sc, url=u, platform="instagram")
+            if t_res.get("ok"):
+                thumb = Path(t_res["thumb"]).name
+        except Exception:
+            pass
+        items.append({
+            "shortCode": sc,
+            "platform": "instagram",
+            "isShort": True,
+            "url": u,
+            "thumb": thumb or None,
+            "thumbUrl": f"https://www.instagram.com/p/{sc}/media/?size=l",
+            "caption": f"Instagram Reel matching \"{query}\" ({sc})",
+            "hook": f"Instagram Reel · {query}",
+            "transcript": "",
+            "plays": 0,
+            "likes": 0,
+            "comments": 0,
+            "engagements": 0,
+            "duration": 0,
+            "posted_ts": 0,
+            "creator_username": "instagram",
+            "creator_handle": "instagram",
+            "creator_name": "Instagram Public Reel",
+            "source": "instagram_public",
+        })
+    return items
+
+
+def _search_facebook_reels_live(query, limit=6):
+    urls = _ddg_video_urls(
+        "site:facebook.com/reel",
+        query,
+        r"https?://(?:www\.)?facebook\.com/reel/\d+",
+        limit=limit,
+    )
+    if not urls:
+        return []
+    items = []
+    for u in urls:
+        m = re.search(r"facebook\.com/reel/(\d+)", u)
+        vid = m.group(1) if m else hashlib.sha1(u.encode()).hexdigest()[:10]
+        meta = _fetch_video_metadata_fast(u, timeout=10) or {}
+        plays = int(meta.get("view_count") or 0)
+        likes = int(meta.get("like_count") or 0)
+        title = (meta.get("title") or meta.get("description") or f"Facebook Reel · {query}").strip()
+        items.append({
+            "shortCode": f"fb_{vid}",
+            "platform": "facebook",
+            "isShort": True,
+            "url": u,
+            "thumbUrl": meta.get("thumbnail") or "",
+            "caption": title,
+            "hook": title,
+            "transcript": "",
+            "plays": plays,
+            "likes": likes,
+            "comments": int(meta.get("comment_count") or 0),
+            "engagements": likes + int(meta.get("comment_count") or 0),
+            "duration": int(round(float(meta.get("duration") or 0))) if meta.get("duration") else 0,
+            "posted_ts": int(meta.get("timestamp") or 0),
+            "creator_username": (meta.get("uploader_id") or meta.get("uploader") or "facebook").lstrip("@"),
+            "creator_handle": (meta.get("uploader") or "facebook").lstrip("@"),
+            "creator_name": meta.get("uploader") or "Facebook Reel",
+            "source": "facebook_live",
+        })
+    return items
+
+
+def global_search_videos(query="", platform="all", limit=24):
+    """
+    Search public viral videos & outliers across YouTube Shorts, YouTube, TikTok,
+    Instagram Reels, and Facebook Reels ($0 live search — no paid scraping required).
+    Computes Outlier Score vs search-batch median so true breakout videos rise to the top.
+    """
+    q = (query or "").strip()
+    plat = (platform or "all").strip().lower()
+    lim = max(4, min(40, int(limit or 24)))
+    if not q:
+        return {"ok": False, "query": "", "platform": plat, "count": 0, "items": [], "message": "Enter a topic, niche, or keyword to search globally."}
+
+    jobs = []
+    if plat == "all":
+        jobs = [
+            ("youtube_shorts", lambda: _search_youtube_videos_live(q, shorts_only=True, limit=14)),
+            ("tiktok", lambda: _search_tiktok_videos_live(q, limit=6)),
+            ("instagram", lambda: _search_instagram_reels_live(q, limit=6)),
+            ("facebook", lambda: _search_facebook_reels_live(q, limit=4)),
+        ]
+    elif plat in {"youtube_shorts", "shorts"}:
+        jobs = [("youtube_shorts", lambda: _search_youtube_videos_live(q, shorts_only=True, limit=lim))]
+    elif plat == "youtube":
+        jobs = [("youtube", lambda: _search_youtube_videos_live(q, shorts_only=False, limit=lim))]
+    elif plat == "tiktok":
+        jobs = [("tiktok", lambda: _search_tiktok_videos_live(q, limit=min(lim, 12)))]
+    elif plat in {"instagram", "reels"}:
+        jobs = [("instagram", lambda: _search_instagram_reels_live(q, limit=min(lim, 12)))]
+    elif plat == "facebook":
+        jobs = [("facebook", lambda: _search_facebook_reels_live(q, limit=min(lim, 10)))]
+    else:
+        jobs = [("youtube_shorts", lambda: _search_youtube_videos_live(q, shorts_only=True, limit=lim))]
+
+    raw_items = []
+    sources_used = []
+    with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
+        fut_map = {pool.submit(fn): name for name, fn in jobs}
+        for fut in as_completed(fut_map):
+            name = fut_map[fut]
+            try:
+                res = fut.result() or []
+                if res:
+                    sources_used.append(f"{name}:{len(res)}")
+                    raw_items.extend(res)
+            except Exception:
+                pass
+
+    # Deduplicate & compute real Outlier Score vs search-batch median plays
+    seen_sc = set()
+    items = []
+    for it in raw_items:
+        sc = it.get("shortCode") or ""
+        if not sc or sc in seen_sc:
+            continue
+        seen_sc.add(sc)
+        items.append(it)
+
+    nonzero_plays = sorted([int(i.get("plays") or 0) for i in items if int(i.get("plays") or 0) > 0])
+    batch_median = nonzero_plays[len(nonzero_plays) // 2] if nonzero_plays else 10000
+    for it in items:
+        plays = int(it.get("plays") or 0)
+        followers = int(it.get("followerCount") or 0)
+        baseline = followers if followers > 500 else batch_median
+        it["ratio"] = round(plays / max(1.0, float(baseline)), 2) if plays > 0 else 1.0
+        if it["ratio"] >= 5:
+            it["band_label"] = "Mega Outlier"
+        elif it["ratio"] >= 2:
+            it["band_label"] = "Outlier"
+        else:
+            it["band_label"] = "Baseline"
+
+    items.sort(key=lambda x: (float(x.get("ratio") or 0), int(x.get("plays") or 0)), reverse=True)
+    items = items[:lim]
+
+    return {
+        "ok": True,
+        "query": q,
+        "platform": plat,
+        "count": len(items),
+        "batchMedianViews": batch_median,
+        "sources": sources_used,
+        "items": items,
+        "note": (
+            f"Found {len(items)} public videos across {', '.join(sources_used)} (Outlier score computed vs {batch_median:,} baseline)."
+            if items
+            else "No public videos returned for this query — try broader keywords or switch platform."
+        ),
+    }
+
+
+# ──────────────────── STUDIO ANALYTICS TSV / CSV IMPORTER ────────────────────
+
+def _parse_metric_int(raw):
+    s = str(raw or "").strip().replace(",", "")
+    if not s or s in {"-", "—", "~"}:
+        return 0
+    return _parse_compact_num(s)
+
+
+def _parse_float_safe(raw):
+    s = str(raw or "").strip().lstrip("~").replace(",", "")
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    return float(m.group(0)) if m else 0.0
+
+
+def _short_code_from_url(platform, url, fallback_seed=""):
+    u = str(url or "").strip()
+    if platform == "youtube":
+        m = re.search(r"(?:watch\?v=|shorts/|youtu\.be/)([A-Za-z0-9_-]{11})", u)
+        if m:
+            return f"yt_{m.group(1)}"
+    elif platform == "tiktok":
+        m = re.search(r"/video/(\d+)", u)
+        if m:
+            return f"ti_{m.group(1)}"
+    elif platform == "instagram":
+        m = re.search(r"/(?:reel|p|tv)/([A-Za-z0-9_-]+)", u)
+        if m:
+            return m.group(1)
+    elif platform == "threads":
+        m = re.search(r"/post/([A-Za-z0-9_-]+)", u)
+        if m:
+            return f"th_{m.group(1)}"
+    elif platform == "facebook":
+        m = re.search(r"(?:content_id=|/reel/|/videos/)([A-Za-z0-9_%-]+)", u)
+        if m:
+            return f"fb_{hashlib.sha1(m.group(1).encode()).hexdigest()[:11]}"
+    return f"{platform[:2]}_{hashlib.sha1((u or fallback_seed).encode()).hexdigest()[:10]}"
+
+
+def _handle_from_url(platform, url):
+    u = str(url or "").strip()
+    if platform in {"tiktok", "threads"}:
+        m = re.search(r"/@([A-Za-z0-9_.-]+)", u)
+        if m:
+            return f"@{m.group(1)}"
+    elif platform == "instagram":
+        m = re.search(r"instagram\.com/([A-Za-z0-9_.-]+)/(?:reel|p)/", u)
+        if m:
+            return f"@{m.group(1)}"
+    return f"@{platform}-studio"
+
+
+def import_studio_tsv(raw_text, workspace_id="aisimple"):
+    """
+    Parse cross-platform Studio / Insights TSV (YouTube Studio, TikTok Studio,
+    Instagram Insights, Facebook Content Library, Threads Insights) into owned
+    account records saved under `data/socials/<ws>_owned_<platform>_<handle>.json`
+    with full private metrics (watch time, avg duration, shares, saves, VPH,
+    insights notes) and durable local thumbnails.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return {"ok": False, "message": "Paste at least one tab-separated row from your Studio Analytics export."}
+
+    by_key = {}
+    parsed_rows = 0
+    for line in text.splitlines():
+        raw = line.strip()
+        if not raw or "\t" not in raw:
+            continue
+        cols = [c.strip() for c in line.split("\t")]
+        # Detect format: [capturedAt, Platform, Title, URL, PublishDate, Views, Likes, Comments, Shares, Saves, WatchTime, AvgDur, Insights, VPH, Trend, Source]
+        if len(cols) < 6:
+            continue
+        plat_raw = cols[1].lower() if len(cols) > 1 else ""
+        if plat_raw not in {"youtube", "tiktok", "instagram", "facebook", "threads", "x"}:
+            continue
+        plat = _canonical_platform(plat_raw, fallback=plat_raw)
+        title = cols[2] if len(cols) > 2 else ""
+        url = cols[3] if len(cols) > 3 else ""
+        pub_date = cols[4] if len(cols) > 4 else ""
+        views = _parse_metric_int(cols[5]) if len(cols) > 5 else 0
+        likes = _parse_metric_int(cols[6]) if len(cols) > 6 else 0
+        comments = _parse_metric_int(cols[7]) if len(cols) > 7 else 0
+        shares = _parse_metric_int(cols[8]) if len(cols) > 8 else 0
+        saves = _parse_metric_int(cols[9]) if len(cols) > 9 else 0
+        watch_time = cols[10] if len(cols) > 10 else ""
+        avg_watch = cols[11] if len(cols) > 11 else ""
+        insights = cols[12] if len(cols) > 12 else ""
+        vph = _parse_float_safe(cols[13]) if len(cols) > 13 else 0.0
+        trend = cols[14] if len(cols) > 14 else ""
+        source_meta = cols[15] if len(cols) > 15 else "Studio Import"
+
+        handle = _handle_from_url(plat, url)
+        sc = _short_code_from_url(plat, url, fallback_seed=f"{plat}:{title}:{pub_date}")
+        posted_ts = 0
+        if pub_date:
+            for fmt in ("%Y-%m-%d %I:%M %p", "%Y-%m-%d"):
+                try:
+                    posted_ts = int(time.mktime(time.strptime(pub_date[:19], fmt)))
+                    break
+                except Exception:
+                    pass
+
+        thumb_url = ""
+        if plat == "youtube":
+            yt_m = re.search(r"(?:watch\?v=|shorts/|youtu\.be/)([A-Za-z0-9_-]{11})", url)
+            if yt_m:
+                thumb_url = f"https://i.ytimg.com/vi/{yt_m.group(1)}/hqdefault.jpg"
+        elif plat == "instagram":
+            ig_m = re.search(r"/(?:reel|p)/([A-Za-z0-9_-]+)", url)
+            if ig_m:
+                thumb_url = f"https://www.instagram.com/p/{ig_m.group(1)}/media/?size=l"
+
+        item = {
+            "shortCode": sc,
+            "platform": plat,
+            "url": url,
+            "thumbUrl": thumb_url,
+            "caption": title or "Untitled post",
+            "hook": title or "Untitled post",
+            "transcript": "",
+            "plays": views,
+            "likes": likes,
+            "comments": comments,
+            "shares": shares,
+            "saves": saves,
+            "engagements": likes + comments + shares + saves,
+            "watchTime": watch_time,
+            "avgWatch": avg_watch,
+            "insights": insights,
+            "vph": vph,
+            "trend": trend,
+            "sourceMeta": source_meta,
+            "posted_ts": posted_ts,
+            "posted_human": pub_date[:10] if pub_date else "—",
+            "timestamp": f"{pub_date[:10]}T12:00:00Z" if re.match(r"^\d{4}-\d{2}-\d{2}", pub_date) else "",
+            "creator_username": handle.lstrip("@"),
+            "creator_handle": handle.lstrip("@"),
+            "creator_name": handle,
+        }
+        key = (plat, handle)
+        by_key.setdefault(key, []).append(item)
+        parsed_rows += 1
+
+    if not parsed_rows:
+        return {"ok": False, "message": "No valid Studio TSV rows recognized. Expected tab-separated rows with Platform (YouTube/TikTok/Instagram/Facebook/Threads) in column 2."}
+
+    SOCIALS_DIR.mkdir(parents=True, exist_ok=True)
+    accounts = []
+    synced_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    # Capture durable local thumbnails in parallel across all imported YouTube/Instagram items
+    all_imported = [it for grp in by_key.values() for it in grp]
+    try:
+        import media_capture
+        def _dl(it):
+            if it["platform"] not in {"youtube", "instagram"}:
+                return
+            res = media_capture.ensure_thumbnail(
+                it["shortCode"],
+                url=it.get("url") or "",
+                platform=it["platform"],
+                thumb_url=it.get("thumbUrl") or "",
+            )
+            if res.get("ok") and res.get("thumb"):
+                it["thumb"] = Path(res["thumb"]).name
+            if (media_capture.CLIPS / f"{media_capture._safe_code(it['shortCode'])}.mp4").exists():
+                it["hasClip"] = True
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            list(ex.map(_dl, all_imported))
+    except Exception:
+        pass
+
+    for (plat, handle), items in by_key.items():
+        median = _compute_ratios(items)
+        total_views = sum(int(i.get("plays") or 0) for i in items)
+        total_likes = sum(int(i.get("likes") or 0) for i in items)
+        total_shares = sum(int(i.get("shares") or 0) for i in items)
+        total_saves = sum(int(i.get("saves") or 0) for i in items)
+        outliers_2x = sum(1 for i in items if (i.get("ratio") or 0) >= 2.0)
+
+        bare = handle.lstrip("@")
+        slug = _slug(f"{workspace_id}_owned_{plat}_{bare}")
+        out_file = SOCIALS_DIR / f"{slug}.json"
+        record = {
+            "workspaceId": workspace_id,
+            "role": "owned",
+            "scope": "all",
+            "platform": plat,
+            "handle": handle,
+            "creatorName": handle,
+            "sourceUrl": items[0].get("url") or "",
+            "syncedAt": synced_at,
+            "followerCount": 0,
+            "followers": "Studio Export",
+            "videoCount": len(items),
+            "medianViews": median,
+            "medianViewsFormatted": _format_compact_num(median),
+            "totalViews": total_views,
+            "totalLikes": total_likes,
+            "totalShares": total_shares,
+            "totalSaves": total_saves,
+            "outlierCount": outliers_2x,
+            "note": f"Imported {len(items)} {plat.title()} Studio rows ({_format_compact_num(total_views)} total views · {outliers_2x} outliers ≥2×)",
+            "items": items,
+        }
+        write_json(out_file, record)
+        accounts.append(record)
+
+    return {
+        "ok": True,
+        "workspaceId": workspace_id,
+        "importedRows": parsed_rows,
+        "accountCount": len(accounts),
+        "accounts": accounts,
+        "message": f"Imported {parsed_rows} Studio rows across {len(accounts)} platform account(s)!",
+    }

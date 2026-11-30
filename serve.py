@@ -849,8 +849,15 @@ class AdminHandler(BaseHTTPRequestHandler):
             if not tk:
                 self._json(400, {"ok": False, "message": "Provide a toolkit slug."})
                 return
-            res = composio_bridge.initiate_connection(tk, redirect_url=(data.get("redirectUrl") or "").strip())
-            self._json(200 if res.get("ok") else 400, res)
+            res = composio_bridge.initiate_connection(
+                tk,
+                redirect_url=(data.get("redirectUrl") or "").strip(),
+                custom_credentials=data.get("credentials") if isinstance(data.get("credentials"), dict) else None,
+                auth_scheme=(data.get("authScheme") or "").strip(),
+            )
+            # Return 200 for structured requiresCustomAuth responses so UI can open credential modal cleanly
+            status_code = 200 if (res.get("ok") or res.get("requiresCustomAuth")) else 400
+            self._json(status_code, res)
             return
 
         if path == "/api/composio/execute":
@@ -1182,6 +1189,61 @@ class AdminHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             self._json(200, res)
+            return
+
+        if path == "/api/videos/global-search":
+            data = self._body()
+            q = (data.get("query") or "").strip()
+            plat = (data.get("platform") or "all").strip().lower()
+            limit = int(data.get("limit") or 24)
+            if not q:
+                self._json(400, {"ok": False, "message": "Provide a search query."})
+                return
+            try:
+                res = social_sync.global_search_videos(query=q, platform=plat, limit=limit)
+                self._json(200, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
+            return
+
+        if path == "/api/socials/import-tsv":
+            data = self._body()
+            raw_tsv = str(data.get("tsv") or data.get("text") or "")
+            ws_id = (data.get("workspaceId") or "aisimple").strip()
+            res = social_sync.import_studio_tsv(raw_tsv, workspace_id=ws_id)
+            if res.get("ok"):
+                try:
+                    subprocess.run([sys.executable, str(ROOT / "build.py")], cwd=str(ROOT), capture_output=True, timeout=90)
+                except Exception:
+                    pass
+            self._json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/socials/disconnect":
+            data = self._body()
+            ws_id = (data.get("workspaceId") or "aisimple").strip()
+            plat = (data.get("platform") or "").strip().lower()
+            handle = (data.get("handle") or "").strip().lstrip("@").lower()
+            removed = 0
+            socials_dir = ROOT / "data" / "socials"
+            if socials_dir.exists() and plat and handle:
+                for sp in list(socials_dir.glob("*.json")):
+                    try:
+                        doc = json.loads(sp.read_text())
+                    except Exception:
+                        continue
+                    doc_ws = str(doc.get("workspaceId") or "aisimple").strip()
+                    doc_plat = str(doc.get("platform") or "").strip().lower()
+                    doc_h = str(doc.get("handle") or "").strip().lstrip("@").lower()
+                    if doc_ws == ws_id and doc_plat == plat and doc_h == handle:
+                        sp.unlink(missing_ok=True)
+                        removed += 1
+            if removed:
+                try:
+                    subprocess.run([sys.executable, str(ROOT / "build.py")], cwd=str(ROOT), capture_output=True, timeout=90)
+                except Exception:
+                    pass
+            self._json(200, {"ok": True, "removed": removed})
             return
 
         self._json(404, {"error": "not_found"})

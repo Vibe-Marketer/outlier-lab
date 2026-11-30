@@ -491,21 +491,141 @@ def _normalize_tool(raw, default_toolkit=""):
     }
 
 
-def _find_or_create_auth_config(toolkit_slug):
-    """Resolve an auth_config_id for a toolkit in Composio v3 (reusing existing or creating managed)."""
-    existing = _request(
+def _extract_auth_config_id(obj):
+    if isinstance(obj, dict):
+        if obj.get("id"):
+            return str(obj["id"])
+        nested = obj.get("auth_config")
+        if isinstance(nested, dict) and nested.get("id"):
+            return str(nested["id"])
+    return ""
+
+
+def _resolve_toolkit_auth_config(toolkit_slug, custom_credentials=None, preferred_scheme=""):
+    """
+    Resolve an auth_config_id for ANY Composio v3 toolkit:
+      1. Reuse an existing enabled auth config for this toolkit if present.
+      2. Inspect GET /toolkits/<slug> to determine NO_AUTH, managed OAuth,
+         zero-config custom auth (DCR_OAUTH / API_KEY / BEARER_TOKEN / BASIC),
+         or custom OAuth requiring app credentials (e.g. TikTok client_id/client_secret).
+    Returns a dict:
+      - {"status": "ready", "authConfigId": "..."}
+      - {"status": "no_auth", "message": "..."}
+      - {"status": "needs_custom_auth", "authScheme": "...", "requiredFields": [...], "message": "..."}
+    """
+    existing = _http_call(
+        COMPOSIO_V3_BASE,
         "GET",
         "/auth_configs",
-        params={"toolkit_slug": toolkit_slug, "limit": 10},
+        params={"toolkit_slug": toolkit_slug, "limit": 20},
     )
     for item in _extract_items(existing):
         if not isinstance(item, dict):
             continue
         cfg_id = item.get("id")
         if cfg_id and str(item.get("status") or "ENABLED").upper() != "DISABLED":
-            return str(cfg_id)
+            return {"status": "ready", "authConfigId": str(cfg_id)}
 
-    created = _request(
+    # Fetch live toolkit auth schema from Composio v3
+    meta = {}
+    try:
+        meta = _http_call(COMPOSIO_V3_BASE, "GET", f"/toolkits/{toolkit_slug}")
+    except ComposioAPIError:
+        meta = {}
+
+    managed = meta.get("composio_managed_auth_schemes") or []
+    details = meta.get("auth_config_details") or []
+    if not isinstance(details, list):
+        details = []
+
+    # 1. NO_AUTH toolkit (e.g. 'composio') — ready immediately, no auth config needed!
+    modes = [str(d.get("mode") or "").upper() for d in details if isinstance(d, dict)]
+    if meta.get("no_auth") or (modes and all(m == "NO_AUTH" for m in modes)):
+        return {
+            "status": "no_auth",
+            "message": f'Toolkit "{toolkit_slug}" does not require authentication — its tools are already active and ready to run!',
+        }
+
+    # 2. Composio-managed OAuth (preferred when available & no custom creds forced)
+    if managed and not custom_credentials:
+        try:
+            created = _http_call(
+                COMPOSIO_V3_BASE,
+                "POST",
+                "/auth_configs",
+                body={
+                    "toolkit": {"slug": toolkit_slug},
+                    "auth_config": {"type": "use_composio_managed_auth"},
+                },
+            )
+            cid = _extract_auth_config_id(created)
+            if cid:
+                return {"status": "ready", "authConfigId": cid}
+        except ComposioAPIError:
+            pass
+
+    # 3. Pick best non-NO_AUTH auth scheme (prefer DCR_OAUTH > API_KEY > OAUTH2 > first)
+    non_empty = [d for d in details if isinstance(d, dict) and str(d.get("mode") or "").upper() != "NO_AUTH"]
+    chosen = None
+    if preferred_scheme:
+        for d in non_empty:
+            if str(d.get("mode") or "").upper() == preferred_scheme.upper():
+                chosen = d
+                break
+    if chosen is None and non_empty:
+        priority = {"DCR_OAUTH": 0, "API_KEY": 1, "BEARER_TOKEN": 2, "OAUTH2": 3, "BASIC": 4}
+        non_empty.sort(key=lambda d: (
+            len(((d.get("fields") or {}).get("auth_config_creation") or {}).get("required") or []),
+            priority.get(str(d.get("mode") or "").upper(), 9),
+        ))
+        chosen = non_empty[0]
+
+    if chosen is not None:
+        scheme = str(chosen.get("mode") or "API_KEY").upper()
+        req_fields = ((chosen.get("fields") or {}).get("auth_config_creation") or {}).get("required") or []
+        creds = dict(custom_credentials) if isinstance(custom_credentials, dict) else {}
+
+        # Check if required creation fields are missing (e.g. TikTok OAuth client_id & client_secret)
+        missing = [
+            {
+                "name": str(f.get("name") or ""),
+                "displayName": str(f.get("displayName") or f.get("name") or ""),
+                "description": str(f.get("description") or ""),
+                "type": str(f.get("type") or "string"),
+            }
+            for f in req_fields
+            if isinstance(f, dict) and f.get("name") and not str(creds.get(f["name"]) or "").strip()
+        ]
+        if missing:
+            names = ", ".join(m["displayName"] for m in missing)
+            return {
+                "status": "needs_custom_auth",
+                "authScheme": scheme,
+                "requiredFields": missing,
+                "message": f'"{toolkit_slug}" uses custom {scheme} and requires your own app credentials ({names}). Enter them to connect.',
+            }
+
+        created = _http_call(
+            COMPOSIO_V3_BASE,
+            "POST",
+            "/auth_configs",
+            body={
+                "toolkit": {"slug": toolkit_slug},
+                "auth_config": {
+                    "name": f"{toolkit_slug}_{scheme.lower()}",
+                    "type": "use_custom_auth",
+                    "authScheme": scheme,
+                    "credentials": creds,
+                },
+            },
+        )
+        cid = _extract_auth_config_id(created)
+        if cid:
+            return {"status": "ready", "authConfigId": cid}
+
+    # Fallback: try default managed auth creation once
+    created = _http_call(
+        COMPOSIO_V3_BASE,
         "POST",
         "/auth_configs",
         body={
@@ -513,13 +633,18 @@ def _find_or_create_auth_config(toolkit_slug):
             "auth_config": {"type": "use_composio_managed_auth"},
         },
     )
-    if isinstance(created, dict):
-        if created.get("id"):
-            return str(created["id"])
-        nested = created.get("auth_config")
-        if isinstance(nested, dict) and nested.get("id"):
-            return str(nested["id"])
-    raise ComposioAPIError(f"Could not resolve or create an auth config for '{toolkit_slug}'.")
+    cid = _extract_auth_config_id(created)
+    if cid:
+        return {"status": "ready", "authConfigId": cid}
+    raise ComposioAPIError(f"Could not resolve or create a v3 auth config for '{toolkit_slug}'.")
+
+
+def _find_or_create_auth_config(toolkit_slug):
+    """Backwards-compatible wrapper returning auth_config_id string."""
+    res = _resolve_toolkit_auth_config(toolkit_slug)
+    if res.get("status") == "ready":
+        return res["authConfigId"]
+    raise ComposioAPIError(res.get("message") or f"Could not create auth config for '{toolkit_slug}'.")
 
 
 # ───────────────────────── public API ─────────────────────────
@@ -683,16 +808,23 @@ def list_connections():
             v2_params={"user_uuid": user_id},
         )
         connections = []
+        pending_count = 0
         for item in _extract_items(res):
             norm = _normalize_connection(item, fallback_user_id=user_id)
-            if norm and norm["id"]:
+            if not norm or not norm["id"]:
+                continue
+            st_upper = str(norm.get("status") or "").upper()
+            if st_upper in {"ACTIVE", "CONNECTED"}:
                 connections.append(norm)
+            elif st_upper in {"INITIATED", "INITIALIZING", "PENDING"}:
+                pending_count += 1
 
         return {
             "ok": True,
             "configured": True,
             "userId": user_id,
             "count": len(connections),
+            "pendingCount": pending_count,
             "connections": connections,
             "message": "",
         }
@@ -707,8 +839,8 @@ def list_connections():
         }
 
 
-def initiate_connection(toolkit_slug, redirect_url=""):
-    """Initiate a 1-click Composio OAuth Connect Link for a toolkit."""
+def initiate_connection(toolkit_slug, redirect_url="", custom_credentials=None, auth_scheme=""):
+    """Initiate a 1-click Composio v3 Connect Link for ANY toolkit (managed OAuth, DCR_OAUTH, API_KEY, custom OAuth, or NO_AUTH)."""
     slug = _sanitize_slug(toolkit_slug)
     user_id = _get_user_id()
     callback = str(redirect_url or "").strip()
@@ -721,7 +853,7 @@ def initiate_connection(toolkit_slug, redirect_url=""):
             "connectedAccountId": "",
             "redirectUrl": "",
             "connectionStatus": "FAILED",
-            "message": "Provide a valid toolkit_slug (e.g. 'gmail', 'notion', 'slack').",
+            "message": "Provide a valid toolkit_slug (e.g. 'gmail', 'youtube', 'vidiq_mcp').",
         }
 
     if not _get_api_key():
@@ -746,9 +878,38 @@ def initiate_connection(toolkit_slug, redirect_url=""):
             "message": "redirect_url must be an http:// or https:// URL.",
         }
 
-    # Try Composio v3 Connect Link flow first
     try:
-        auth_config_id = _find_or_create_auth_config(slug)
+        resolved = _resolve_toolkit_auth_config(
+            slug,
+            custom_credentials=custom_credentials if isinstance(custom_credentials, dict) else None,
+            preferred_scheme=str(auth_scheme or "").strip(),
+        )
+        if resolved.get("status") == "no_auth":
+            return {
+                "ok": True,
+                "noAuth": True,
+                "toolkitSlug": slug,
+                "userId": user_id,
+                "connectedAccountId": "",
+                "redirectUrl": "",
+                "connectionStatus": "ACTIVE",
+                "message": resolved.get("message") or f'"{slug}" requires no authentication — ready to use!',
+            }
+        if resolved.get("status") == "needs_custom_auth":
+            return {
+                "ok": False,
+                "requiresCustomAuth": True,
+                "toolkitSlug": slug,
+                "userId": user_id,
+                "authScheme": resolved.get("authScheme") or "OAUTH2",
+                "requiredFields": resolved.get("requiredFields") or [],
+                "connectedAccountId": "",
+                "redirectUrl": "",
+                "connectionStatus": "CUSTOM_AUTH_REQUIRED",
+                "message": resolved.get("message") or f'"{slug}" requires custom app credentials.',
+            }
+
+        auth_config_id = resolved["authConfigId"]
         link_body = {
             "auth_config_id": auth_config_id,
             "user_id": user_id,
@@ -766,7 +927,6 @@ def initiate_connection(toolkit_slug, redirect_url=""):
         except ComposioAPIError as link_exc:
             if link_exc.status_code != 404:
                 raise
-            # Fallback to v3 direct connected_accounts initiation
             direct_body = {
                 "auth_config": {"id": auth_config_id},
                 "connection": {"user_id": user_id},
@@ -797,37 +957,9 @@ def initiate_connection(toolkit_slug, redirect_url=""):
             "redirectUrl": redirect,
             "connectionStatus": conn_status,
             "expiresAt": str(res.get("expires_at") or ""),
-            "message": "Open redirectUrl to complete OAuth connection." if redirect else "Connection initiated.",
+            "message": "Open redirectUrl to complete connection." if redirect else "Connection initiated.",
         }
     except ComposioAPIError as v3_exc:
-        # Graceful fallback to v2 initiation when v3 endpoints return 404
-        if v3_exc.status_code == 404:
-            try:
-                v2_body = {"appName": slug, "entityId": user_id}
-                if callback:
-                    v2_body["redirectUri"] = callback
-                res = _http_call(
-                    COMPOSIO_V2_BASE,
-                    "POST",
-                    "/connectedAccounts",
-                    body=v2_body,
-                )
-                redirect = str(res.get("redirectUrl") or res.get("redirectUri") or "")
-                conn_id = str(res.get("connectedAccountId") or res.get("id") or "")
-                conn_status = str(res.get("connectionStatus") or res.get("status") or "INITIATED").upper()
-                return {
-                    "ok": True,
-                    "toolkitSlug": slug,
-                    "userId": user_id,
-                    "connectedAccountId": conn_id,
-                    "redirectUrl": redirect,
-                    "connectionStatus": conn_status,
-                    "expiresAt": "",
-                    "message": "Open redirectUrl to complete OAuth connection." if redirect else "Connection initiated.",
-                }
-            except ComposioAPIError as v2_exc:
-                v3_exc = v2_exc
-
         return {
             "ok": False,
             "toolkitSlug": slug,

@@ -1804,18 +1804,178 @@
     return list;
   }
 
+  const globalSearchState = {
+    mode: "workspace", // "workspace" | "global"
+    query: "",
+    platform: "all",
+    loading: false,
+    items: [],
+    note: "",
+    sources: [],
+    sort: "outlier",
+  };
+
   function renderVideos(container) {
-    setBreadcrumb([{ label: "Outlier Finder", route: "videos" }]);
+    setBreadcrumb([{ label: globalSearchState.mode === "global" ? "Global Public Outlier Search" : "Outlier Finder", route: "videos" }]);
     const allRows = getWorkspaceRows();
     const creators = getWorkspaceCreators();
     const filtered = filterAndSortVideos(allRows);
     const f = videoFilterState;
+    const gs = globalSearchState;
+
+    if (gs.mode === "global") {
+      const sortedGlobal = [...gs.items].sort((a, b) => {
+        if (gs.sort === "views") return (b.plays || 0) - (a.plays || 0);
+        if (gs.sort === "engagement") return getEngRate(b) - getEngRate(a);
+        return (b.ratio || 0) - (a.ratio || 0) || (b.plays || 0) - (a.plays || 0);
+      });
+      const st = getStudioState();
+      const savedCodes = new Set(allRows.map((r) => r.shortCode));
+
+      container.innerHTML = `
+        <div class="vs-page">
+          <header class="vs-toolbar">
+            <div class="vs-row-gap vs-wrap">
+              <h1 class="vs-h1">Videos</h1>
+              <div class="vs-seg">
+                <button type="button" data-vid-mode="workspace">My Workspace (${allRows.length})</button>
+                <button type="button" class="active" data-vid-mode="global">🌍 Global Public Search</button>
+              </div>
+            </div>
+            <div class="vs-head-controls">
+              <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-add-url">+ Add Video URL</button>
+              <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-channels">Discover Channels</button>
+            </div>
+          </header>
+
+          <section class="vs-card-box vs-stack-sm">
+            <div>
+              <span class="vs-eyebrow">LIVE PUBLIC OUTLIER FINDER ($0)</span>
+              <h2 class="vs-h2 vs-mt-4">Search Public Outliers Across YouTube Shorts, TikTok, Instagram Reels &amp; Facebook</h2>
+              <p class="vs-muted-sm vs-mt-4">Type any topic, hook, product, or niche to pull live public videos, compute outlier scores, watch/capture MP4 previews, and save winners straight into <strong>${esc(activeWorkspace().name)}</strong>.</p>
+            </div>
+            <form id="vs-gs-form" class="vs-inline-form">
+              <input type="search" id="vs-gs-query" value="${esc(gs.query)}" placeholder="Search anything… e.g. claude code workflows, ai agents, viral hooks, ecommerce ads" required />
+              <select id="vs-gs-sort" class="vs-select vs-select-sm">
+                <option value="outlier" ${gs.sort === "outlier" ? "selected" : ""}>Sort: Outlier score</option>
+                <option value="views" ${gs.sort === "views" ? "selected" : ""}>Sort: Views</option>
+                <option value="engagement" ${gs.sort === "engagement" ? "selected" : ""}>Sort: Engagement</option>
+              </select>
+              <button type="submit" class="vs-btn vs-btn-primary" id="vs-gs-submit" ${gs.loading ? "disabled" : ""}>${gs.loading ? "Searching live…" : "Search Public Outliers"}</button>
+            </form>
+            <div class="vs-row-gap-xs vs-wrap">
+              ${[
+                ["all", "All Platforms"],
+                ["youtube_shorts", "YouTube Shorts"],
+                ["youtube", "YouTube"],
+                ["tiktok", "TikTok"],
+                ["instagram", "Instagram Reels"],
+                ["facebook", "Facebook Reels"],
+              ].map(([k, lbl]) => `<button type="button" class="vs-btn vs-btn-xs ${gs.platform === k ? "vs-btn-primary" : "vs-btn-ghost"}" data-gs-plat="${k}">${lbl}</button>`).join("")}
+            </div>
+            ${gs.note ? `<div class="vs-muted-sm">${esc(gs.note)}</div>` : ""}
+          </section>
+
+          <section id="vs-gs-results">
+            ${gs.loading ? `
+              <div class="vs-empty-box">
+                <strong>Searching live across public platforms…</strong>
+                <p class="vs-muted-sm">Pulling real public videos, view counts, and thumbnails (usually 4–12 seconds).</p>
+              </div>
+            ` : sortedGlobal.length ? `
+              <div class="vs-video-grid-auto" id="vs-gs-grid">
+                ${sortedGlobal.map((r) => {
+                  const nr = normalizeRow(r, st.breakdownOverrides);
+                  const isSaved = savedCodes.has(nr.shortCode);
+                  return `
+                    <div class="vs-stack-xs">
+                      ${renderVideoCardHtml(nr)}
+                      <button type="button" class="vs-btn vs-btn-xs ${isSaved ? "vs-btn-ghost" : "vs-btn-primary"}" data-gs-save="${esc(nr.shortCode)}" ${isSaved ? "disabled" : ""}>${isSaved ? "✓ Saved to Workspace" : "+ Save to Workspace"}</button>
+                    </div>`;
+                }).join("")}
+              </div>
+            ` : `
+              <div class="vs-empty-box">
+                <strong>Search any niche or topic above to discover live public outliers</strong>
+                <p class="vs-muted-sm">Try <em>"claude code"</em>, <em>"ai marketing"</em>, <em>"meta ads hooks"</em>, or <em>"agency automation"</em> — every result can be opened in Video Breakdown Studio, captured as a local MP4, or saved to your workspace.</p>
+              </div>
+            `}
+          </section>
+        </div>`;
+
+      container.querySelectorAll("[data-vid-mode]").forEach((b) => b.addEventListener("click", () => {
+        gs.mode = b.getAttribute("data-vid-mode");
+        renderVideos(container);
+      }));
+      container.querySelector("#vs-vid-add-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderVideos(container)));
+      container.querySelector("#vs-vid-channels")?.addEventListener("click", () => navigate("channels"));
+      container.querySelectorAll("[data-gs-plat]").forEach((b) => b.addEventListener("click", () => {
+        gs.platform = b.getAttribute("data-gs-plat");
+        renderVideos(container);
+      }));
+      container.querySelector("#vs-gs-sort")?.addEventListener("change", (e) => {
+        gs.sort = e.target.value;
+        renderVideos(container);
+      });
+
+      const runGlobalSearch = async (queryText) => {
+        const q = (queryText || "").trim();
+        if (!q) return;
+        gs.query = q;
+        gs.loading = true;
+        gs.note = "";
+        renderVideos(container);
+        try {
+          const res = await apiPost("/api/videos/global-search", {
+            query: q,
+            platform: gs.platform,
+            limit: 24,
+          });
+          gs.items = Array.isArray(res?.items) ? res.items : [];
+          gs.sources = Array.isArray(res?.sources) ? res.sources : [];
+          gs.note = res?.note || `Found ${gs.items.length} public videos.`;
+        } catch (err) {
+          gs.note = err.message || "Global search failed — verify local server is running on :4747.";
+          toast(gs.note, "error");
+        } finally {
+          gs.loading = false;
+          renderVideos(container);
+        }
+      };
+
+      container.querySelector("#vs-gs-form")?.addEventListener("submit", (e) => {
+        e.preventDefault();
+        runGlobalSearch(container.querySelector("#vs-gs-query")?.value || "");
+      });
+
+      const gsGrid = container.querySelector("#vs-gs-grid");
+      if (gsGrid) {
+        const normList = sortedGlobal.map((r) => normalizeRow(r, st.breakdownOverrides));
+        bindVideoCardClicks(gsGrid, normList);
+        const byCode = new Map(normList.map((r) => [r.shortCode, r]));
+        gsGrid.querySelectorAll("[data-gs-save]").forEach((b) => b.addEventListener("click", () => {
+          const sc = b.getAttribute("data-gs-save");
+          const item = byCode.get(sc);
+          if (!item) return;
+          const cur = getStudioState();
+          const nextAdded = [item, ...cur.addedVideos.filter((x) => x.shortCode !== sc)];
+          updateStudioState({ addedVideos: nextAdded });
+          toast(`Saved @${item.creator_username} video into ${activeWorkspace().name}`, "success");
+          renderVideos(container);
+        }));
+      }
+      return;
+    }
 
     container.innerHTML = `
       <div class="vs-page">
         <header class="vs-toolbar">
-          <div class="vs-row-gap">
+          <div class="vs-row-gap vs-wrap">
             <h1 class="vs-h1">Videos</h1>
+            <div class="vs-seg">
+              <button type="button" class="active" data-vid-mode="workspace">My Workspace (${allRows.length})</button>
+              <button type="button" data-vid-mode="global">🌍 Global Public Search</button>
+            </div>
             <span class="vs-pill vs-pill-neutral" id="vs-vid-count">Showing ${filtered.length} of ${allRows.length} videos</span>
           </div>
           <div class="vs-head-controls">
@@ -1932,6 +2092,10 @@
 
     bindVideoCardClicks(container, filtered);
 
+    container.querySelectorAll("[data-vid-mode]").forEach((b) => b.addEventListener("click", () => {
+      globalSearchState.mode = b.getAttribute("data-vid-mode");
+      renderVideos(container);
+    }));
     container.querySelector("#vs-vid-add-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderVideos(container)));
     container.querySelector("#vs-vid-capture-thumbs")?.addEventListener("click", async (e) => {
       const b = e.currentTarget;
@@ -3974,8 +4138,19 @@
             <h1 class="vs-h1">My Socials · ${esc(ws.name)}</h1>
             <p class="vs-sub">Live verified social connections for this workspace. Zero synthetic metrics — every count comes straight from live sync responses.</p>
           </div>
-          <button type="button" class="vs-btn vs-btn-primary" id="vs-soc-add-btn">+ Connect Social Account</button>
+          <div class="vs-row-gap-xs vs-wrap">
+            <button type="button" class="vs-btn vs-btn-ghost" id="vs-soc-import-btn">📥 Import Studio Analytics (TSV)</button>
+            <button type="button" class="vs-btn vs-btn-primary" id="vs-soc-add-btn">+ Connect Social Account</button>
+          </div>
         </header>
+
+        <div id="vs-soc-composio-bar" class="vs-card-box vs-row-between vs-wrap" style="padding:14px 18px;">
+          <div class="vs-row-gap vs-wrap">
+            <span class="vs-eyebrow">OAuth Connections (Composio)</span>
+            <span class="vs-muted-sm" id="vs-soc-composio-list">Checking live OAuth connections…</span>
+          </div>
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" id="vs-soc-manage-oauth">Manage OAuth in Composio →</button>
+        </div>
 
         ${socials.length ? `
           <div class="vs-card-grid-2">
@@ -4103,6 +4278,52 @@
       </div>`;
 
     container.querySelector("#vs-soc-add-btn")?.addEventListener("click", () => openConnectSocialModal(() => renderSocials(container)));
+    container.querySelector("#vs-soc-import-btn")?.addEventListener("click", () => {
+      openModal({
+        title: `Import Studio Analytics (TSV) · ${ws.name}`,
+        subtitle: "Paste your cross-platform YouTube Studio, TikTok Studio, Instagram Insights, Facebook Library, or Threads Insights table. Watch time, % full, shares, saves, VPH, and thumbnails import automatically.",
+        width: "680px",
+        bodyHtml: `
+          <form id="vs-tsv-form" class="vs-form">
+            <label class="vs-field">
+              <span>Paste Tab-Separated Studio Rows</span>
+              <textarea id="vs-tsv-text" rows="10" required placeholder="2026-11-30 2:16 PM\tYouTube\tVideo Title...\thttps://www.youtube.com/watch?v=...\t2026-11-29\t11216\t358\t3\t...\t50.5 h\t...\tSince published: 7215 engaged views\t~2172.4\tup"></textarea>
+            </label>
+            <div id="vs-tsv-status" class="vs-muted-sm"></div>
+            <div class="vs-modal-actions">
+              <button type="button" class="vs-btn vs-btn-ghost" data-vs-cancel>Cancel</button>
+              <button type="submit" class="vs-btn vs-btn-primary" id="vs-tsv-submit">Import Analytics &amp; Previews</button>
+            </div>
+          </form>`,
+        onMount: (modal) => {
+          modal.querySelector("[data-vs-cancel]")?.addEventListener("click", closeModal);
+          modal.querySelector("#vs-tsv-form")?.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const raw = modal.querySelector("#vs-tsv-text").value.trim();
+            const btn = modal.querySelector("#vs-tsv-submit");
+            const stEl = modal.querySelector("#vs-tsv-status");
+            btn.disabled = true;
+            btn.textContent = "Importing & capturing thumbnails…";
+            stEl.textContent = "Parsing platforms, computing outlier scores, and downloading local thumbnails…";
+            try {
+              const res = await apiPost("/api/socials/import-tsv", { tsv: raw, workspaceId: ws.id });
+              if (res?.ok && Array.isArray(res.accounts)) {
+                res.accounts.forEach((acc) => persistSyncedSocial(acc, acc.items || []));
+                toast(res.message || `Imported ${res.importedRows} rows!`, "success");
+                closeModal();
+                renderSocials(container);
+              } else {
+                throw new Error(res?.message || "Import failed");
+              }
+            } catch (err) {
+              stEl.innerHTML = `<span class="vs-err">${esc(err.message || "Import failed")}</span>`;
+              btn.disabled = false;
+              btn.textContent = "Import Analytics & Previews";
+            }
+          });
+        },
+      });
+    });
     container.querySelector("#vs-soc-empty-btn")?.addEventListener("click", () => openConnectSocialModal(() => renderSocials(container)));
     container.querySelector("#vs-soc-open-composio")?.addEventListener("click", () => navigate("settings"));
     const ownGrid = container.querySelector("#vs-own-videos-grid");
@@ -4136,7 +4357,21 @@
       }
     }));
 
-    container.querySelectorAll("[data-del-own]").forEach((b) => b.addEventListener("click", () => {
+    container.querySelector("#vs-soc-manage-oauth")?.addEventListener("click", () => navigate("settings"));
+    apiGet("/api/composio/connections").then((res) => {
+      const el = container.querySelector("#vs-soc-composio-list");
+      if (!el) return;
+      const conns = (res?.connections || []).filter((c) => ["ACTIVE", "CONNECTED"].includes(String(c.status || "").toUpperCase()));
+      if (conns.length) {
+        el.innerHTML = conns.map((c) => `<span class="vs-pill vs-pill-green">✓ ${esc(c.toolkitName || c.toolkitSlug)}</span>`).join(" ");
+      } else {
+        el.textContent = res?.configured
+          ? "No completed OAuth connections yet — click Manage OAuth in Composio to authorize YouTube, Instagram, or vidIQ MCP."
+          : "Composio not configured yet.";
+      }
+    }).catch(() => {});
+
+    container.querySelectorAll("[data-del-own]").forEach((b) => b.addEventListener("click", async () => {
       const s = socials[Number(b.getAttribute("data-del-own"))];
       if (!s) return;
       const cur = getStudioState();
@@ -4144,6 +4379,13 @@
       updateStudioState({
         connectedSocials: cur.connectedSocials.filter((x) => !(x.platform === s.platform && String(x.handle || "").replace(/^@/, "").toLowerCase() === h)),
       });
+      // Also remove from in-memory hydrated ownSocials & delete disk file via local server
+      if (OL.data && Array.isArray(OL.data.ownSocials)) {
+        OL.data.ownSocials = OL.data.ownSocials.filter((x) => !((x.workspaceId || "aisimple") === ws.id && x.platform === s.platform && String(x.handle || "").replace(/^@/, "").toLowerCase() === h));
+      }
+      try {
+        await apiPost("/api/socials/disconnect", { workspaceId: ws.id, platform: s.platform, handle: s.handle });
+      } catch {}
       toast(`Disconnected ${s.handle}`);
       renderSocials(container);
     }));
