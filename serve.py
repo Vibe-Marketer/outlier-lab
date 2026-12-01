@@ -550,8 +550,20 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "thumbUrl": fetched.get("thumbUrl") or "",
                 "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
+            # Capture a durable local thumbnail right away so cards never show blank art
+            try:
+                thumb_res = media_capture.ensure_thumbnail(
+                    short_code,
+                    thumb_url=entry["thumbUrl"],
+                    url=entry["url"],
+                    platform=entry["platform"],
+                )
+                if isinstance(thumb_res, dict) and thumb_res.get("thumb"):
+                    entry["thumb"] = thumb_res["thumb"]
+            except Exception:
+                pass
             provider = (data.get("provider") or "").strip().lower()
-            if provider in {"claude", "codex", "anthropic_api", "openai_api"} and (transcript or caption):
+            if provider in {"auto", "claude", "codex", "anthropic_api", "openai_api"} and (transcript or caption):
                 try:
                     ws_profile = data.get("workspaceProfile") or None
                     entry["breakdown"] = ai_engine.generate_video_breakdown(entry, workspace_profile=ws_profile, provider=provider)

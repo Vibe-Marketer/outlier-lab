@@ -854,12 +854,41 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
   // ------------------------------------------------------------------------
   // Toast, Modal, Copy & Download Utilities
   // ------------------------------------------------------------------------
+  function extractMessage(val, fallback) {
+    if (val == null) return fallback || "";
+    if (typeof val === "string") return val.trim() || fallback || "";
+    if (typeof val === "number" || typeof val === "boolean") return String(val);
+    if (val instanceof Error) return extractMessage(val.message, fallback || "Unexpected error");
+    if (Array.isArray(val)) {
+      const joined = val.map((item) => extractMessage(item, "")).filter(Boolean).join(", ");
+      return joined || fallback || "";
+    }
+    if (typeof val === "object") {
+      const priorityKeys = ["message", "error", "detail", "summary", "notes", "note", "text", "title", "label", "code"];
+      for (const k of priorityKeys) {
+        if (val[k] != null && val[k] !== "") {
+          const inner = extractMessage(val[k], "");
+          if (inner) return inner;
+        }
+      }
+      const pairs = Object.entries(val)
+        .filter(([, v]) => v != null && v !== "" && typeof v !== "function")
+        .map(([k, v]) => {
+          const txt = extractMessage(v, "");
+          return txt ? `${k}: ${txt}` : "";
+        })
+        .filter(Boolean);
+      return pairs.join(" · ") || fallback || "";
+    }
+    return fallback || "";
+  }
+
   function toast(msg, type) {
     const root = document.getElementById("app-toast-root");
     if (!root) return;
     const el = document.createElement("div");
     el.className = "toast toast-" + (type || "info");
-    el.textContent = String(msg || "");
+    el.textContent = extractMessage(msg, "");
     root.appendChild(el);
     setTimeout(() => {
       el.style.opacity = "0";
@@ -1002,15 +1031,19 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     }
 
     if (!res.ok) {
-      const serverMsg = (data && (data.message || data.error)) || ("HTTP " + res.status + " from " + path);
+      const isRemoteStatic = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "");
+      let serverMsg = extractMessage(data && (data.message != null ? data.message : data.error), "HTTP " + res.status + " from " + path);
+      if (isRemoteStatic && (res.status === 404 || res.status === 405) && String(path || "").startsWith("/api/")) {
+        serverMsg = "Live AI & video analysis runs on your local Studio server (http://127.0.0.1:4747). Open your local Studio URL to run this action.";
+      }
       const err = new Error(serverMsg);
       err.status = res.status;
       err.data = data;
       throw err;
     }
 
-    if (data && data.ok === false && data.message) {
-      const err = new Error(data.message);
+    if (data && data.ok === false && (data.message || data.error)) {
+      const err = new Error(extractMessage(data.message != null ? data.message : data.error, "Request failed"));
       err.status = res.status;
       err.data = data;
       throw err;
@@ -2539,6 +2572,7 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
 
     // Utilities
     esc,
+    extractMessage,
     fmtNum,
     fmtPct,
     fmtDuration,

@@ -830,6 +830,7 @@ Rules:
         "version": cur_version,
         "videoUrl": video_url,
         "analyzedAt": now_iso,
+        "createdAt": now_iso,
         "engine": engine_used,
         "visionInspected": vision_inspected,
         "overallScore": analysis["overallScore"],
@@ -837,6 +838,7 @@ Rules:
         "summary": analysis["summary"],
         "duration": meta["duration"],
         "audioDipCount": len(audio_dips),
+        "analysis": analysis,
     }
 
     updated_versions = [v for v in existing_versions if int(v.get("version") or 0) != cur_version]

@@ -323,7 +323,12 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
     return fetch(path, opts).then(async (r) => {
       const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(data.message || data.error || `HTTP ${r.status}`);
+      if (!r.ok) {
+        const msg = typeof OL.extractMessage === 'function'
+          ? OL.extractMessage(data.message != null ? data.message : data.error, `HTTP ${r.status}`)
+          : String((data && (typeof data.message === 'string' ? data.message : typeof data.error === 'string' ? data.error : data.error?.message)) || `HTTP ${r.status}`);
+        throw new Error(msg);
+      }
       return data;
     });
   }

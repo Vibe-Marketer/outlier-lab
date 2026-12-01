@@ -210,7 +210,16 @@
     if (cos().safeApi) return cos().safeApi(path, payload);
     if (typeof OL.api === 'function') return payload === undefined ? OL.api(path) : OL.api(path, payload);
     return fetch(path, payload === undefined ? { method: 'GET' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
-      .then(async (r) => { const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.message || d.error || `HTTP ${r.status}`); return d; });
+      .then(async (r) => {
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          const msg = typeof OL.extractMessage === 'function'
+            ? OL.extractMessage(d.message != null ? d.message : d.error, `HTTP ${r.status}`)
+            : String((d && (typeof d.message === 'string' ? d.message : typeof d.error === 'string' ? d.error : d.error?.message)) || `HTTP ${r.status}`);
+          throw new Error(msg);
+        }
+        return d;
+      });
   }
 
   function renderMd(md) {

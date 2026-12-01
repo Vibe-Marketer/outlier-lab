@@ -124,10 +124,60 @@
     if (existing) existing.remove();
   };
 
+  /* Safe object/error-to-text converter so [object Object] can never render in UI or toasts */
+  function readableText(val, fallback) {
+    if (val == null) return fallback || "";
+    if (typeof OL.extractMessage === "function") {
+      if (typeof val === "object" && !Array.isArray(val) && !(val instanceof Error)) {
+        if ("paceRating" in val || "estimatedCutStyle" in val) {
+          const parts = [];
+          if (val.paceRating) parts.push(`${String(val.paceRating).toUpperCase()} pace`);
+          if (val.estimatedCutStyle) parts.push(String(val.estimatedCutStyle));
+          if (val.notes) parts.push(String(val.notes));
+          if (parts.length) return parts.join(" — ");
+        }
+      }
+      return OL.extractMessage(val, fallback || "");
+    }
+    if (typeof val === "string") return val;
+    if (typeof val === "number" || typeof val === "boolean") return String(val);
+    if (val instanceof Error) return val.message || fallback || "Unexpected error";
+    if (Array.isArray(val)) return val.map((x) => readableText(x, "")).filter(Boolean).join(", ") || fallback || "";
+    if (typeof val === "object") {
+      if ("paceRating" in val || "estimatedCutStyle" in val) {
+        const parts = [];
+        if (val.paceRating) parts.push(`${String(val.paceRating).toUpperCase()} pace`);
+        if (val.estimatedCutStyle) parts.push(String(val.estimatedCutStyle));
+        if (val.notes) parts.push(String(val.notes));
+        if (parts.length) return parts.join(" — ");
+      }
+      for (const k of ["message", "error", "detail", "summary", "notes", "note", "text", "title", "label"]) {
+        if (val[k] != null && val[k] !== "") {
+          const inner = readableText(val[k], "");
+          if (inner) return inner;
+        }
+      }
+      return Object.entries(val)
+        .filter(([, v]) => v != null && v !== "" && typeof v !== "function")
+        .map(([k, v]) => `${k}: ${readableText(v, "")}`)
+        .filter(Boolean)
+        .join(" · ") || fallback || "";
+    }
+    return fallback || "";
+  }
+
+  function extractHttpErr(data, status, path) {
+    const isRemoteStatic = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "");
+    if (isRemoteStatic && (status === 404 || status === 405) && String(path || "").startsWith("/api/")) {
+      return "Live AI & video analysis runs on your local Studio server (http://127.0.0.1:4747). Open your local Studio URL to run this action.";
+    }
+    return readableText(data && (data.message != null ? data.message : data.error), `Request failed (${status})`);
+  }
+
   /* White-label sanitizer for any upstream text returned by local backend engines */
   function sanitizeLabel(text) {
     if (text == null) return "";
-    return String(text)
+    return readableText(text, "")
       .replace(/dan\s+kennedy/gi, "Magnetic Story")
       .replace(/vidiq/gi, "Outlier Lab")
       .replace(/sandcastles/gi, "Video Studio")
@@ -142,7 +192,7 @@
   async function apiGet(path) {
     const res = await fetch(path, { headers: { Accept: "application/json" } });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || data.error || `Request failed (${res.status})`);
+    if (!res.ok) throw new Error(extractHttpErr(data, res.status, path));
     return data;
   }
 
@@ -150,7 +200,7 @@
     if (typeof OL.api === "function") {
       try {
         const res = await OL.api(path, payload);
-        if (res && res.error && !res.ok) throw new Error(res.message || res.error);
+        if (res && res.error && !res.ok) throw new Error(extractHttpErr(res, 400, path));
         return res;
       } catch (err) {
         throw err;
@@ -162,7 +212,7 @@
       body: JSON.stringify(payload || {}),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || data.error || `Request failed (${res.status})`);
+    if (!res.ok) throw new Error(extractHttpErr(data, res.status, path));
     return data;
   }
 
@@ -849,6 +899,7 @@
             <label class="vs-field">
               <span>AI Deep Breakdown</span>
               <select id="vs-url-provider">
+                <option value="auto">Auto Deep AI Breakdown (Claude → Codex)</option>
                 <option value="">Fast Metadata + Instant Breakdown</option>
                 <option value="claude">Run Claude Deep Breakdown</option>
                 <option value="codex">Run Codex Deep Breakdown</option>
@@ -901,12 +952,16 @@
             const norm = normalizeRow(v, st.breakdownOverrides);
             if (typeof OL.addSingleVideo === "function") OL.addSingleVideo(norm);
             updateStudioState({ addedVideos: [norm, ...st.addedVideos.filter((x) => x.shortCode !== norm.shortCode)] });
-            toast("Video added to workspace library", "success");
+            toast(v.breakdown ? "Video analyzed & added to workspace library" : "Video added to workspace library", "success");
             closeModal();
-            if (typeof onAdded === "function") onAdded(norm);
-            else if (typeof OL.renderCurrentRoute === "function") OL.renderCurrentRoute();
+            if (typeof onAdded === "function") {
+              onAdded(norm);
+            } else {
+              if (typeof OL.renderCurrentRoute === "function") OL.renderCurrentRoute();
+              openVideoBreakdown(norm);
+            }
           } catch (err) {
-            status.innerHTML = `<span class="vs-err">${esc(err.message || "Could not analyze URL. Is the local server running on :4747?")}</span>`;
+            status.innerHTML = `<span class="vs-err">${esc(readableText(err, "Could not analyze URL. Is the local server running on :4747?"))}</span>`;
             btn.disabled = false;
             btn.textContent = "Analyze & Add Video";
           }
@@ -1602,7 +1657,13 @@
                 </div>
                 <div class="vs-subcard">
                   <div class="vs-eyebrow">Shot Pacing</div>
-                  <p class="vs-mt-6 vs-muted-body">${esc(sanitizeLabel(wf.shotPacing || "Standard short-form pacing."))}</p>
+                  ${wf.shotPacing && typeof wf.shotPacing === "object" ? `
+                    <div class="vs-row-gap-xs vs-mt-6 vs-wrap">
+                      ${wf.shotPacing.paceRating ? `<span class="vs-pill vs-pill-yellow">${esc(String(wf.shotPacing.paceRating).toUpperCase())} PACE</span>` : ""}
+                      ${wf.shotPacing.estimatedCutStyle ? `<span class="vs-pill vs-pill-neutral">${esc(sanitizeLabel(wf.shotPacing.estimatedCutStyle))}</span>` : ""}
+                    </div>
+                    ${wf.shotPacing.notes ? `<p class="vs-mt-6 vs-muted-body">${esc(sanitizeLabel(wf.shotPacing.notes))}</p>` : ""}
+                  ` : `<p class="vs-mt-6 vs-muted-body">${esc(sanitizeLabel(wf.shotPacing || "Standard short-form pacing."))}</p>`}
                 </div>
                 <div class="vs-subcard">
                   <div class="vs-eyebrow">Visual Proof Elements</div>
@@ -5648,11 +5709,35 @@
     }
   }
 
-  function computeDeltaSummary(curVer, prevVer) {
-    const a = curVer?.analysis;
+  function resolveVersionAnalysis(draft, verObj) {
+    if (!draft && !verObj) return null;
+    if (verObj && verObj.analysis && typeof verObj.analysis === "object") return verObj.analysis;
+    if (draft && draft.analysis && typeof draft.analysis === "object") {
+      if (!verObj || Number(verObj.version) === Number(draft.latestVersion || 1)) {
+        return draft.analysis;
+      }
+    }
+    if (verObj && (verObj.overallScore != null || verObj.scores)) {
+      return {
+        overallScore: verObj.overallScore ?? 0,
+        scores: verObj.scores || {},
+        summary: verObj.summary || "",
+        timeline: [],
+        energyDips: [],
+        fixesBeforePosting: [],
+        rewrittenHooks: [],
+        rewrittenCtas: [],
+        onScreenTextDetected: [],
+      };
+    }
+    return draft && draft.analysis && typeof draft.analysis === "object" ? draft.analysis : null;
+  }
+
+  function computeDeltaSummary(curVer, prevVer, draft) {
+    const a = resolveVersionAnalysis(draft, curVer);
     if (!a) return null;
     if (a.versionDelta && typeof a.versionDelta === "object") return a.versionDelta;
-    const p = prevVer?.analysis;
+    const p = resolveVersionAnalysis(null, prevVer);
     if (!p) return null;
     const delta = {
       fromVersion: prevVer.version || 1,
@@ -5669,9 +5754,10 @@
   }
 
   function renderAnalyzer(container, skipFetch) {
+    const isSkipFetch = skipFetch === true;
     setBreadcrumb([{ label: "Reel Analyzer", route: "analyzer" }]);
     const ws = activeWorkspace();
-    if (!skipFetch && (analyzerState.wsId !== ws.id || !analyzerState.loadedOnce)) {
+    if (!isSkipFetch && (analyzerState.wsId !== ws.id || !analyzerState.loadedOnce)) {
       analyzerState.selectedDraftId = null;
       analyzerState.selectedVersion = null;
       analyzerState.parentDraftId = "";
@@ -5685,7 +5771,9 @@
     const activeDraft = drafts.find((d) => d.draftId === analyzerState.selectedDraftId) || null;
     const versions = Array.isArray(activeDraft?.versions) ? activeDraft.versions : [];
     const activeVersionObj = activeDraft
-      ? (versions.find((v) => Number(v.version) === Number(analyzerState.selectedVersion)) || versions[versions.length - 1] || null)
+      ? (versions.find((v) => Number(v.version) === Number(analyzerState.selectedVersion))
+          || versions[versions.length - 1]
+          || { version: activeDraft.latestVersion || 1, videoUrl: activeDraft.videoUrl, createdAt: activeDraft.updatedAt || activeDraft.createdAt, analysis: activeDraft.analysis })
       : null;
     const activeVerIdx = activeVersionObj ? versions.indexOf(activeVersionObj) : -1;
     const prevVersionObj = activeVerIdx > 0 ? versions[activeVerIdx - 1] : null;
@@ -5694,7 +5782,7 @@
       : null;
 
     const showReport = analyzerState.mode === "report" && activeDraft && activeVersionObj;
-    const analysis = showReport ? (activeVersionObj.analysis || null) : null;
+    const analysis = showReport ? resolveVersionAnalysis(activeDraft, activeVersionObj) : null;
 
     const renderScoreReport = () => {
       if (!analysis) {
@@ -5730,13 +5818,15 @@
         ["CTA", Number(scores.cta ?? 0)],
       ];
       const timeline = Array.isArray(analysis.timeline) ? analysis.timeline : [];
-      const energyDips = Array.isArray(analysis.energyDips) ? analysis.energyDips : [];
+      const energyDips = (Array.isArray(analysis.energyDips) && analysis.energyDips.length)
+        ? analysis.energyDips
+        : (Array.isArray(activeDraft.audioDips) ? activeDraft.audioDips : []);
       const fixes = Array.isArray(analysis.fixesBeforePosting) ? analysis.fixesBeforePosting : [];
       const rewrittenHooks = Array.isArray(analysis.rewrittenHooks) ? analysis.rewrittenHooks : [];
       const rewrittenCtas = Array.isArray(analysis.rewrittenCtas) ? analysis.rewrittenCtas : [];
       const onScreen = Array.isArray(analysis.onScreenTextDetected) ? analysis.onScreenTextDetected : [];
       const predRange = analysis.predictedViewsRange || null;
-      const delta = computeDeltaSummary(activeVersionObj, prevVersionObj);
+      const delta = computeDeltaSummary(activeVersionObj, prevVersionObj, activeDraft);
       const overallDeltaVal = delta
         ? Number(delta.overallDelta ?? delta.overall ?? delta.delta ?? 0)
         : null;
@@ -5752,7 +5842,7 @@
                     <h2 class="vs-h2">${esc(activeDraft.title || "Untitled Draft")}</h2>
                     <span class="vs-pill vs-pill-neutral">v${esc(String(activeVersionObj.version || 1))}</span>
                   </div>
-                  <div class="vs-muted-xs vs-mt-4">Analyzed ${esc(relDate(activeVersionObj.createdAt))}</div>
+                  <div class="vs-muted-xs vs-mt-4">Analyzed ${esc(relDate(activeVersionObj.analyzedAt || activeVersionObj.createdAt || activeDraft.updatedAt || activeDraft.createdAt))}</div>
                 </div>
               </div>
               <div class="vs-row-gap-xs vs-wrap">
@@ -5764,15 +5854,17 @@
             ${versions.length > 1 ? `
               <div class="vs-row-gap-xs vs-wrap">
                 <span class="vs-eyebrow">Versions:</span>
-                ${versions.map((v) => `
+                ${versions.map((v) => {
+                  const vScore = v.analysis?.overallScore ?? v.overallScore;
+                  return `
                   <button type="button" class="vs-filter-chip ${Number(v.version) === Number(activeVersionObj.version) ? "active" : ""}" data-az-ver="${esc(String(v.version))}">
-                    v${esc(String(v.version))}${v.analysis?.overallScore != null ? ` · ${v.analysis.overallScore}/100` : ""}
-                  </button>
-                `).join("")}
+                    v${esc(String(v.version))}${vScore != null ? ` · ${vScore}/100` : ""}
+                  </button>`;
+                }).join("")}
               </div>
             ` : ""}
 
-            ${delta && overallDeltaVal != null ? `
+            ${delta && overallDeltaVal != null && Number(delta.toVersion || activeVersionObj.version || 1) > Number(delta.fromVersion || 1) ? `
               <div class="vs-delta-banner ${overallDeltaVal >= 0 ? "is-up" : "is-down"}">
                 <div class="vs-row-between vs-wrap">
                   <div class="vs-row-gap">
@@ -6048,7 +6140,7 @@
                   ? drafts.map((d) => {
                       const vers = Array.isArray(d.versions) ? d.versions : [];
                       const latest = vers[vers.length - 1] || {};
-                      const sc = latest.analysis?.overallScore;
+                      const sc = latest.analysis?.overallScore ?? latest.overallScore ?? d.overallScore;
                       const isSel = analyzerState.mode === "report" && analyzerState.selectedDraftId === d.draftId;
                       return `
                         <button type="button" class="vs-draft-item ${isSel ? "active" : ""}" data-az-draft="${esc(d.draftId)}">
@@ -6057,7 +6149,7 @@
                             ${sc != null ? `<span class="vs-mono-chip">${sc}</span>` : ""}
                           </div>
                           <div class="vs-muted-xs vs-mt-4">
-                            v${vers.length || 1} · ${esc(relDate(latest.createdAt || d.createdAt))}
+                            v${vers.length || d.latestVersion || 1} · ${esc(relDate(latest.analyzedAt || latest.createdAt || d.updatedAt || d.createdAt))}
                           </div>
                         </button>`;
                     }).join("")
@@ -6194,13 +6286,13 @@
           analyzerState.drafts = listRes.drafts;
         }
         analyzerState.selectedDraftId = runRes.draftId || draftId;
-        analyzerState.selectedVersion = runRes.version || 1;
+        analyzerState.selectedVersion = runRes.latestVersion || runRes.version || 1;
         analyzerState.parentDraftId = "";
         analyzerState.selectedFile = null;
         analyzerState.selectedClipCode = "";
         analyzerState.mode = "report";
       } catch (err) {
-        analyzerState.errorText = err.message || "Draft analysis failed — confirm local server is running";
+        analyzerState.errorText = readableText(err, "Draft analysis failed — confirm local server is running");
         toast(analyzerState.errorText, "error");
       } finally {
         analyzerState.running = false;
@@ -6242,7 +6334,7 @@
           });
           upRes = await resp.json().catch(() => ({}));
           if (!resp.ok || (!upRes.ok && !upRes.draftId)) {
-            throw new Error(upRes.message || upRes.error || `Upload failed (${resp.status})`);
+            throw new Error(extractHttpErr(upRes, resp.status, "/api/analyzer/upload"));
           }
         } else {
           upRes = await apiPost("/api/analyzer/upload", {
@@ -6251,14 +6343,14 @@
             parentDraftId: analyzerState.parentDraftId || undefined,
           });
           if (!upRes || (!upRes.ok && !upRes.draftId)) {
-            throw new Error(upRes?.message || "Clip registration failed");
+            throw new Error(extractHttpErr(upRes, 400, "/api/analyzer/upload"));
           }
         }
         await runAnalysisForDraft(upRes.draftId, title, scriptHint);
       } catch (err) {
         analyzerState.running = false;
         analyzerState.progressText = "";
-        analyzerState.errorText = err.message || "Draft upload failed";
+        analyzerState.errorText = readableText(err, "Draft upload failed");
         toast(analyzerState.errorText, "error");
         renderAnalyzer(container, true);
       }
