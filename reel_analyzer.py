@@ -29,8 +29,10 @@ CLIPS_DIR = ROOT / "clips"
 THUMBS_FRAMES_DIR = ROOT / "thumbs" / "frames"
 AI_BREAKDOWNS_DIR = DATA_DIR / "ai_breakdowns"
 
-MAX_UPLOAD_BYTES = 150 * 1024 * 1024  # 150 MB
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
+MAX_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB per individual chunk
 ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
+UPLOADS_DIR = DRAFTS_DIR / "_uploads"
 
 
 # ───────────────────────── low-level helpers ─────────────────────────
@@ -1057,6 +1059,31 @@ def _transcode_to_mp4(src_path, dst_path):
     ffmpeg = _ffmpeg_bin()
     if not ffmpeg:
         raise RuntimeError("ffmpeg is required to transcode non-MP4 uploads.")
+    # Fast remux first when source is already H.264/AAC (e.g. iPhone .mov/.m4v)
+    ext = Path(src_path).suffix.lower()
+    if ext in {".mov", ".m4v", ".mp4"}:
+        remux_cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", str(src_path),
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(dst_path),
+        ]
+        try:
+            remux_proc = subprocess.run(remux_cmd, capture_output=True, text=True, timeout=60)
+            if remux_proc.returncode == 0 and Path(dst_path).is_file() and Path(dst_path).stat().st_size > 0:
+                meta_check = probe_video(dst_path)
+                if meta_check.get("duration", 0) > 0 or meta_check.get("width", 0) > 0:
+                    return
+        except Exception:
+            pass
+        Path(dst_path).unlink(missing_ok=True)
+
     cmd = [
         ffmpeg,
         "-y",
@@ -1072,25 +1099,44 @@ def _transcode_to_mp4(src_path, dst_path):
         "-movflags", "+faststart",
         str(dst_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0 or not Path(dst_path).is_file():
         raise RuntimeError(f"Transcode failed: {(proc.stderr or 'unknown error').strip()[:240]}")
 
 
-def save_uploaded_draft(filename, raw_bytes, workspace_id="aisimple", parent_draft_id="", title=""):
-    """
-    Safely store an uploaded .mp4/.mov/.m4v/.webm (up to 150 MB) into
-    data/drafts/<draft_id>/v{n}.mp4 so HTML5 <video> plays it cleanly.
-    """
-    if not raw_bytes:
-        raise ValueError("Uploaded video payload is empty.")
-    if len(raw_bytes) > MAX_UPLOAD_BYTES:
-        raise ValueError(f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+def _cleanup_stale_uploads(max_age_sec=7200):
+    if not UPLOADS_DIR.is_dir():
+        return
+    now = time.time()
+    for p in UPLOADS_DIR.glob("*.part"):
+        try:
+            if now - p.stat().st_mtime > max_age_sec:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
-    safe_name = Path(str(filename or "draft.mp4")).name
+
+def save_uploaded_draft_from_file(src_path, filename, workspace_id="aisimple", parent_draft_id="", title="", move_source=True):
+    """
+    Safely store a streamed video file (.mp4/.mov/.m4v/.webm up to 2 GB) into
+    data/drafts/<draft_id>/v{n}.mp4 without loading the full video into RAM.
+    """
+    sp = Path(src_path)
+    if not sp.is_file():
+        raise ValueError("Uploaded video file is missing.")
+    size_bytes = sp.stat().st_size
+    if size_bytes <= 0:
+        raise ValueError("Uploaded video payload is empty.")
+    if size_bytes > MAX_UPLOAD_BYTES:
+        raise ValueError(f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB (2 GB).")
+
+    safe_name = Path(str(filename or sp.name or "draft.mp4")).name
     ext = Path(safe_name).suffix.lower() or ".mp4"
     if ext not in ALLOWED_VIDEO_EXTS:
         raise ValueError(f"Unsupported video format '{ext}'. Allowed: .mp4, .mov, .m4v, .webm.")
+
+    with open(sp, "rb") as fh:
+        head_bytes = fh.read(4096)
 
     ws_id = _safe_workspace_id(workspace_id)
     existing = None
@@ -1100,9 +1146,9 @@ def save_uploaded_draft(filename, raw_bytes, workspace_id="aisimple", parent_dra
             draft_id = pid
             existing = _load_draft_record(pid) or {}
         else:
-            draft_id = pid or f"draft_{int(time.time())}_{hashlib.sha1(raw_bytes[:2048]).hexdigest()[:6]}"
+            draft_id = pid or f"draft_{int(time.time())}_{hashlib.sha1(head_bytes[:2048]).hexdigest()[:6]}"
     else:
-        digest = hashlib.sha1(raw_bytes[:4096] + str(time.time()).encode()).hexdigest()[:6]
+        digest = hashlib.sha1(head_bytes + str(time.time()).encode()).hexdigest()[:6]
         draft_id = f"draft_{int(time.time())}_{digest}"
 
     ddir = _draft_dir(draft_id)
@@ -1118,12 +1164,18 @@ def save_uploaded_draft(filename, raw_bytes, workspace_id="aisimple", parent_dra
 
     final_mp4 = ddir / f"v{version}.mp4"
     if ext == ".mp4":
-        final_mp4.write_bytes(raw_bytes)
+        if move_source:
+            shutil.move(str(sp), str(final_mp4))
+        else:
+            shutil.copy2(str(sp), str(final_mp4))
         os.chmod(final_mp4, 0o600)
     else:
         raw_tmp = ddir / f"_upload_v{version}{ext}"
         try:
-            raw_tmp.write_bytes(raw_bytes)
+            if move_source:
+                shutil.move(str(sp), str(raw_tmp))
+            else:
+                shutil.copy2(str(sp), str(raw_tmp))
             _transcode_to_mp4(raw_tmp, final_mp4)
             os.chmod(final_mp4, 0o600)
         finally:
@@ -1159,6 +1211,7 @@ def save_uploaded_draft(filename, raw_bytes, workspace_id="aisimple", parent_dra
 
     return {
         "ok": True,
+        "complete": True,
         "draftId": draft_id,
         "workspaceId": ws_id,
         "version": version,
@@ -1166,6 +1219,105 @@ def save_uploaded_draft(filename, raw_bytes, workspace_id="aisimple", parent_dra
         "videoUrl": video_url,
         "meta": meta,
     }
+
+
+def append_upload_chunk(
+    upload_id,
+    chunk_index,
+    total_chunks,
+    stream_reader,
+    content_length,
+    filename="draft.mp4",
+    workspace_id="aisimple",
+    parent_draft_id="",
+    title="",
+):
+    """Stream one chunk (typically 2 MB) to disk and finalize into a draft on the last chunk."""
+    uid = _safe_id(upload_id, "")
+    if not uid:
+        raise ValueError("Provide a valid uploadId for chunked upload.")
+    if chunk_index < 0 or total_chunks < 1 or chunk_index >= total_chunks:
+        raise ValueError("Invalid chunkIndex / totalChunks range.")
+    if content_length <= 0:
+        raise ValueError("Empty upload chunk.")
+    if content_length > MAX_CHUNK_BYTES:
+        raise ValueError(f"Chunk exceeds {MAX_CHUNK_BYTES // (1024 * 1024)} MB per-chunk limit.")
+
+    safe_name = Path(str(filename or "draft.mp4")).name
+    ext = Path(safe_name).suffix.lower() or ".mp4"
+    if ext not in ALLOWED_VIDEO_EXTS:
+        raise ValueError(f"Unsupported video format '{ext}'. Allowed: .mp4, .mov, .m4v, .webm.")
+
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    if chunk_index == 0:
+        _cleanup_stale_uploads()
+
+    part_path = UPLOADS_DIR / f"{uid}.part"
+    if chunk_index > 0 and not part_path.is_file():
+        raise ValueError("Upload session expired or missing earlier chunks. Please retry upload.")
+
+    existing_size = 0 if chunk_index == 0 else part_path.stat().st_size
+    if existing_size + content_length > MAX_UPLOAD_BYTES:
+        part_path.unlink(missing_ok=True)
+        raise OverflowError(f"Video exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB (2 GB) limit.")
+
+    mode = "wb" if chunk_index == 0 else "ab"
+    remaining = content_length
+    with open(part_path, mode) as fh:
+        while remaining > 0:
+            block = stream_reader.read(min(262144, remaining))
+            if not block:
+                break
+            fh.write(block)
+            remaining -= len(block)
+
+    bytes_received = part_path.stat().st_size
+    if chunk_index < total_chunks - 1:
+        return {
+            "ok": True,
+            "complete": False,
+            "uploadId": uid,
+            "chunkIndex": chunk_index,
+            "totalChunks": total_chunks,
+            "bytesReceived": bytes_received,
+        }
+
+    try:
+        return save_uploaded_draft_from_file(
+            src_path=part_path,
+            filename=safe_name,
+            workspace_id=workspace_id,
+            parent_draft_id=parent_draft_id,
+            title=title,
+            move_source=True,
+        )
+    finally:
+        part_path.unlink(missing_ok=True)
+
+
+def save_uploaded_draft(filename, raw_bytes, workspace_id="aisimple", parent_draft_id="", title=""):
+    """
+    Safely store an uploaded .mp4/.mov/.m4v/.webm (up to 2 GB) into
+    data/drafts/<draft_id>/v{n}.mp4 so HTML5 <video> plays it cleanly.
+    """
+    if not raw_bytes:
+        raise ValueError("Uploaded video payload is empty.")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB (2 GB).")
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = UPLOADS_DIR / f"single_{int(time.time()*1000)}_{os.getpid()}.part"
+    try:
+        tmp_path.write_bytes(raw_bytes)
+        return save_uploaded_draft_from_file(
+            src_path=tmp_path,
+            filename=filename,
+            workspace_id=workspace_id,
+            parent_draft_id=parent_draft_id,
+            title=title,
+            move_source=True,
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def create_draft_from_clip(short_code, workspace_id="aisimple", parent_draft_id="", title=""):

@@ -168,8 +168,11 @@
 
   function extractHttpErr(data, status, path) {
     const isRemoteStatic = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "");
-    if (isRemoteStatic && (status === 404 || status === 405) && String(path || "").startsWith("/api/")) {
-      return "Live AI & video analysis runs on your local Studio server (http://127.0.0.1:4747). Open your local Studio URL to run this action.";
+    if (isRemoteStatic && (status === 404 || status === 405 || status === 413) && String(path || "").startsWith("/api/")) {
+      return "Live AI & video uploads run on your local Studio server (http://127.0.0.1:4747). Open your local Studio URL to upload and analyze videos up to 2 GB.";
+    }
+    if (status === 413) {
+      return readableText(data && (data.message != null ? data.message : data.error), "Upload payload rejected as too large (413) — try on http://127.0.0.1:4747 or check file size (max 2 GB).");
     }
     return readableText(data && (data.message != null ? data.message : data.error), `Request failed (${status})`);
   }
@@ -5679,6 +5682,7 @@
   function formatBytes(bytes) {
     const b = Number(bytes || 0);
     if (!b) return "0 B";
+    if (b >= 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
     if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
     if (b >= 1024) return Math.round(b / 1024) + " KB";
     return b + " B";
@@ -6041,20 +6045,30 @@
         </div>`;
     };
 
+    const isStaticCloudHost = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "") && !(OL.aiStatus && OL.aiStatus.online);
     const renderUploadCard = () => `
       <section class="vs-card-box vs-stack-md">
+        ${isStaticCloudHost ? `
+          <div class="vs-card-box vs-tint-butter vs-row-between vs-wrap">
+            <div>
+              <strong>Local Studio required for draft video uploads</strong>
+              <div class="vs-muted-sm vs-mt-4">You're viewing the cloud snapshot. Open your local Studio server to upload videos up to 2 GB and run multimodal AI analysis.</div>
+            </div>
+            <a href="http://127.0.0.1:4747/#/analyzer" class="vs-btn vs-btn-primary vs-btn-sm">Open Local Studio (:4747) →</a>
+          </div>
+        ` : ""}
         <div class="vs-row-between vs-wrap">
           <div>
             <div class="vs-eyebrow">${parentDraft ? `Compare New Version · ${esc(parentDraft.title || "Draft")}` : "Pre-Post Draft Audit"}</div>
             <h2 class="vs-h2 vs-mt-4">${parentDraft ? `Upload Draft v${(parentDraft.versions?.length || 1) + 1} to Compare` : "Audit an Unposted Cut Before Publishing"}</h2>
-            <p class="vs-muted-sm vs-mt-4">Drop any <code>.mp4</code>, <code>.mov</code>, or <code>.webm</code> draft (up to 150 MB) for second-by-second keyframe scoring, audio dip detection, and fix-before-posting priorities.</p>
+            <p class="vs-muted-sm vs-mt-4">Drop any <code>.mp4</code>, <code>.mov</code>, <code>.m4v</code>, or <code>.webm</code> draft (up to 2 GB · automatic 2 MB chunked upload) for second-by-second keyframe scoring, audio dip detection, and fix-before-posting priorities.</p>
           </div>
           ${parentDraft ? `<button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-az-cancel-v2">← Back to v${parentDraft.versions?.length || 1} Report</button>` : ""}
         </div>
 
         <form id="vs-az-upload-form" class="vs-form">
           <div class="vs-dropzone ${analyzerState.selectedFile ? "has-file" : ""}" id="vs-az-dropzone" tabindex="0" role="button" aria-label="Choose or drop video draft">
-            <input type="file" id="vs-az-file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" hidden />
+            <input type="file" id="vs-az-file" accept=".mp4,.mov,.m4v,.webm,video/mp4,video/quicktime,video/webm" hidden />
             ${analyzerState.selectedFile ? `
               <div class="vs-stack-xs" style="align-items:center;">
                 <span class="vs-pill vs-pill-green">✓ Draft Video Ready</span>
@@ -6065,8 +6079,8 @@
             ` : `
               <div class="vs-stack-xs" style="align-items:center;">
                 <div style="font-size:26px;">🎬</div>
-                <strong>Drag &amp; drop your unposted <code>.mp4</code>, <code>.mov</code>, or <code>.webm</code> cut here</strong>
-                <span class="vs-muted-sm">or click to browse from your computer (up to 150 MB)</span>
+                <strong>Drag &amp; drop your unposted <code>.mp4</code>, <code>.mov</code>, <code>.m4v</code>, or <code>.webm</code> cut here</strong>
+                <span class="vs-muted-sm">or click to browse from your computer (up to 2 GB)</span>
               </div>
             `}
           </div>
@@ -6098,7 +6112,7 @@
 
           ${analyzerState.running ? `
             <div class="vs-card-box vs-tint-butter">
-              <strong>⏳ ${esc(analyzerState.progressText || "Extracting keyframes, detecting audio dips & running multimodal vision…")}</strong>
+              <strong id="vs-az-progress-msg">⏳ ${esc(analyzerState.progressText || "Extracting keyframes, detecting audio dips & running multimodal vision…")}</strong>
               <div class="vs-muted-sm vs-mt-4">This stays 100% private in your local workspace. Please keep this tab open while frames and audio are scored.</div>
             </div>
           ` : ""}
@@ -6201,10 +6215,12 @@
 
     const dz = container.querySelector("#vs-az-dropzone");
     const fileInput = container.querySelector("#vs-az-file");
+    const MAX_DRAFT_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+    const UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB chunks bypass proxy/tunnel 413 limits
     const applyFile = (file) => {
       if (!file) return;
-      if (file.size > 150 * 1024 * 1024) {
-        toast("Draft exceeds 150 MB limit — compress slightly and retry", "error");
+      if (file.size > MAX_DRAFT_BYTES) {
+        toast("Draft exceeds 2 GB limit — trim or compress slightly and retry", "error");
         return;
       }
       analyzerState.selectedFile = file;
@@ -6322,19 +6338,43 @@
       try {
         let upRes;
         if (analyzerState.selectedFile) {
-          const qs = new URLSearchParams({
-            workspace: ws.id,
-            filename: analyzerState.selectedFile.name || "draft.mp4",
-          });
-          if (analyzerState.parentDraftId) qs.set("parentDraftId", analyzerState.parentDraftId);
-          const resp = await fetch(`/api/analyzer/upload?${qs.toString()}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream", Accept: "application/json" },
-            body: analyzerState.selectedFile,
-          });
-          upRes = await resp.json().catch(() => ({}));
-          if (!resp.ok || (!upRes.ok && !upRes.draftId)) {
-            throw new Error(extractHttpErr(upRes, resp.status, "/api/analyzer/upload"));
+          const file = analyzerState.selectedFile;
+          const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_BYTES));
+          const uploadId = `up_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+          for (let idx = 0; idx < totalChunks; idx += 1) {
+            const start = idx * UPLOAD_CHUNK_BYTES;
+            const end = Math.min(file.size, start + UPLOAD_CHUNK_BYTES);
+            const pct = Math.min(99, Math.round((end / Math.max(1, file.size)) * 100));
+            const progMsg = totalChunks > 1
+              ? `Uploading draft cut… ${pct}% (${formatBytes(end)} / ${formatBytes(file.size)})`
+              : `Uploading draft cut (${formatBytes(file.size)})…`;
+            analyzerState.progressText = progMsg;
+            const progEl = container.querySelector("#vs-az-progress-msg");
+            if (progEl) progEl.textContent = `⏳ ${progMsg}`;
+            const qs = new URLSearchParams({
+              workspace: ws.id,
+              filename: file.name || "draft.mp4",
+              uploadId,
+              chunkIndex: String(idx),
+              totalChunks: String(totalChunks),
+              title,
+            });
+            if (analyzerState.parentDraftId) qs.set("parentDraftId", analyzerState.parentDraftId);
+            const resp = await fetch(`/api/analyzer/upload?${qs.toString()}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/octet-stream", Accept: "application/json" },
+              body: file.slice(start, end),
+            });
+            const rawText = await resp.text().catch(() => "");
+            let parsed = {};
+            try { parsed = rawText ? JSON.parse(rawText) : {}; } catch (_) { parsed = { message: rawText.slice(0, 220) }; }
+            if (!resp.ok || parsed.ok === false) {
+              throw new Error(extractHttpErr(parsed, resp.status, "/api/analyzer/upload"));
+            }
+            upRes = parsed;
+          }
+          if (!upRes || !upRes.draftId) {
+            throw new Error(extractHttpErr(upRes || {}, 500, "/api/analyzer/upload"));
           }
         } else {
           upRes = await apiPost("/api/analyzer/upload", {
