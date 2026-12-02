@@ -46,6 +46,73 @@ function extractBridgeToken(request) {
   return match ? match[1] : null;
 }
 
+function readRequestHeader(request, name) {
+  const headers = request?.headers;
+  if (!headers) return '';
+  if (typeof headers.get === 'function') return String(headers.get(name) || '');
+  const lower = String(name || '').toLowerCase();
+  const val = headers[name] ?? headers[lower];
+  if (Array.isArray(val)) return String(val[0] || '');
+  return String(val || '');
+}
+
+function constantTimeEqual(a, b) {
+  const enc = new TextEncoder();
+  const aBytes = enc.encode(String(a || ''));
+  const bBytes = enc.encode(String(b || ''));
+  let diff = aBytes.length ^ bBytes.length;
+  const len = Math.max(aBytes.length, bBytes.length);
+  for (let i = 0; i < len; i++) {
+    diff |= (aBytes[i] || 0) ^ (bBytes[i] || 0);
+  }
+  return diff === 0 && aBytes.length > 0;
+}
+
+export function verifyCronSecret(request, env = process.env) {
+  const configured = String(env?.CRON_SECRET || '').trim();
+  if (!configured) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'cron_not_configured',
+      message: 'Cron secret is not configured.',
+    };
+  }
+  const authRaw = readRequestHeader(request, 'authorization').trim();
+  const xCronRaw = readRequestHeader(request, 'x-cron-secret').trim();
+  let bearerTok = '';
+  if (authRaw) {
+    const match = authRaw.match(/^Bearer\s+(\S+)$/i);
+    if (!match) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'unauthorized_cron',
+        message: 'Unauthorized cron secret.',
+      };
+    }
+    bearerTok = match[1];
+  }
+  if (bearerTok && xCronRaw && !constantTimeEqual(bearerTok, xCronRaw)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'unauthorized_cron',
+      message: 'Conflicting cron secret headers.',
+    };
+  }
+  const provided = bearerTok || xCronRaw;
+  if (!provided || !constantTimeEqual(provided, configured)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'unauthorized_cron',
+      message: 'Unauthorized cron secret.',
+    };
+  }
+  return { ok: true, status: 200, code: 'authorized' };
+}
+
 export function returnPath(value) {
   if (!value || value.length > 2000 || !value.startsWith('/') || value.startsWith('//') || /[\\\r\n]/.test(value)) return '/';
   const target = new URL(value, CANONICAL_ORIGIN);
@@ -159,6 +226,24 @@ export function createAuthGate({ getClient, proceed, env = process.env, now = Da
       if (!sig) {
         return new Response(JSON.stringify({ ok: false, code: 'missing_signature', message: 'Missing X-ZeroDrive-Signature header.' }), {
           status: 401,
+          headers: { ...privateHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      }
+      return proceed({ headers: privateHeaders });
+    }
+    // Narrow scheduled Coach Autopilot cron route: protected strictly by CRON_SECRET
+    // (Authorization: Bearer <CRON_SECRET> or x-cron-secret), failing closed 503/401.
+    if (url.pathname === '/api/cron/coach-reconcile') {
+      if (request.method !== 'GET' && request.method !== 'POST') {
+        return new Response(JSON.stringify({ ok: false, code: 'method_not_allowed', message: 'Only GET and POST are allowed.' }), {
+          status: 405,
+          headers: { ...privateHeaders, Allow: 'GET, POST', 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      }
+      const cronAuth = verifyCronSecret(request, env);
+      if (!cronAuth.ok) {
+        return new Response(JSON.stringify({ ok: false, code: cronAuth.code, message: cronAuth.message }), {
+          status: cronAuth.status,
           headers: { ...privateHeaders, 'Content-Type': 'application/json; charset=utf-8' },
         });
       }

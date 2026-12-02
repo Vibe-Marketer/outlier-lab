@@ -12,6 +12,12 @@
       "includeFiles": "data/**"
     }
   },
+  "crons": [
+    {
+      "path": "/api/cron/coach-reconcile",
+      "schedule": "0 */6 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/(.*)",

@@ -11,14 +11,22 @@
  */
 
 import crypto from 'node:crypto';
-import { loadDurableDoc, saveDurableDoc, safeScopeId } from './bridge-store.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { IS_VERCEL, loadAppDoc, loadDurableDoc, saveDurableDoc } from './bridge-store.js';
 import {
   classifyConversionIntent,
-  computeAgeDays,
   extractContentComponents,
   loadWorkspaceCorpus,
+  normalizeWorkspaceId,
   parseTimestampEpochSec,
 } from './niche-engine.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_DATA_DIR = path.join(__dirname, 'data');
+const CONFIG_FILE = path.join(__dirname, 'config.json');
 
 export const CAUSAL_BUCKETS = [
   'hook_0_3s_failure',
@@ -29,12 +37,49 @@ export const CAUSAL_BUCKETS = [
   'rubric_weight_miscalibration',
 ];
 
+export const HORIZON_ORDER = ['24h', '72h', '7d', '28d'];
+export const DEFAULT_AUTOPILOT_WORKSPACES = ['aisimple', 'clickable-impact'];
+
+const HORIZON_RANK = { '24h': 1, '72h': 2, '7d': 3, '28d': 4 };
 const HORIZON_MULT = { '24h': 0.45, '72h': 0.78, '7d': 1.0, '28d': 1.18 };
 const DEFAULT_RUBRIC_WEIGHTS = { hook: 0.28, pacing: 0.22, audio: 0.16, visuals: 0.18, cta: 0.16 };
 const BAYESIAN_PRIOR_N = 4.0;
 
+function makeCodedError(message, statusCode = 400, code = 'coach_error') {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
+
 function safeWs(raw) {
-  return safeScopeId(String(raw || 'aisimple').toLowerCase(), 'aisimple');
+  return normalizeWorkspaceId(raw, { strict: false, fallback: 'aisimple' });
+}
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function clampScore(val, fallback = 70) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : fallback;
+}
+
+function safePositiveNum(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function safeNonNegNum(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function safeText(val, fallback = '', maxLen = 160) {
+  if (typeof val !== 'string' && typeof val !== 'number') return fallback;
+  const trimmed = String(val).trim();
+  return trimmed ? trimmed.slice(0, maxLen) : fallback;
 }
 
 function defaultMemory(wsId) {
@@ -48,6 +93,7 @@ function defaultMemory(wsId) {
     componentLifts: {},
     learnedRules: [],
     policyHistory: [],
+    appliedEvaluations: {},
     updatedAt: new Date().toISOString(),
   };
 }
@@ -60,7 +106,11 @@ async function loadCoachBundle(wsId) {
     predictions: Array.isArray(doc?.predictions) ? doc.predictions : [],
     postMortems: Array.isArray(doc?.postMortems) ? doc.postMortems : [],
     coachMemory: doc?.coachMemory && typeof doc.coachMemory === 'object'
-      ? { ...defaultMemory(ws), ...doc.coachMemory }
+      ? {
+          ...defaultMemory(ws),
+          ...doc.coachMemory,
+          appliedEvaluations: isPlainObject(doc.coachMemory.appliedEvaluations) ? doc.coachMemory.appliedEvaluations : {},
+        }
       : defaultMemory(ws),
   };
 }
@@ -77,7 +127,7 @@ async function saveCoachBundle(wsId, bundle) {
   return payload;
 }
 
-function normalizeHorizon(raw) {
+export function normalizeHorizon(raw) {
   const h = String(raw || '7d').trim().toLowerCase();
   if (HORIZON_MULT[h]) return h;
   if (h.includes('24') || h.includes('1d')) return '24h';
@@ -86,17 +136,67 @@ function normalizeHorizon(raw) {
   return '7d';
 }
 
-function derivePredictedMetrics(payload, memory) {
-  const predIn = payload?.predictedMetrics && typeof payload.predictedMetrics === 'object' ? payload.predictedMetrics : {};
-  const analysis = payload?.analysis && typeof payload.analysis === 'object' ? payload.analysis : {};
-  const pRange = (payload?.predictedViewsRange && typeof payload.predictedViewsRange === 'object'
-    ? payload.predictedViewsRange
-    : analysis.predictedViewsRange) || {};
+export function determineHorizonForAge(ageDays) {
+  if (!Number.isFinite(ageDays) || ageDays < 0) return '7d';
+  if (ageDays <= 1.5) return '24h';
+  if (ageDays <= 5.0) return '72h';
+  if (ageDays <= 14.0) return '7d';
+  return '28d';
+}
 
-  const biasMult = Number(memory?.viewsBiasMultiplier || 1.0) || 1.0;
-  const rawLow = Number(predIn.viewsP25 || pRange.low || 2000) || 2000;
-  const rawHigh = Number(predIn.viewsP75 || pRange.high || Math.max(rawLow * 3, 8000)) || 8000;
-  const rawMid = Number(predIn.viewsP50 || Math.sqrt(Math.max(1, rawLow) * Math.max(1, rawHigh)));
+export function resolveItemHorizon(item, prediction = null, nowSec = Date.now() / 1000) {
+  const now = Number.isFinite(Number(nowSec)) && Number(nowSec) > 0 ? Number(nowSec) : Date.now() / 1000;
+  const ep = parseTimestampEpochSec(item);
+  if (ep > 0 && ep <= now + 86400 * 30) {
+    return determineHorizonForAge(Math.max(0, (now - ep) / 86400));
+  }
+  const lockedMs = Date.parse(String(prediction?.blindLockedAt || ''));
+  if (Number.isFinite(lockedMs) && lockedMs > 0) {
+    const lockedSec = lockedMs / 1000;
+    if (lockedSec <= now + 86400) {
+      return determineHorizonForAge(Math.max(0, (now - lockedSec) / 86400));
+    }
+  }
+  return '7d';
+}
+
+function selectPrimaryOutcome(outcomes) {
+  if (!Array.isArray(outcomes) || !outcomes.length) return null;
+  const sorted = [...outcomes].sort((a, b) => {
+    const ra = HORIZON_RANK[normalizeHorizon(a?.horizon)] || 0;
+    const rb = HORIZON_RANK[normalizeHorizon(b?.horizon)] || 0;
+    if (ra !== rb) return rb - ra;
+    return String(b?.recordedAt || '').localeCompare(String(a?.recordedAt || ''));
+  });
+  return sorted[0] || null;
+}
+
+function derivePredictedMetrics(payload, memory) {
+  const predIn = isPlainObject(payload?.predictedMetrics) ? payload.predictedMetrics : {};
+  const analysis = isPlainObject(payload?.analysis) ? payload.analysis : {};
+  const pRange = (isPlainObject(payload?.predictedViewsRange)
+    ? payload.predictedViewsRange
+    : isPlainObject(analysis.predictedViewsRange)
+      ? analysis.predictedViewsRange
+      : {});
+
+  const rawBias = Number(memory?.viewsBiasMultiplier ?? 1.0);
+  const biasMult = Number.isFinite(rawBias) && rawBias > 0 ? Math.max(0.35, Math.min(3.0, rawBias)) : 1.0;
+
+  const lowCandidate = safePositiveNum(
+    predIn.viewsP25 ?? pRange.low ?? payload?.predictedViewsLow,
+    2000
+  );
+  const highCandidate = safePositiveNum(
+    predIn.viewsP75 ?? pRange.high ?? payload?.predictedViewsHigh,
+    Math.max(lowCandidate * 3, 8000)
+  );
+  const rawLow = Math.min(lowCandidate, highCandidate);
+  const rawHigh = Math.max(lowCandidate, highCandidate);
+  const rawMid = safePositiveNum(
+    predIn.viewsP50 ?? pRange.mid ?? payload?.predictedViewsMid,
+    Math.sqrt(Math.max(1, rawLow) * Math.max(1, rawHigh))
+  );
 
   const applyCal = Number(memory?.policyVersion || 0) >= 1 && !payload?.skipBiasCalibration;
   const mult = applyCal ? biasMult : 1.0;
@@ -104,13 +204,29 @@ function derivePredictedMetrics(payload, memory) {
   const p50 = Math.max(p25, Math.round(rawMid * mult));
   const p75 = Math.max(p50, Math.round(rawHigh * mult));
 
-  const scores = payload?.scores || analysis.scores || {};
-  const conv = payload?.conversionSignals || analysis.conversionSignals || {};
-  const overall = Number(payload?.overallScore ?? analysis.overallScore ?? 70) || 70;
-  const erEst = Number(predIn.engRatePct || Math.round(Math.max(1.0, Math.min(14.0, (overall / 100) * 6.8)) * 100) / 100);
-  const ret3s = Number(predIn.retention3sPct || Math.round(Math.max(35, Math.min(88, 38 + Number(scores.hook ?? overall) * 0.45)) * 10) / 10);
-  const fcScore = Number(conv.followConversion ?? scores.cta ?? overall);
-  const followTier = String(predIn.followConversionTier || (fcScore >= 80 ? 'high' : fcScore >= 65 ? 'moderate' : 'low'));
+  const scores = isPlainObject(payload?.scores)
+    ? payload.scores
+    : isPlainObject(payload?.dimensionScores)
+      ? payload.dimensionScores
+      : isPlainObject(analysis.scores)
+        ? analysis.scores
+        : {};
+  const conv = isPlainObject(payload?.conversionSignals)
+    ? payload.conversionSignals
+    : isPlainObject(analysis.conversionSignals)
+      ? analysis.conversionSignals
+      : {};
+  const overall = clampScore(payload?.overallScore ?? analysis.overallScore, 70);
+  const erEst = safePositiveNum(
+    predIn.engRatePct,
+    Math.round(Math.max(1.0, Math.min(14.0, (overall / 100) * 6.8)) * 100) / 100
+  );
+  const ret3s = safePositiveNum(
+    predIn.retention3sPct,
+    Math.round(Math.max(35, Math.min(88, 38 + clampScore(scores.hook, overall) * 0.45)) * 10) / 10
+  );
+  const fcScore = clampScore(conv.followConversion ?? scores.cta, overall);
+  const followTier = safeText(predIn.followConversionTier, fcScore >= 80 ? 'high' : fcScore >= 65 ? 'moderate' : 'low', 30);
 
   return {
     viewsP25: p25,
@@ -300,32 +416,62 @@ function applyMemoryUpdate(mem, postMortem, prediction) {
     ...mem,
     rubricWeights: { ...DEFAULT_RUBRIC_WEIGHTS, ...(mem.rubricWeights || {}) },
     componentLifts: { ...(mem.componentLifts || {}) },
-    learnedRules: [...(mem.learnedRules || [])],
+    learnedRules: (mem.learnedRules || []).map((r) => ({ ...r })),
     policyHistory: [...(mem.policyHistory || [])],
+    appliedEvaluations: isPlainObject(mem.appliedEvaluations) ? { ...mem.appliedEvaluations } : {},
   };
   const bs = prediction.blindSnapshot || {};
   const cal = prediction.calibration || {};
-  const logErr = Number(cal.logRatioError || 0);
-  const lift = Math.max(0.15, Math.min(6.0, Number(cal.liftVsForecast || 1.0)));
+  const curHorizon = normalizeHorizon(cal.horizon || prediction.latestOutcome?.horizon || '7d');
+  const curRank = HORIZON_RANK[curHorizon] || 3;
+  const logErr = Number.isFinite(Number(cal.logRatioError)) ? Number(cal.logRatioError) : 0;
+  const clampedErr = Math.max(-1.2, Math.min(1.2, logErr));
+  const lift = Math.max(0.15, Math.min(6.0, Number.isFinite(Number(cal.liftVsForecast)) ? Number(cal.liftVsForecast) : 1.0));
 
-  const alreadySeen = next.policyHistory.some((h) => h.predictionId === prediction.predictionId);
-  if (!alreadySeen) {
-    const alpha = 0.28;
-    const prevEwma = Number(next.ewmaLogError || 0);
-    const newEwma = (1 - alpha) * prevEwma + alpha * Math.max(-1.2, Math.min(1.2, logErr));
+  const histEntry = next.policyHistory.find((h) => h.predictionId === prediction.predictionId);
+  const prevApplied =
+    next.appliedEvaluations[prediction.predictionId] ||
+    (histEntry
+      ? {
+          horizon: normalizeHorizon(histEntry.horizon || curHorizon),
+          logRatioError: logErr,
+          lift,
+          primaryCause: histEntry.primaryCause || postMortem.primaryCause,
+        }
+      : null);
+
+  const prevRank = prevApplied ? HORIZON_RANK[normalizeHorizon(prevApplied.horizon)] || 0 : 0;
+  const isFirstEvaluation = !prevApplied;
+  const isHorizonUpgrade = Boolean(prevApplied && curRank > prevRank);
+  const comps = bs.contentComponents || {};
+  const compKeys = [
+    `hookType:${comps.hookType || 'direct_callout'}`,
+    `durationBand:${comps.durationBand || 'unknown'}`,
+    `ctaType:${comps.ctaType || 'none'}`,
+    `format:${comps.format || 'talking_head'}`,
+    `goal:${bs.conversionGoal || 'balanced'}`,
+  ];
+
+  const nudgeRubricWeights = (cause, step) => {
+    if (cause === 'hook_0_3s_failure') next.rubricWeights.hook = Math.min(0.42, next.rubricWeights.hook + step);
+    else if (cause === 'mid_retention_drop') next.rubricWeights.pacing = Math.min(0.38, next.rubricWeights.pacing + step);
+    else if (cause === 'cta_conversion_friction') next.rubricWeights.cta = Math.min(0.32, next.rubricWeights.cta + step);
+    else if (cause === 'topic_packaging_fit') next.rubricWeights.visuals = Math.min(0.32, next.rubricWeights.visuals + step);
+    const wTot = Object.values(next.rubricWeights).reduce((a, b) => a + b, 0) || 1;
+    for (const k of Object.keys(next.rubricWeights)) {
+      next.rubricWeights[k] = Math.round((next.rubricWeights[k] / wTot) * 1000) / 1000;
+    }
+  };
+
+  const alpha = 0.28;
+  if (isFirstEvaluation) {
+    const prevEwma = Number.isFinite(Number(next.ewmaLogError)) ? Number(next.ewmaLogError) : 0;
+    const newEwma = (1 - alpha) * prevEwma + alpha * clampedErr;
     const biasMult = Math.max(0.35, Math.min(3.0, Math.pow(10, newEwma)));
     next.ewmaLogError = Math.round(newEwma * 10000) / 10000;
     next.viewsBiasMultiplier = Math.round(biasMult * 1000) / 1000;
     next.evaluatedCount = Number(next.evaluatedCount || 0) + 1;
 
-    const comps = bs.contentComponents || {};
-    const compKeys = [
-      `hookType:${comps.hookType || 'direct_callout'}`,
-      `durationBand:${comps.durationBand || 'unknown'}`,
-      `ctaType:${comps.ctaType || 'none'}`,
-      `format:${comps.format || 'talking_head'}`,
-      `goal:${bs.conversionGoal || 'balanced'}`,
-    ];
     for (const ck of compKeys) {
       if (ck.endsWith(':unknown') || ck.endsWith(':none')) continue;
       const cur = next.componentLifts[ck] || { count: 0, sumLift: 0, sumLogErr: 0 };
@@ -336,20 +482,47 @@ function applyMemoryUpdate(mem, postMortem, prediction) {
       next.componentLifts[ck] = {
         count,
         sumLift: Math.round(sumLift * 1000) / 1000,
+        sumLogErr: Math.round(sumLogErr * 10000) / 10000,
         shrunkLift: Math.round(shrunkLift * 1000) / 1000,
         meanLogErr: Math.round((sumLogErr / count) * 10000) / 10000,
         lastUpdated: new Date().toISOString(),
       };
     }
 
-    const step = Math.abs(logErr) >= 0.25 ? 0.015 : 0.005;
-    if (postMortem.primaryCause === 'hook_0_3s_failure') next.rubricWeights.hook = Math.min(0.42, next.rubricWeights.hook + step);
-    else if (postMortem.primaryCause === 'mid_retention_drop') next.rubricWeights.pacing = Math.min(0.38, next.rubricWeights.pacing + step);
-    else if (postMortem.primaryCause === 'cta_conversion_friction') next.rubricWeights.cta = Math.min(0.32, next.rubricWeights.cta + step);
-    else if (postMortem.primaryCause === 'topic_packaging_fit') next.rubricWeights.visuals = Math.min(0.32, next.rubricWeights.visuals + step);
-    const wTot = Object.values(next.rubricWeights).reduce((a, b) => a + b, 0) || 1;
-    for (const k of Object.keys(next.rubricWeights)) {
-      next.rubricWeights[k] = Math.round((next.rubricWeights[k] / wTot) * 1000) / 1000;
+    nudgeRubricWeights(postMortem.primaryCause, Math.abs(logErr) >= 0.25 ? 0.015 : 0.005);
+  } else if (isHorizonUpgrade) {
+    // Refine EWMA and component lifts using mature horizon delta without double-counting evaluatedCount.
+    const prevErr = Math.max(-1.2, Math.min(1.2, Number(prevApplied.logRatioError || 0)));
+    const prevEwma = Number.isFinite(Number(next.ewmaLogError)) ? Number(next.ewmaLogError) : 0;
+    const newEwma = Math.max(-1.2, Math.min(1.2, prevEwma + alpha * (clampedErr - prevErr)));
+    const biasMult = Math.max(0.35, Math.min(3.0, Math.pow(10, newEwma)));
+    next.ewmaLogError = Math.round(newEwma * 10000) / 10000;
+    next.viewsBiasMultiplier = Math.round(biasMult * 1000) / 1000;
+
+    for (const ck of compKeys) {
+      if (ck.endsWith(':unknown') || ck.endsWith(':none')) continue;
+      const cur = next.componentLifts[ck];
+      if (!cur || !Number(cur.count)) continue;
+      const count = Number(cur.count);
+      const prevSumLift = Number(cur.sumLift || 0);
+      const prevSumLogErr = Number.isFinite(Number(cur.sumLogErr))
+        ? Number(cur.sumLogErr)
+        : Number(cur.meanLogErr || 0) * count;
+      const sumLift = Math.max(0.15 * count, prevSumLift + (lift - Number(prevApplied.lift || 1.0)));
+      const sumLogErr = prevSumLogErr + (logErr - Number(prevApplied.logRatioError || 0));
+      const shrunkLift = (BAYESIAN_PRIOR_N * 1.0 + sumLift) / (BAYESIAN_PRIOR_N + count);
+      next.componentLifts[ck] = {
+        count,
+        sumLift: Math.round(sumLift * 1000) / 1000,
+        sumLogErr: Math.round(sumLogErr * 10000) / 10000,
+        shrunkLift: Math.round(shrunkLift * 1000) / 1000,
+        meanLogErr: Math.round((sumLogErr / count) * 10000) / 10000,
+        lastUpdated: new Date().toISOString(),
+      };
+    }
+
+    if (postMortem.primaryCause !== prevApplied.primaryCause) {
+      nudgeRubricWeights(postMortem.primaryCause, 0.008);
     }
   }
 
@@ -359,8 +532,10 @@ function applyMemoryUpdate(mem, postMortem, prediction) {
     if (!cond || !adj) continue;
     const hit = next.learnedRules.find((r) => String(r.condition || '').toLowerCase() === cond.toLowerCase());
     if (hit) {
-      hit.count = Number(hit.count || 1) + 1;
-      hit.adjustment = adj;
+      if (isFirstEvaluation) {
+        hit.count = Number(hit.count || 1) + 1;
+      }
+      hit.adjustment = adj.slice(0, 240);
       hit.evidence = String(cr.evidence || hit.evidence || '').slice(0, 220);
       hit.confidence = hit.count >= 3 ? 'high' : String(cr.confidence || 'medium');
       hit.updatedAt = new Date().toISOString();
@@ -379,15 +554,36 @@ function applyMemoryUpdate(mem, postMortem, prediction) {
   }
   next.learnedRules.sort((a, b) => (Number(b.count || 1) - Number(a.count || 1)) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   next.learnedRules = next.learnedRules.slice(0, 15);
-  next.policyVersion = Number(next.policyVersion || 0) + 1;
-  next.policyHistory.unshift({
-    version: next.policyVersion,
-    updatedAt: new Date().toISOString(),
-    predictionId: prediction.predictionId,
-    primaryCause: postMortem.primaryCause,
-    viewsBiasMultiplier: next.viewsBiasMultiplier,
-  });
-  next.policyHistory = next.policyHistory.slice(0, 60);
+
+  if (isFirstEvaluation || isHorizonUpgrade) {
+    next.policyVersion = Number(next.policyVersion || 0) + 1;
+    next.policyHistory.unshift({
+      version: next.policyVersion,
+      updatedAt: new Date().toISOString(),
+      predictionId: prediction.predictionId,
+      horizon: curHorizon,
+      ...(isHorizonUpgrade ? { upgradedFrom: prevApplied.horizon } : {}),
+      primaryCause: postMortem.primaryCause,
+      viewsBiasMultiplier: next.viewsBiasMultiplier,
+    });
+    next.policyHistory = next.policyHistory.slice(0, 60);
+    next.appliedEvaluations[prediction.predictionId] = {
+      horizon: curHorizon,
+      logRatioError: logErr,
+      lift,
+      primaryCause: postMortem.primaryCause,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  // Keep appliedEvaluations bounded to active predictions + recent history
+  const evalKeys = Object.keys(next.appliedEvaluations);
+  if (evalKeys.length > 250) {
+    for (const k of evalKeys.slice(0, evalKeys.length - 250)) {
+      delete next.appliedEvaluations[k];
+    }
+  }
+
   next.updatedAt = new Date().toISOString();
   return next;
 }
@@ -405,22 +601,38 @@ export async function getCoachState(wsId) {
 }
 
 export async function lockBlindPrediction(wsId, payload = {}) {
+  if (payload !== undefined && !isPlainObject(payload)) {
+    throw makeCodedError('Invalid prediction payload: expected a JSON object.', 400, 'invalid_payload');
+  }
+  const body = isPlainObject(payload) ? payload : {};
   const bundle = await loadCoachBundle(wsId);
-  const analysis = payload.analysis && typeof payload.analysis === 'object' ? payload.analysis : {};
-  const scores = payload.scores || analysis.scores || {};
-  const overall = Math.round(Number(payload.overallScore ?? analysis.overallScore ?? 70) || 70);
-  const mode = ['ad', 'ads', 'paid'].includes(String(payload.analysisMode || analysis.analysisMode || 'organic').toLowerCase()) ? 'ad' : 'organic';
-  const goal = String(payload.conversionGoal || analysis.conversionGoal || (mode === 'ad' ? 'purchases_roas' : 'balanced')).trim().slice(0, 60);
-  const title = String(payload.title || 'Untitled Reel').trim().slice(0, 160);
-  const transcript = String(payload.transcript || payload.scriptHint || '').trim().slice(0, 1500);
-  const duration = Number(payload.duration || payload.meta?.duration || 0) || 0;
+
+  const rawCustomPredId = body.predictionId !== undefined && body.predictionId !== null ? safeText(body.predictionId, '', 80) : '';
+  if (rawCustomPredId && bundle.predictions.some((p) => p.predictionId === rawCustomPredId)) {
+    throw makeCodedError(`Prediction "${rawCustomPredId}" is already locked and immutable.`, 409, 'prediction_already_locked');
+  }
+
+  const analysis = isPlainObject(body.analysis) ? body.analysis : {};
+  const scores = isPlainObject(body.scores)
+    ? body.scores
+    : isPlainObject(body.dimensionScores)
+      ? body.dimensionScores
+      : isPlainObject(analysis.scores)
+        ? analysis.scores
+        : {};
+  const overall = clampScore(body.overallScore ?? analysis.overallScore, 70);
+  const mode = ['ad', 'ads', 'paid', 'ads_only'].includes(String(body.analysisMode || analysis.analysisMode || 'organic').toLowerCase()) ? 'ad' : 'organic';
+  const goal = safeText(body.conversionGoal || analysis.conversionGoal, mode === 'ad' ? 'purchases_roas' : 'balanced', 60);
+  const title = safeText(body.title, 'Untitled Reel', 160);
+  const transcript = safeText(body.transcript || body.scriptHint, '', 1500);
+  const duration = safeNonNegNum(body.duration ?? body.meta?.duration, 0);
   const components =
-    payload.contentComponents && typeof payload.contentComponents === 'object' && Object.keys(payload.contentComponents).length
-      ? payload.contentComponents
+    isPlainObject(body.contentComponents) && Object.keys(body.contentComponents).length
+      ? body.contentComponents
       : extractContentComponents({ hook: title, caption: title, transcript, duration });
 
-  const predMetrics = derivePredictedMetrics(payload, bundle.coachMemory);
-  const predId = String(payload.predictionId || `pred_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
+  const predMetrics = derivePredictedMetrics(body, bundle.coachMemory);
+  const predId = rawCustomPredId || `pred_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const now = new Date().toISOString();
 
   const record = {
@@ -431,27 +643,27 @@ export async function lockBlindPrediction(wsId, payload = {}) {
     blindSnapshot: {
       predictionId: predId,
       blindLockedAt: now,
-      draftId: String(payload.draftId || '').slice(0, 80),
-      shortCode: String(payload.shortCode || payload.sourceShortCode || '').slice(0, 80),
-      platform: String(payload.platform || 'instagram').toLowerCase().slice(0, 30),
+      draftId: safeText(body.draftId, '', 80),
+      shortCode: safeText(body.shortCode || body.sourceShortCode, '', 80),
+      platform: safeText(body.platform, 'instagram', 30).toLowerCase(),
       title,
-      version: Number(payload.version || payload.latestVersion || 1),
+      version: Math.max(1, Math.round(safePositiveNum(body.version ?? body.latestVersion, 1))),
       analysisMode: mode,
       conversionGoal: goal,
-      isBacktest: Boolean(payload.isBacktest),
+      isBacktest: Boolean(body.isBacktest),
       overallScore: overall,
       rubricScores: {
-        hook: Math.round(Number(scores.hook ?? overall)),
-        pacing: Math.round(Number(scores.pacing ?? overall)),
-        audio: Math.round(Number(scores.audio ?? overall)),
-        visuals: Math.round(Number(scores.visuals ?? overall)),
-        cta: Math.round(Number(scores.cta ?? overall)),
+        hook: clampScore(scores.hook, overall),
+        pacing: clampScore(scores.pacing, overall),
+        audio: clampScore(scores.audio, overall),
+        visuals: clampScore(scores.visuals, overall),
+        cta: clampScore(scores.cta, overall),
       },
       contentComponents: components,
       predictedMetrics: predMetrics,
-      keyHypotheses: Array.isArray(payload.keyHypotheses) ? payload.keyHypotheses.slice(0, 4) : [],
+      keyHypotheses: Array.isArray(body.keyHypotheses) ? body.keyHypotheses.slice(0, 4) : [],
       policyVersion: Number(bundle.coachMemory.policyVersion || 0),
-      nicheSnapshotSummary: payload.nicheBenchmarks || null,
+      nicheSnapshotSummary: isPlainObject(body.nicheBenchmarks) ? body.nicheBenchmarks : null,
     },
     outcomes: [],
     latestOutcome: null,
@@ -470,10 +682,12 @@ export async function lockBlindPrediction(wsId, payload = {}) {
 }
 
 export async function runPostMortem(wsId, predictionId, { callLlmJsonFn = null } = {}) {
+  const predId = safeText(predictionId, '', 80);
+  if (!predId) throw makeCodedError('Provide a predictionId.', 400, 'missing_prediction_id');
   const bundle = await loadCoachBundle(wsId);
-  const pred = bundle.predictions.find((p) => p.predictionId === predictionId);
-  if (!pred) throw new Error(`Prediction "${predictionId}" not found.`);
-  if (!pred.latestOutcome) throw new Error(`Prediction "${predictionId}" has no recorded actual outcome yet.`);
+  const pred = bundle.predictions.find((p) => p.predictionId === predId);
+  if (!pred) throw makeCodedError(`Prediction "${predId}" not found.`, 404, 'prediction_not_found');
+  if (!pred.latestOutcome) throw makeCodedError(`Prediction "${predId}" has no recorded actual outcome yet.`, 400, 'no_outcome_recorded');
 
   const bs = pred.blindSnapshot;
   const cal = pred.calibration || computeSingleCalibration(bs, pred.latestOutcome);
@@ -487,7 +701,7 @@ export async function runPostMortem(wsId, predictionId, { callLlmJsonFn = null }
         const pc = CAUSAL_BUCKETS.includes(llm.parsed.primaryCause) ? llm.parsed.primaryCause : pmBody.primaryCause;
         pmBody = {
           primaryCause: pc,
-          varianceDecomposition: llm.parsed.varianceDecomposition || pmBody.varianceDecomposition,
+          varianceDecomposition: isPlainObject(llm.parsed.varianceDecomposition) ? llm.parsed.varianceDecomposition : pmBody.varianceDecomposition,
           diagnosis: String(llm.parsed.diagnosis).slice(0, 500),
           blindMissAnalysis: String(llm.parsed.blindMissAnalysis || pmBody.blindMissAnalysis).slice(0, 400),
           candidateRules: Array.isArray(llm.parsed.candidateRules) && llm.parsed.candidateRules.length
@@ -502,8 +716,9 @@ export async function runPostMortem(wsId, predictionId, { callLlmJsonFn = null }
   const pmId = `pm_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const pmRecord = {
     postMortemId: pmId,
-    predictionId,
+    predictionId: predId,
     workspaceId: bundle.workspaceId,
+    horizon: cal.horizon || normalizeHorizon(pred.latestOutcome?.horizon || '7d'),
     title: bs.title || '',
     createdAt: new Date().toISOString(),
     outcomeDirection: cal.outcomeDirection,
@@ -512,7 +727,7 @@ export async function runPostMortem(wsId, predictionId, { callLlmJsonFn = null }
     ...pmBody,
   };
 
-  bundle.postMortems = [pmRecord, ...bundle.postMortems.filter((x) => x.predictionId !== predictionId)].slice(0, 150);
+  bundle.postMortems = [pmRecord, ...bundle.postMortems.filter((x) => x.predictionId !== predId)].slice(0, 150);
   pred.postMortemId = pmId;
   pred.updatedAt = new Date().toISOString();
   bundle.coachMemory = applyMemoryUpdate(bundle.coachMemory, pmRecord, pred);
@@ -532,17 +747,31 @@ export async function recordActualOutcome(
   actuals = {},
   { horizon = '7d', autoPostMortem = true, callLlmJsonFn = null } = {}
 ) {
+  const predId = safeText(predictionId, '', 80);
+  if (!predId) throw makeCodedError('Provide a predictionId.', 400, 'missing_prediction_id');
+  if (!isPlainObject(actuals)) {
+    throw makeCodedError('Invalid actuals payload: expected an object with views/plays.', 400, 'invalid_actuals');
+  }
+  const rawViews = actuals.views !== undefined ? actuals.views : actuals.plays;
+  if (rawViews === undefined || rawViews === null || rawViews === '') {
+    throw makeCodedError('Provide a valid non-negative views count.', 400, 'missing_views');
+  }
+  const parsedViews = Number(rawViews);
+  if (!Number.isFinite(parsedViews) || parsedViews < 0) {
+    throw makeCodedError('Views must be a finite non-negative number.', 400, 'invalid_views');
+  }
+
   const bundle = await loadCoachBundle(wsId);
-  const pred = bundle.predictions.find((p) => p.predictionId === predictionId);
-  if (!pred) throw new Error(`Prediction "${predictionId}" not found.`);
+  const pred = bundle.predictions.find((p) => p.predictionId === predId);
+  if (!pred) throw makeCodedError(`Prediction "${predId}" not found.`, 404, 'prediction_not_found');
 
   const h = normalizeHorizon(horizon || actuals.horizon || '7d');
-  const views = Math.max(0, Math.round(Number(actuals.views ?? actuals.plays ?? 0) || 0));
-  const likes = Math.max(0, Math.round(Number(actuals.likes ?? 0) || 0));
-  const comments = Math.max(0, Math.round(Number(actuals.comments ?? 0) || 0));
-  const shares = Math.max(0, Math.round(Number(actuals.shares ?? 0) || 0));
-  const saves = Math.max(0, Math.round(Number(actuals.saves ?? 0) || 0));
-  const follows = Math.max(0, Math.round(Number(actuals.follows ?? actuals.newFollowers ?? 0) || 0));
+  const views = Math.round(parsedViews);
+  const likes = Math.round(safeNonNegNum(actuals.likes, 0));
+  const comments = Math.round(safeNonNegNum(actuals.comments, 0));
+  const shares = Math.round(safeNonNegNum(actuals.shares, 0));
+  const saves = Math.round(safeNonNegNum(actuals.saves, 0));
+  const follows = Math.round(safeNonNegNum(actuals.follows ?? actuals.newFollowers, 0));
   const erPct = views > 0 ? Math.round(((likes + comments + shares + saves) / views) * 10000) / 100 : 0;
 
   const snap = {
@@ -555,54 +784,94 @@ export async function recordActualOutcome(
     saves,
     follows,
     engRatePct: erPct,
-    avgWatchSec: Math.round((Number(actuals.avgWatchSec || 0) || 0) * 100) / 100,
-    retentionPct: Math.round((Number(actuals.retentionPct || 0) || 0) * 10) / 10,
-    ctrPct: Math.round((Number(actuals.ctrPct || 0) || 0) * 100) / 100,
-    shortCode: String(actuals.shortCode || pred.blindSnapshot?.shortCode || ''),
-    url: String(actuals.url || ''),
-    source: String(actuals.source || 'manual'),
+    avgWatchSec: Math.round(safeNonNegNum(actuals.avgWatchSec, 0) * 100) / 100,
+    retentionPct: Math.round(Math.min(300, safeNonNegNum(actuals.retentionPct, 0)) * 10) / 10,
+    ctrPct: Math.round(Math.min(100, safeNonNegNum(actuals.ctrPct, 0)) * 100) / 100,
+    shortCode: safeText(actuals.shortCode || pred.blindSnapshot?.shortCode, '', 80),
+    url: safeText(actuals.url, '', 400),
+    source: safeText(actuals.source, 'manual', 60),
   };
 
-  pred.outcomes = [...(pred.outcomes || []).filter((o) => o.horizon !== h), snap];
-  pred.latestOutcome = snap;
-  pred.calibration = computeSingleCalibration(pred.blindSnapshot, snap);
+  const nextOutcomes = [...(pred.outcomes || []).filter((o) => normalizeHorizon(o?.horizon) !== h), snap].sort(
+    (a, b) => (HORIZON_RANK[normalizeHorizon(a?.horizon)] || 0) - (HORIZON_RANK[normalizeHorizon(b?.horizon)] || 0)
+  );
+  pred.outcomes = nextOutcomes;
+  const primary = selectPrimaryOutcome(nextOutcomes) || snap;
+  pred.latestOutcome = primary;
+  pred.calibration = computeSingleCalibration(pred.blindSnapshot, primary);
   pred.status = 'evaluated';
   pred.updatedAt = new Date().toISOString();
   await saveCoachBundle(bundle.workspaceId, bundle);
 
   let pmRes = null;
   if (autoPostMortem) {
-    pmRes = await runPostMortem(bundle.workspaceId, predictionId, { callLlmJsonFn });
+    pmRes = await runPostMortem(bundle.workspaceId, predId, { callLlmJsonFn });
   }
   const fresh = await loadCoachBundle(bundle.workspaceId);
   return {
     ok: true,
-    prediction: fresh.predictions.find((p) => p.predictionId === predictionId) || pred,
+    prediction: fresh.predictions.find((p) => p.predictionId === predId) || pred,
     postMortem: pmRes ? pmRes.postMortem : null,
     coachMemory: fresh.coachMemory,
     calibrationMetrics: computeCalibrationMetrics(fresh.predictions),
   };
 }
 
-export async function autoMatchSyncedOutcomes(wsId, providedOwnedItems = null) {
-  const bundle = await loadCoachBundle(wsId);
-  const ownedItems = Array.isArray(providedOwnedItems)
+export async function autoMatchSyncedOutcomes(
+  wsId,
+  providedOwnedItems = null,
+  { nowSec = Date.now() / 1000, multiHorizon = true, callLlmJsonFn = null, dataDir = DEFAULT_DATA_DIR, includeDurableSocials = true } = {}
+) {
+  const ws = safeWs(wsId);
+  const bundle = await loadCoachBundle(ws);
+  const rawOwned = Array.isArray(providedOwnedItems)
     ? providedOwnedItems
-    : (await loadWorkspaceCorpus(wsId)).ownedPosts;
+    : (await loadWorkspaceCorpus(ws, dataDir, { includeDurableSocials })).ownedPosts;
+  const ownedItems = rawOwned.filter(
+    (it) => isPlainObject(it) && safeNonNegNum(it.plays ?? it.views, 0) > 0
+  );
 
-  const toks = (s) => new Set((String(s || '').toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter((w) => !['the', 'and', 'for', 'this', 'that'].includes(w)));
+  const toks = (s) =>
+    new Set(
+      (String(s || '').toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter(
+        (w) => !['the', 'and', 'for', 'this', 'that', 'with', 'your'].includes(w)
+      )
+    );
+
   const matchedIds = [];
+  const gradedHorizons = [];
+  let newlyMatchedCount = 0;
+  let horizonUpgradedCount = 0;
+  let skippedAlreadyGradedCount = 0;
 
   for (const pred of bundle.predictions) {
-    if (pred.status === 'evaluated' && pred.latestOutcome) continue;
-    const bs = pred.blindSnapshot || {};
-    const sc = String(bs.shortCode || '').trim();
+    const bs = pred?.blindSnapshot || {};
+    // Do not auto-reconcile synthetic historical blind-backtest entries against live feeds.
+    if (bs.isBacktest) continue;
+
+    const existingOutcomes = Array.isArray(pred.outcomes) ? pred.outcomes : [];
+    const existingHorizons = existingOutcomes.map((o) => normalizeHorizon(o?.horizon));
+    if (pred.latestOutcome && !existingHorizons.length) {
+      existingHorizons.push(normalizeHorizon(pred.latestOutcome.horizon));
+    }
+    const maxRecordedRank = existingHorizons.reduce((mx, hh) => Math.max(mx, HORIZON_RANK[hh] || 0), 0);
+    const highestRecordedHorizon = existingHorizons.length
+      ? existingHorizons.reduce((bestH, hh) => ((HORIZON_RANK[hh] || 0) > (HORIZON_RANK[bestH] || 0) ? hh : bestH), existingHorizons[0])
+      : null;
+
+    if (!multiHorizon && pred.status === 'evaluated' && pred.latestOutcome) {
+      skippedAlreadyGradedCount += 1;
+      continue;
+    }
+
+    const sc = String(bs.shortCode || pred.latestOutcome?.shortCode || '').trim();
     const tToks = toks(bs.title);
     let best = null;
     let bestScore = 0;
 
     for (const it of ownedItems) {
-      if (sc && it.shortCode && sc === it.shortCode) {
+      const itSc = String(it.shortCode || it.id || '').trim();
+      if (sc && itSc && sc === itSc) {
         best = it;
         bestScore = 1;
         break;
@@ -619,38 +888,235 @@ export async function autoMatchSyncedOutcomes(wsId, providedOwnedItems = null) {
       }
     }
 
-    if (best) {
-      const ageD = computeAgeDays(best);
-      const h = ageD <= 1.5 ? '24h' : ageD <= 5 ? '72h' : ageD <= 14 ? '7d' : '28d';
-      await recordActualOutcome(
-        bundle.workspaceId,
-        pred.predictionId,
-        {
-          views: best.plays || best.views || 0,
-          likes: best.likes || 0,
-          comments: best.comments || 0,
-          shares: best.shares || 0,
-          saves: best.saves || 0,
-          follows: best.follows || 0,
-          shortCode: best.shortCode || '',
-          url: best.url || '',
-          source: 'auto_matched_socials',
-        },
-        { horizon: h, autoPostMortem: true }
-      );
-      matchedIds.push(pred.predictionId);
+    if (!best) continue;
+
+    const targetHorizon = resolveItemHorizon(best, pred, nowSec);
+    const targetRank = HORIZON_RANK[targetHorizon] || 3;
+
+    // Idempotent multi-horizon progression: only grade if never evaluated OR graduating to a higher horizon.
+    if (maxRecordedRank > 0 && targetRank <= maxRecordedRank) {
+      skippedAlreadyGradedCount += 1;
+      continue;
     }
+
+    const isUpgrade = maxRecordedRank > 0;
+    const views = Math.round(safeNonNegNum(best.plays ?? best.views, 0));
+    const recRes = await recordActualOutcome(
+      bundle.workspaceId,
+      pred.predictionId,
+      {
+        views,
+        likes: safeNonNegNum(best.likes, 0),
+        comments: safeNonNegNum(best.comments, 0),
+        shares: safeNonNegNum(best.shares, 0),
+        saves: safeNonNegNum(best.saves, 0),
+        follows: safeNonNegNum(best.follows ?? best.newFollowers, 0),
+        avgWatchSec: safeNonNegNum(best.avgWatchSec, 0),
+        retentionPct: safeNonNegNum(best.retentionPct, 0),
+        ctrPct: safeNonNegNum(best.ctrPct, 0),
+        shortCode: best.shortCode || best.id || '',
+        url: best.url || '',
+        source: isUpgrade ? `auto_reconcile_${targetHorizon}` : 'auto_matched_socials',
+      },
+      { horizon: targetHorizon, autoPostMortem: true, callLlmJsonFn }
+    );
+
+    matchedIds.push(pred.predictionId);
+    if (isUpgrade) horizonUpgradedCount += 1;
+    else newlyMatchedCount += 1;
+    gradedHorizons.push({
+      predictionId: pred.predictionId,
+      horizon: targetHorizon,
+      previousHorizon: highestRecordedHorizon,
+      views,
+      matchType: bestScore === 1 && sc ? 'shortcode' : 'title_jaccard',
+      primaryCause: recRes.postMortem?.primaryCause || null,
+    });
   }
 
-  const fresh = await loadCoachBundle(wsId);
+  const fresh = matchedIds.length > 0 ? await loadCoachBundle(ws) : bundle;
+  const lockedPendingCount = fresh.predictions.filter(
+    (p) => !p?.blindSnapshot?.isBacktest && p.status !== 'evaluated'
+  ).length;
   return {
     ok: true,
+    workspaceId: ws,
+    totalPredictions: fresh.predictions.length,
+    lockedPendingCount,
     matchedCount: matchedIds.length,
+    newlyMatchedCount,
+    horizonUpgradedCount,
+    skippedAlreadyGradedCount,
     matchedPredictionIds: matchedIds,
+    gradedHorizons,
     ownedVideosScanned: ownedItems.length,
     coachMemory: fresh.coachMemory,
     calibrationMetrics: computeCalibrationMetrics(fresh.predictions),
   };
+}
+
+export async function discoverConfiguredWorkspaces({ config = null, dataDir = DEFAULT_DATA_DIR } = {}) {
+  const seen = new Set();
+  const ordered = [];
+  const addWs = (raw) => {
+    const id = normalizeWorkspaceId(raw, { strict: false, fallback: '' });
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ordered.push(id);
+    }
+  };
+
+  for (const def of DEFAULT_AUTOPILOT_WORKSPACES) addWs(def);
+
+  let cfg = isPlainObject(config) ? config : null;
+  if (!cfg) {
+    if (IS_VERCEL) {
+      cfg = await loadAppDoc('studio_config', null).catch(() => null);
+    }
+    if (!cfg) {
+      try {
+        cfg = JSON.parse(await fs.readFile(CONFIG_FILE, 'utf8'));
+      } catch {
+        cfg = null;
+      }
+    }
+  }
+  if (Array.isArray(cfg?.workspaces)) {
+    for (const ws of cfg.workspaces) {
+      if (typeof ws === 'string') addWs(ws);
+      else if (isPlainObject(ws) && ws.id) addWs(ws.id);
+    }
+  }
+  if (Array.isArray(cfg?.connectedSocials)) {
+    for (const sc of cfg.connectedSocials) {
+      if (isPlainObject(sc) && sc.workspaceId) addWs(sc.workspaceId);
+    }
+  }
+
+  try {
+    const socDir = path.join(dataDir, 'socials');
+    const entries = await fs.readdir(socDir);
+    for (const name of entries) {
+      if (!name.endsWith('.json') || name.startsWith('history_')) continue;
+      try {
+        const doc = JSON.parse(await fs.readFile(path.join(socDir, name), 'utf8'));
+        if (isPlainObject(doc) && (doc.role || 'owned') === 'owned' && doc.workspaceId) {
+          addWs(doc.workspaceId);
+        }
+      } catch {}
+    }
+  } catch {}
+
+  return ordered;
+}
+
+export async function reconcileAllWorkspaces({
+  workspaces = null,
+  config = null,
+  nowSec = Date.now() / 1000,
+  ownedItemsByWorkspace = null,
+  callLlmJsonFn = null,
+  dataDir = DEFAULT_DATA_DIR,
+  includeDurableSocials = true,
+  persistAudit = true,
+} = {}) {
+  const startedAt = Date.now();
+  const ranAt = new Date(startedAt).toISOString();
+
+  let targetWorkspaces;
+  if (Array.isArray(workspaces) && workspaces.length) {
+    const uniq = [];
+    const seen = new Set();
+    for (const raw of workspaces) {
+      const ws = normalizeWorkspaceId(raw, { strict: true });
+      if (!seen.has(ws)) {
+        seen.add(ws);
+        uniq.push(ws);
+      }
+    }
+    targetWorkspaces = uniq;
+  } else {
+    targetWorkspaces = await discoverConfiguredWorkspaces({ config, dataDir });
+  }
+
+  const perWorkspace = [];
+  let workspacesSucceeded = 0;
+  let workspacesFailed = 0;
+  let totalMatched = 0;
+  let totalNewlyMatched = 0;
+  let totalHorizonUpgraded = 0;
+  let totalSkippedAlreadyGraded = 0;
+  let totalOwnedVideosScanned = 0;
+
+  for (const wsId of targetWorkspaces) {
+    try {
+      const providedForWs =
+        isPlainObject(ownedItemsByWorkspace) && Array.isArray(ownedItemsByWorkspace[wsId])
+          ? ownedItemsByWorkspace[wsId]
+          : null;
+      const res = await autoMatchSyncedOutcomes(wsId, providedForWs, {
+        nowSec,
+        multiHorizon: true,
+        callLlmJsonFn,
+        dataDir,
+        includeDurableSocials,
+      });
+
+      workspacesSucceeded += 1;
+      totalMatched += res.matchedCount;
+      totalNewlyMatched += res.newlyMatchedCount;
+      totalHorizonUpgraded += res.horizonUpgradedCount;
+      totalSkippedAlreadyGraded += res.skippedAlreadyGradedCount;
+      totalOwnedVideosScanned += res.ownedVideosScanned;
+
+      perWorkspace.push({
+        workspaceId: wsId,
+        ok: true,
+        totalPredictions: res.totalPredictions,
+        lockedPendingCount: res.lockedPendingCount,
+        evaluatedCount: res.calibrationMetrics?.totalEvaluated || 0,
+        ownedVideosScanned: res.ownedVideosScanned,
+        matchedCount: res.matchedCount,
+        newlyMatchedCount: res.newlyMatchedCount,
+        horizonUpgradedCount: res.horizonUpgradedCount,
+        skippedAlreadyGradedCount: res.skippedAlreadyGradedCount,
+        gradedHorizons: res.gradedHorizons,
+        policyVersion: Number(res.coachMemory?.policyVersion || 0),
+        calibrationScore: res.calibrationMetrics?.calibrationScore ?? null,
+        viewsBiasMultiplier: Number(res.coachMemory?.viewsBiasMultiplier ?? 1.0),
+      });
+    } catch (err) {
+      workspacesFailed += 1;
+      perWorkspace.push({
+        workspaceId: wsId,
+        ok: false,
+        error: String(err?.message || 'Workspace reconciliation failed'),
+      });
+    }
+  }
+
+  const summary = {
+    ok: workspacesFailed === 0,
+    ranAt,
+    durationMs: Date.now() - startedAt,
+    workspacesReconciled: targetWorkspaces.length,
+    workspacesSucceeded,
+    workspacesFailed,
+    totalMatched,
+    totalNewlyMatched,
+    totalHorizonUpgraded,
+    totalSkippedAlreadyGraded,
+    totalOwnedVideosScanned,
+    workspaces: perWorkspace,
+  };
+
+  if (persistAudit !== false) {
+    try {
+      await saveDurableDoc('_coach_autopilot', 'last_run', summary);
+    } catch {}
+  }
+
+  return summary;
 }
 
 export async function formatCoachMemoryForPrompt(wsId, analysisMode = 'organic', conversionGoal = 'balanced') {
@@ -689,54 +1155,73 @@ export async function formatCoachMemoryForPrompt(wsId, analysisMode = 'organic',
 }
 
 export async function deletePrediction(wsId, predictionId) {
+  const predId = safeText(predictionId, '', 80);
+  if (!predId) return false;
   const bundle = await loadCoachBundle(wsId);
   const before = bundle.predictions.length;
-  bundle.predictions = bundle.predictions.filter((p) => p.predictionId !== predictionId);
+  bundle.predictions = bundle.predictions.filter((p) => p.predictionId !== predId);
   if (bundle.predictions.length === before) return false;
+  bundle.postMortems = bundle.postMortems.filter((pm) => pm.predictionId !== predId);
   await saveCoachBundle(bundle.workspaceId, bundle);
   return true;
 }
 
-export async function runBlindBacktest(wsId, { rows = null, maxVideos = 12 } = {}) {
+export async function runBlindBacktest(
+  wsId,
+  { rows = null, maxVideos = 12, dataDir = DEFAULT_DATA_DIR, includeDurableSocials = true } = {}
+) {
   const ws = safeWs(wsId);
-  const limit = Math.max(3, Math.min(30, Number(maxVideos || 12)));
+  const rawMax = Number(maxVideos);
+  const limit = Math.max(3, Math.min(30, Number.isFinite(rawMax) && rawMax > 0 ? Math.round(rawMax) : 12));
   let candidates = [];
   let source = 'provided_rows';
 
   if (Array.isArray(rows)) {
-    candidates = rows.filter((r) => Number(r?.plays || r?.views || 0) > 0);
+    candidates = rows.filter((r) => isPlainObject(r) && safeNonNegNum(r.plays ?? r.views, 0) > 0);
   } else {
-    const loaded = await loadWorkspaceCorpus(ws);
+    const loaded = await loadWorkspaceCorpus(ws, dataDir, { includeDurableSocials });
     if (loaded.ownedPosts.length >= 3) {
       candidates = loaded.ownedPosts;
       source = 'owned_socials';
     } else {
-      candidates = loaded.rows.filter((r) => !r.isCommercial && (r.contentClass || 'organic') === 'organic' && r.plays > 0 && r.engRate > 0);
+      candidates = loaded.rows.filter(
+        (r) => !r.isCommercial && (r.contentClass || 'organic') === 'organic' && safeNonNegNum(r.plays, 0) > 0 && safeNonNegNum(r.engRate, 0) > 0
+      );
       source = 'workspace_organic_corpus';
     }
   }
 
   if (!candidates.length) {
-    return { ok: false, message: 'No past videos with real view metrics found for Blind Backtest.' };
+    return {
+      ok: false,
+      workspaceId: ws,
+      videosBacktested: 0,
+      message: 'No past videos with real view metrics found for Blind Backtest.',
+    };
   }
 
-  const ordered = [...candidates].sort((a, b) => (parseTimestampEpochSec(a) || 0) - (parseTimestampEpochSec(b) || 0)).slice(0, limit);
+  const ordered = [...candidates]
+    .sort((a, b) => (parseTimestampEpochSec(a) || 0) - (parseTimestampEpochSec(b) || 0))
+    .slice(0, limit);
   const seenPlays = [];
   const results = [];
 
   for (let i = 0; i < ordered.length; i++) {
     const row = ordered[i];
-    const priorSorted = (seenPlays.length ? seenPlays : ordered.slice(0, Math.min(3, ordered.length)).map((r) => Number(r.plays || r.views || 1000))).sort((a, b) => a - b);
-    const priorMedian = priorSorted[Math.floor(priorSorted.length / 2)] || 3000;
+    // Strictly causal prior: use neutral cold-start prior on video #1 (zero future leakage),
+    // then update solely from previously revealed videos.
+    const priorMedian = seenPlays.length
+      ? [...seenPlays].sort((a, b) => a - b)[Math.floor(seenPlays.length / 2)]
+      : 3000;
 
     // Strict blind masking: strip ALL performance metrics & timestamps
     const blindItem = {
-      title: String(row.title || row.hook || row.caption || 'Untitled').slice(0, 160),
-      hook: String(row.hook || row.caption || '').slice(0, 240),
-      caption: String(row.caption || '').slice(0, 500),
-      transcript: String(row.transcript || '').slice(0, 1800),
-      duration: Number(row.duration || row.videoDuration || 0) || 0,
-      platform: String(row.platform || 'instagram'),
+      title: safeText(row.title || row.hook || row.caption, 'Untitled', 160),
+      hook: safeText(row.hook || row.caption, '', 240),
+      caption: safeText(row.caption, '', 500),
+      transcript: safeText(row.transcript, '', 1800),
+      duration: safeNonNegNum(row.duration ?? row.videoDuration, 0),
+      platform: safeText(row.platform, 'instagram', 30).toLowerCase(),
     };
 
     const bundle = await loadCoachBundle(ws);
@@ -763,7 +1248,7 @@ export async function runBlindBacktest(wsId, { rows = null, maxVideos = 12 } = {
 
     const locked = await lockBlindPrediction(ws, {
       title: blindItem.title,
-      shortCode: row.shortCode || row.id || `bt_${i + 1}`,
+      shortCode: safeText(row.shortCode || row.id, `bt_${i + 1}`, 80),
       platform: blindItem.platform,
       duration: blindItem.duration,
       transcript: blindItem.transcript,
@@ -777,19 +1262,19 @@ export async function runBlindBacktest(wsId, { rows = null, maxVideos = 12 } = {
       isBacktest: true,
     });
 
-    const actualViews = Math.round(Number(row.plays || row.views || 0));
+    const actualViews = Math.round(safeNonNegNum(row.plays ?? row.views, 0));
     const outRes = await recordActualOutcome(
       ws,
       locked.prediction.predictionId,
       {
         views: actualViews,
-        likes: Number(row.likes || row.likesCount || 0) || 0,
-        comments: Number(row.comments || row.commentsCount || 0) || 0,
-        shares: Number(row.shares || 0) || 0,
-        saves: Number(row.saves || 0) || 0,
-        follows: Number(row.follows || 0) || 0,
-        shortCode: row.shortCode || '',
-        url: row.url || '',
+        likes: safeNonNegNum(row.likes ?? row.likesCount, 0),
+        comments: safeNonNegNum(row.comments ?? row.commentsCount, 0),
+        shares: safeNonNegNum(row.shares, 0),
+        saves: safeNonNegNum(row.saves, 0),
+        follows: safeNonNegNum(row.follows, 0),
+        shortCode: safeText(row.shortCode, '', 80),
+        url: safeText(row.url, '', 400),
         source: `blind_backtest:${source}`,
       },
       { horizon: '7d', autoPostMortem: true }
@@ -804,7 +1289,7 @@ export async function runBlindBacktest(wsId, { rows = null, maxVideos = 12 } = {
       actualViews,
       inInterval: outRes.prediction.calibration.inIntervalP25P75,
       absLogError: outRes.prediction.calibration.absLogError,
-      primaryCause: outRes.postMortem.primaryCause,
+      primaryCause: outRes.postMortem?.primaryCause || null,
     });
   }
 
