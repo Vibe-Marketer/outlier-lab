@@ -3282,6 +3282,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
             title = (data.get("title") or "").strip()
             script_hint = (data.get("scriptHint") or "").strip()
+            analysis_mode = (data.get("analysisMode") or data.get("mode") or "organic").strip().lower()
+            conversion_goal = (data.get("conversionGoal") or data.get("goal") or "balanced").strip()
+            provider = (data.get("provider") or "auto").strip()
+            two_pass = bool(data.get("twoPass"))
             if not draft_id:
                 self._json(400, {"ok": False, "message": "Provide a draftId."})
                 return
@@ -3298,6 +3302,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                     workspace_brain=brain,
                     script_hint=script_hint,
                     workspace_id=ws_id,
+                    analysis_mode=analysis_mode,
+                    conversion_goal=conversion_goal,
+                    provider=provider,
+                    two_pass=two_pass,
                 )
                 self._json(200, res)
             except Exception as exc:

@@ -22,6 +22,7 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 from catalog import select_creators, scopes_for
+import content_classifier
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -6552,7 +6553,14 @@ def main():
 
     for handle in CREATORS:
         posts, details = load_creator(handle)
-        views_list = [p.get("videoPlayCount") or p.get("videoViewCount") or 0 for p in posts]
+        classifications = content_classifier.classify_creator_posts(posts)
+        organic_views_list = [
+            (p.get("videoPlayCount") or p.get("videoViewCount") or 0)
+            for p, c in zip(posts, classifications)
+            if c.get("isOrganic") and (p.get("videoPlayCount") or p.get("videoViewCount") or 0) > 0
+        ]
+        all_views_list = [p.get("videoPlayCount") or p.get("videoViewCount") or 0 for p in posts if (p.get("videoPlayCount") or p.get("videoViewCount") or 0) > 0]
+        views_list = organic_views_list or all_views_list
         median_plays = statistics.median(views_list) if views_list else 0
 
         profile_url = details.get("profilePicUrlHD") or details.get("profilePicUrl")
@@ -6571,6 +6579,8 @@ def main():
             "profile_pic": profile_path,
             "median_plays": median_plays,
             "reels_in_window": len(posts),
+            "organic_reels_count": sum(1 for c in classifications if c.get("isOrganic")),
+            "commercial_reels_count": sum(1 for c in classifications if c.get("isCommercial")),
             "transcripts_ready": sum(bool((p.get("transcript") or "").strip()) for p in posts),
             "transcripts_no_speech": sum((p.get("transcription") or {}).get("status") == "no_speech" for p in posts),
             "transcripts_review": sum((p.get("transcription") or {}).get("status") == "needs_review" for p in posts),
@@ -6580,7 +6590,7 @@ def main():
         }
         creators.append(creator_meta)
 
-        for p in posts:
+        for p, cls_info in zip(posts, classifications):
             plays = p.get("videoPlayCount") or p.get("videoViewCount") or 0
             ratio = (plays / median_plays) if median_plays else None
             sc = p.get("shortCode", "unknown")
@@ -6617,8 +6627,12 @@ def main():
                 "band_color": band[2],
                 "creator_handle": handle,
                 "creator_username": creator_meta["username"],
+                "creator_followers": int(creator_meta["followers"] or 0),
                 "creator_avatar": profile_path,
                 "creator_verified": creator_meta["verified"],
+                "notionSwipe": bool(p.get("notionSwipe") or p.get("notionUrl")),
+                "musicInfo": p.get("musicInfo") if isinstance(p.get("musicInfo"), dict) else {},
+                **cls_info,
             }
             row["breakdown"] = p.get("breakdown") or analyze_reel(row)
             all_rows.append(row)
@@ -6628,6 +6642,8 @@ def main():
     socials_dir = DATA / "socials"
     if socials_dir.exists():
         for sp in sorted(socials_dir.glob("*.json")):
+            if sp.name.startswith("history_"):
+                continue
             try:
                 doc = json.loads(sp.read_text())
             except json.JSONDecodeError:
@@ -6635,8 +6651,10 @@ def main():
             role = doc.get("role") or "owned"
             plat = doc.get("platform") or "youtube"
             handle = (doc.get("handle") or "account").lstrip("@")
+            raw_soc_items = [it for it in (doc.get("items") or []) if isinstance(it, dict)]
+            soc_classes = content_classifier.classify_creator_posts(raw_soc_items)
             norm_items = []
-            for it in doc.get("items") or []:
+            for it, cls_info in zip(raw_soc_items, soc_classes):
                 sc = it.get("shortCode") or it.get("id")
                 if not sc:
                     continue
@@ -6674,9 +6692,11 @@ def main():
                     "band_color": band[2],
                     "creator_handle": handle,
                     "creator_username": it.get("creator_username") or handle,
+                    "creator_followers": int(doc.get("followerCount") or 0),
                     "creator_avatar": None,
                     "creator_verified": False,
                     "hasClip": (ROOT / "clips" / f"{sc}.mp4").exists(),
+                    **cls_info,
                 }
                 row["breakdown"] = it.get("breakdown") or analyze_reel(row)
                 norm_items.append(row)

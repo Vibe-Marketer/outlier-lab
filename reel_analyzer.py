@@ -685,15 +685,59 @@ def _heuristic_draft_analysis(meta, audio_dips, frames, transcript, script_hint,
     }
 
 
-def _normalize_draft_analysis(raw, frames, prev_analysis):
+def _normalize_analysis_mode(raw):
+    val = str(raw or "organic").strip().lower()
+    return "ad" if val in {"ad", "ads", "paid", "paid_ad", "ads_only"} else "organic"
+
+
+def _normalize_draft_analysis(raw, frames, prev_analysis, analysis_mode="organic", conversion_goal="balanced"):
+    mode = _normalize_analysis_mode(analysis_mode)
     scores_in = raw.get("scores") if isinstance(raw.get("scores"), dict) else {}
-    scores = {
-        "hook": _clamp_int(scores_in.get("hook"), 0, 100, 70),
-        "pacing": _clamp_int(scores_in.get("pacing"), 0, 100, 70),
-        "audio": _clamp_int(scores_in.get("audio"), 0, 100, 70),
-        "visuals": _clamp_int(scores_in.get("visuals"), 0, 100, 70),
-        "cta": _clamp_int(scores_in.get("cta"), 0, 100, 70),
-    }
+    if mode == "ad":
+        ad_in = raw.get("adRubric") if isinstance(raw.get("adRubric"), dict) else {}
+        thumbstop = _clamp_int(ad_in.get("thumbstop") if ad_in.get("thumbstop") is not None else scores_in.get("hook"), 0, 100, 70)
+        hold = _clamp_int(ad_in.get("hold") if ad_in.get("hold") is not None else scores_in.get("pacing"), 0, 100, 70)
+        offer_clarity = _clamp_int(ad_in.get("offerClarity") if ad_in.get("offerClarity") is not None else scores_in.get("audio"), 0, 100, 70)
+        visuals = _clamp_int(ad_in.get("visuals") if ad_in.get("visuals") is not None else scores_in.get("visuals"), 0, 100, 70)
+        direct_cta = _clamp_int(ad_in.get("directCta") if ad_in.get("directCta") is not None else scores_in.get("cta"), 0, 100, 70)
+        scores = {
+            "hook": thumbstop,
+            "pacing": hold,
+            "audio": offer_clarity,
+            "visuals": visuals,
+            "cta": direct_cta,
+        }
+        ad_rubric = {
+            "thumbstop": thumbstop,
+            "hold": hold,
+            "offerClarity": offer_clarity,
+            "proofStack": _clamp_int(ad_in.get("proofStack"), 0, 100, visuals),
+            "directCta": direct_cta,
+            "complianceRisk": str(ad_in.get("complianceRisk") or "low").strip().lower(),
+            "safeZoneRisk": str(ad_in.get("safeZoneRisk") or "low").strip().lower(),
+            "funnelStage": str(ad_in.get("funnelStage") or "cold_prospecting").strip()[:60],
+            "estimatedCtrTier": str(ad_in.get("estimatedCtrTier") or "average").strip()[:40],
+            "roasReadiness": str(ad_in.get("roasReadiness") or "needs_iteration").strip()[:60],
+        }
+        conversion_signals = None
+    else:
+        scores = {
+            "hook": _clamp_int(scores_in.get("hook"), 0, 100, 70),
+            "pacing": _clamp_int(scores_in.get("pacing"), 0, 100, 70),
+            "audio": _clamp_int(scores_in.get("audio"), 0, 100, 70),
+            "visuals": _clamp_int(scores_in.get("visuals"), 0, 100, 70),
+            "cta": _clamp_int(scores_in.get("cta"), 0, 100, 70),
+        }
+        ad_rubric = None
+        cs_in = raw.get("conversionSignals") if isinstance(raw.get("conversionSignals"), dict) else {}
+        conversion_signals = {
+            "stopRatePotential": _clamp_int(cs_in.get("stopRatePotential"), 0, 100, scores["hook"]),
+            "rewatchPotential": _clamp_int(cs_in.get("rewatchPotential"), 0, 100, scores["pacing"]),
+            "shareability": _clamp_int(cs_in.get("shareability"), 0, 100, int((scores["hook"] + scores["pacing"]) / 2)),
+            "saveability": _clamp_int(cs_in.get("saveability"), 0, 100, int((scores["visuals"] + scores["cta"]) / 2)),
+            "followConversion": _clamp_int(cs_in.get("followConversion"), 0, 100, scores["cta"]),
+            "primaryGoalFit": str(cs_in.get("primaryGoalFit") or conversion_goal or "balanced").strip()[:60],
+        }
     avg_score = int(round(sum(scores.values()) / 5))
     overall = _clamp_int(raw.get("overallScore"), 0, 100, avg_score)
 
@@ -748,8 +792,12 @@ def _normalize_draft_analysis(raw, frames, prev_analysis):
         )
 
     return {
+        "analysisMode": mode,
+        "conversionGoal": str(conversion_goal or ("purchases_roas" if mode == "ad" else "balanced")).strip()[:60],
         "overallScore": overall,
         "scores": scores,
+        "adRubric": ad_rubric,
+        "conversionSignals": conversion_signals,
         "summary": str(raw.get("summary") or "").strip()[:600],
         "onScreenTextDetected": on_screen,
         "timeline": timeline,
@@ -777,6 +825,13 @@ def analyze_reel_draft(
     script_hint="",
     prev_analysis=None,
     workspace_id="aisimple",
+    analysis_mode="organic",
+    conversion_goal="balanced",
+    niche_context=None,
+    coach_memory=None,
+    blind_mode=False,
+    provider="auto",
+    two_pass=False,
 ):
     """
     Run full pre-post strategy & multimodal frame inspection on a draft video.
@@ -793,6 +848,8 @@ def analyze_reel_draft(
     if prev_analysis is None and isinstance(existing.get("analysis"), dict):
         prev_analysis = existing.get("analysis")
 
+    mode = _normalize_analysis_mode(analysis_mode or existing.get("analysisMode") or "organic")
+    goal = str(conversion_goal or existing.get("conversionGoal") or ("purchases_roas" if mode == "ad" else "balanced")).strip()[:60]
     ws_id = _safe_workspace_id(workspace_id or existing.get("workspaceId") or "aisimple")
     existing_versions = list(existing.get("versions") or [])
     cur_version = int(existing.get("latestVersion") or max(1, len(existing_versions)))
@@ -829,12 +886,50 @@ def analyze_reel_draft(
             f"Previous Fixes: {json.dumps((prev_analysis.get('fixesBeforePosting') or [])[:3])}\n"
         )
 
-    schema_prompt = f"""You are a senior short-form video strategist conducting a PRE-POST retention, hook, visual-framing, and conversion audit.
+    if mode == "ad":
+        role_header = (
+            f"You are a senior direct-response PAID ADS creative strategist conducting a PAID AD / BOOSTED CREATIVE audit "
+            f"(Conversion Goal: {goal}). Evaluate strictly on paid-media performance mechanics — 0-3s thumbstop & target callout, "
+            f"3-10s problem-agitation hold, mechanism/offer clarity, visual proof stack, Meta/TikTok safe-zone & ad-policy compliance, "
+            f"and frictionless direct-response CTA (CTR / CPA / ROAS readiness). Do NOT grade this like an organic entertainment reel."
+        )
+        extra_schema_fields = """  "adRubric": {
+    "thumbstop": 80,
+    "hold": 74,
+    "offerClarity": 78,
+    "proofStack": 76,
+    "directCta": 82,
+    "complianceRisk": "low|medium|high",
+    "safeZoneRisk": "low|medium|high",
+    "funnelStage": "cold_prospecting|warm_retargeting|bofu_offer",
+    "estimatedCtrTier": "below_avg|average|strong|top_decile",
+    "roasReadiness": "ready_to_test|needs_hook_variants|needs_offer_fix"
+  },"""
+    else:
+        role_header = (
+            f"You are a senior ORGANIC short-form creator coach conducting a PRE-POST ORGANIC REEL audit "
+            f"(Primary Conversion Goal: {goal} — e.g. views/reach, follows, shares, saves, comments/DM). "
+            f"Evaluate strictly on organic distribution mechanics — 0-3s stop rate & curiosity gap, story/value retention pacing, "
+            f"rewatch loop, native authenticity (non-ad feel), vocal/audio energy, visual framing/captions, and organic conversion triggers "
+            f"(shares, saves, comments, profile-visit-to-follow). Penalize overly salesy ad clichés that trigger immediate organic swipes."
+        )
+        extra_schema_fields = """  "conversionSignals": {
+    "stopRatePotential": 82,
+    "rewatchPotential": 75,
+    "shareability": 79,
+    "saveability": 74,
+    "followConversion": 77,
+    "primaryGoalFit": "strong|moderate|weak"
+  },"""
+
+    schema_prompt = f"""{role_header}
 
 STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:
 {frame_manifest}
 
 VIDEO TELEMETRY:
+- Analysis Mode: {"PAID ADS ONLY (Direct-Response Creative)" if mode == "ad" else "ORGANIC REEL (Non-Sponsored / Non-Boosted)"}
+- Primary Goal: {goal}
 - Title: {draft_title}
 - Duration: {meta['duration']}s | Resolution: {meta['width']}x{meta['height']} | FPS: {meta['fps']} | Has Audio: {meta['hasAudio']}
 - Detected Audio Energy Dips (silencedetect -32dB >=0.6s):
@@ -847,6 +942,7 @@ STEP 2: Return ONLY strictly valid JSON (no markdown fences, no commentary) matc
 {{
   "overallScore": 78,
   "scores": {{"hook": 82, "pacing": 71, "audio": 80, "visuals": 76, "cta": 74}},
+{extra_schema_fields}
   "summary": "2-3 sentence executive diagnosis grounded in what you literally saw in the frames, text overlays, and audio pacing.",
   "onScreenTextDetected": ["Exact text overlay phrases read directly from the inspected frames"],
   "timeline": [
@@ -864,7 +960,7 @@ STEP 2: Return ONLY strictly valid JSON (no markdown fences, no commentary) matc
 Rules:
 - Provide one timeline entry per extracted frame in chronological order.
 - Reference concrete visual details from the actual frames you read (framing, text legibility, contrast, movement, pattern interrupts).
-- Provide 3 to 5 prioritized fixesBeforePosting, 3 rewrittenHooks, and 2 rewrittenCtas tailored to the Brand Context if provided.
+- Provide 3 to 5 prioritized fixesBeforePosting, 3 rewrittenHooks, and 2 rewrittenCtas tailored to the Brand Context and {"Paid Ad" if mode == "ad" else "Organic Reel"} mode.
 - Never mention third-party competitor tool names. Return valid JSON only.
 """
 
@@ -895,7 +991,7 @@ Rules:
             raw_result = _heuristic_draft_analysis(meta, audio_dips, frames, transcript, script_hint, prev_analysis)
             engine_used = "heuristic-telemetry"
 
-    analysis = _normalize_draft_analysis(raw_result or {}, frames, prev_analysis)
+    analysis = _normalize_draft_analysis(raw_result or {}, frames, prev_analysis, analysis_mode=mode, conversion_goal=goal)
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     video_url = _rel_url(vp)
     modality_coverage = {
@@ -937,6 +1033,8 @@ Rules:
     record = {
         "draftId": did,
         "workspaceId": ws_id,
+        "analysisMode": mode,
+        "conversionGoal": goal,
         "title": draft_title,
         "latestVersion": cur_version,
         "videoUrl": video_url,

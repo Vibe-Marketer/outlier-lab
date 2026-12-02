@@ -29,6 +29,7 @@ import urllib.request
 from pathlib import Path
 
 import ai_engine
+import content_classifier
 import social_sync
 
 ROOT = Path(__file__).resolve().parent
@@ -1068,11 +1069,15 @@ def _analyze_post_forensics(post, brand_name):
     comment_rate = round(comments / views, 5) if views > 0 else 0.0
     eng_rate = round((likes + comments) / views, 5) if views > 0 else 0.0
 
-    # Paid-boost / whitelisting anomaly detection:
-    # Requires real views >= 25K AND engagement metrics actually available (enriched or likes/comments present)
+    # Cross-platform commercial & paid-boost classification via shared content_classifier
+    cls = content_classifier.classify_post_commercial(post)
+    for sig in cls.get("commercialSignals") or []:
+        if "hashtag" in sig.lower() or "disclosure" in sig.lower() or "native" in sig.lower():
+            if sig not in ftc_hits:
+                ftc_hits.append(sig)
     has_eng_data = enriched or likes > 0 or comments > 0
-    paid_boost_anomaly = False
-    if post.get("platform") == "youtube" and views >= 25_000 and has_eng_data:
+    paid_boost_anomaly = bool(cls.get("isPaidBoost"))
+    if not paid_boost_anomaly and post.get("platform") == "youtube" and views >= 25_000 and has_eng_data:
         if eng_rate < 0.012 or (views >= 50_000 and comment_rate < 0.0004 and like_rate < 0.012):
             paid_boost_anomaly = True
 

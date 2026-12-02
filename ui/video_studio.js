@@ -325,6 +325,39 @@
     return map[p] || "Instagram";
   }
 
+  function classifyContentFallback(raw, plays, likes, comments) {
+    if (raw.contentClass) {
+      return {
+        contentClass: raw.contentClass,
+        isOrganic: raw.isOrganic !== undefined ? Boolean(raw.isOrganic) : raw.contentClass === "organic",
+        isCommercial: raw.isCommercial !== undefined ? Boolean(raw.isCommercial) : (raw.contentClass === "sponsored_brand_deal" || raw.contentClass === "paid_boost_ad"),
+        isPaidBoost: Boolean(raw.isPaidBoost || raw.contentClass === "paid_boost_ad"),
+        isUnverifiedSwipe: Boolean(raw.isUnverifiedSwipe || raw.contentClass === "unverified_swipe"),
+        commercialSignals: Array.isArray(raw.commercialSignals) ? raw.commercialSignals : [],
+      };
+    }
+    const text = `${raw.caption || ""} ${raw.title || ""} ${raw.description || ""}`;
+    const hasEng = likes > 0 || comments > 0;
+    if ((raw.notionSwipe || raw.notionUrl) && !hasEng) {
+      return { contentClass: "unverified_swipe", isOrganic: false, isCommercial: false, isPaidBoost: false, isUnverifiedSwipe: true, commercialSignals: ["Unenriched Notion swipe (0 likes/comments)"] };
+    }
+    const er = plays > 0 ? (likes + comments) / plays : 0;
+    const lr = plays > 0 ? likes / plays : 0;
+    const signals = [];
+    if (raw.isSponsored || raw.paidPartnership || raw.brandedContentTagInfo) signals.push("Platform sponsorship flag");
+    if (/(?:^|\s)#(?:ad|sponsored|paidpartnership|gifted|brandpartner|ambassador|partner)\b|#\w+[_-]?partner\b|#(higgsfield|lovable|elevenlabs)\w*creator\b/i.test(text)) signals.push("Partner/FTC hashtag");
+    if (/\b(?:paid\s+partnership|sponsored\s+by|in\s+partnership\s+with|partnered\s+with|matched\s+ad\s+credits)\b/i.test(text)) signals.push("Sponsorship disclosure");
+    const isBoost = plays >= 25000 && hasEng && (er < 0.0035 || (plays >= 50000 && lr < 0.0045 && (comments / plays) < 0.0005));
+    if (isBoost) signals.push(`Paid-boost ER collapse (${(er * 100).toFixed(3)}% ER on ${fmtNum(plays)} views)`);
+    if (isBoost) {
+      return { contentClass: "paid_boost_ad", isOrganic: false, isCommercial: true, isPaidBoost: true, isUnverifiedSwipe: false, commercialSignals: signals };
+    }
+    if (signals.length) {
+      return { contentClass: "sponsored_brand_deal", isOrganic: false, isCommercial: true, isPaidBoost: false, isUnverifiedSwipe: false, commercialSignals: signals };
+    }
+    return { contentClass: "organic", isOrganic: true, isCommercial: false, isPaidBoost: false, isUnverifiedSwipe: false, commercialSignals: [] };
+  }
+
   function normalizeRow(raw, overrides) {
     const sc = raw.shortCode || raw.id || "vid_" + Math.random().toString(36).slice(2, 9);
     const bdOverride = overrides && overrides[sc];
@@ -336,20 +369,24 @@
     const hoursOld = postedTs ? Math.max(1, (Date.now() / 1000 - postedTs) / 3600) : 24 * 30;
     const vph = Number(raw.vph != null ? raw.vph : (plays ? Math.round((plays / hoursOld) * 10) / 10 : 0));
     const creator = (raw.creator_username || raw.creator_handle || raw.handle || "creator").replace(/^@/, "");
+    const cls = classifyContentFallback(raw, plays, likes, comments);
     return {
       ...raw,
+      ...cls,
       shortCode: sc,
       platform: getPlatform(raw),
       plays,
       likes,
       comments,
       engagements: Number(raw.engagements != null ? raw.engagements : likes + comments),
+      engRatePct: raw.engRatePct != null ? Number(raw.engRatePct) : (plays > 0 ? Number((((likes + comments) / plays) * 100).toFixed(3)) : 0),
       ratio: Number(raw.ratio || 1),
       duration: Number(raw.duration || 0),
       posted_ts: postedTs,
       vph,
       creator_handle: (raw.creator_handle || creator).replace(/^@/, ""),
       creator_username: creator,
+      creator_followers: Number(raw.creator_followers || 0),
       hook: raw.hook || (raw.transcript || raw.caption || raw.title || "").split(/(?<=[.!?])\s+/)[0]?.slice(0, 180) || (raw.transcriptMissing ? `Video ${sc}` : "Untitled video"),
       caption: raw.caption || raw.title || raw.hook || "",
       transcript: raw.transcript || "",
@@ -2076,7 +2113,7 @@
 
   /* ───────────────────────────── 1. DASHBOARD ────────────────────────────── */
 
-  const dashState = { channel: "all", range: "all", auditDim: "Topics" };
+  const dashState = { channel: "all", range: "all", auditDim: "Topics", contentFilter: "organic" };
 
   function renderDashboard(container) {
     const ws = activeWorkspace();
@@ -2124,7 +2161,11 @@
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
+    const commercialCount = allRows.filter((r) => r.isCommercial).length;
+    const unverifiedSwipeCount = allRows.filter((r) => r.isUnverifiedSwipe).length;
     const filtered = allRows.filter((r) => {
+      if (dashState.contentFilter === "organic" && !r.isOrganic) return false;
+      if (dashState.contentFilter === "commercial" && !r.isCommercial) return false;
       if (dashState.channel !== "all" && r.creator_handle.toLowerCase() !== dashState.channel.toLowerCase()) return false;
       if (dashState.range === "7d" && r.posted_ts && (nowSec - r.posted_ts) > 7 * 86400) return false;
       if (dashState.range === "30d" && r.posted_ts && (nowSec - r.posted_ts) > 30 * 86400) return false;
@@ -2145,6 +2186,11 @@
             <p class="vs-sub">Live performance snapshot across ${filtered.length} tracked videos in this workspace.</p>
           </div>
           <div class="vs-head-controls">
+            <select id="vs-dash-content" class="vs-select" aria-label="Content type filter">
+              <option value="organic" ${dashState.contentFilter === "organic" ? "selected" : ""}>🌱 Organic Only (${commercialCount} ads &amp; ${unverifiedSwipeCount} swipes quarantined)</option>
+              <option value="all" ${dashState.contentFilter === "all" ? "selected" : ""}>All Tracked Content (${allRows.length})</option>
+              <option value="commercial" ${dashState.contentFilter === "commercial" ? "selected" : ""}>💰 Sponsored &amp; Paid Boosts Only (${commercialCount})</option>
+            </select>
             <select id="vs-dash-channel" class="vs-select" aria-label="Filter by channel">
               <option value="all">All channels (${creators.length})</option>
               ${creators.map((c) => `<option value="${esc(c.handle)}" ${dashState.channel === c.handle ? "selected" : ""}>@${esc(c.username)}</option>`).join("")}
@@ -2221,6 +2267,7 @@
       </div>`;
 
     bindVideoCardClicks(container, top8);
+    container.querySelector("#vs-dash-content")?.addEventListener("change", (e) => { dashState.contentFilter = e.target.value; renderDashboard(container); });
     container.querySelector("#vs-dash-channel")?.addEventListener("change", (e) => { dashState.channel = e.target.value; renderDashboard(container); });
     container.querySelector("#vs-dash-range")?.addEventListener("change", (e) => { dashState.range = e.target.value; renderDashboard(container); });
     container.querySelector("#vs-dash-audit-dim")?.addEventListener("change", (e) => { dashState.auditDim = e.target.value; renderDashboard(container); });
@@ -3575,6 +3622,7 @@
   function computeTrendingHookRadar(rows) {
     const groups = new Map();
     rows.forEach((r) => {
+      if (!r.isOrganic) return; // Quarantine sponsored, paid-boosted & 0-ER unverified swipes from organic hook trends
       const ratio = Number(r.ratio || 0);
       if (ratio < 2) return;
       const cluster = detectHookPatternCluster(r);
@@ -5974,6 +6022,9 @@
     selectedDraftId: null,
     selectedVersion: null,
     mode: "upload", // "upload" | "report"
+    analysisMode: "organic", // "organic" | "ad" (Organic Reel Analyzer vs Ads-Only Creative Analyzer)
+    conversionGoal: "balanced",
+    twoPass: false,
     parentDraftId: "",
     selectedFile: null,
     selectedClipCode: "",
@@ -5984,15 +6035,33 @@
     errorText: "",
   };
 
-  function getCapturedWorkspaceClips() {
+  function getCapturedWorkspaceClips(analysisMode = "organic") {
     const all = [...getOwnedVideosList(), ...getWorkspaceRows()];
     const map = new Map();
+    let quarantinedCount = 0;
     all.forEach((r) => {
-      if (r && r.hasClip && r.shortCode && !map.has(r.shortCode)) {
+      if (!r || !r.hasClip || !r.shortCode || map.has(r.shortCode)) return;
+      if (analysisMode === "ad") {
+        // Ads-Only Creative Analyzer: show commercial/paid-boosted creatives & owned videos
+        if (r.isCommercial || r.isOwned) map.set(r.shortCode, r);
+      } else {
+        // Organic Reel Analyzer: strictly quarantine sponsored & paid-boosted posts!
+        if (r.isCommercial) {
+          quarantinedCount += 1;
+          return;
+        }
+        if (r.isUnverifiedSwipe) return;
         map.set(r.shortCode, r);
       }
     });
-    return Array.from(map.values());
+    const list = Array.from(map.values()).sort((a, b) => {
+      const aFull = a.hasFullClip ? 1 : 0;
+      const bFull = b.hasFullClip ? 1 : 0;
+      if (bFull !== aFull) return bFull - aFull;
+      return Number(b.organicVelocityScore || b.ratio || 0) - Number(a.organicVelocityScore || a.ratio || 0);
+    });
+    list._quarantinedCount = quarantinedCount;
+    return list;
   }
 
   function formatBytes(bytes) {
@@ -6103,8 +6172,13 @@
       return;
     }
 
-    const drafts = analyzerState.drafts || [];
-    const clips = getCapturedWorkspaceClips();
+    const isAdMode = analyzerState.analysisMode === "ad";
+    const drafts = (analyzerState.drafts || []).filter((d) => {
+      const dm = (d.analysisMode || d.analysis?.analysisMode || "organic").toLowerCase();
+      return isAdMode ? dm === "ad" : dm !== "ad";
+    });
+    const clips = getCapturedWorkspaceClips(analyzerState.analysisMode);
+    const quarantinedAdsCount = Number(clips._quarantinedCount || 0);
     const activeDraft = drafts.find((d) => d.draftId === analyzerState.selectedDraftId) || null;
     const versions = Array.isArray(activeDraft?.versions) ? activeDraft.versions : [];
     const activeVersionObj = activeDraft
@@ -6147,13 +6221,24 @@
       const overall = Number(analysis.overallScore || 0);
       const overallTone = overall >= 78 ? "vs-score-high" : overall >= 58 ? "vs-score-mid" : "vs-score-low";
       const scores = analysis.scores || {};
-      const partMeters = [
-        ["Hook", Number(scores.hook ?? 0)],
-        ["Pacing", Number(scores.pacing ?? 0)],
-        ["Audio", Number(scores.audio ?? 0)],
-        ["Visuals", Number(scores.visuals ?? 0)],
-        ["CTA", Number(scores.cta ?? 0)],
-      ];
+      const reportMode = (analysis.analysisMode || activeDraft.analysisMode || analyzerState.analysisMode || "organic").toLowerCase();
+      const adRubric = analysis.adRubric || null;
+      const convSig = analysis.conversionSignals || null;
+      const partMeters = reportMode === "ad"
+        ? [
+            ["Thumbstop (0–3s)", Number(adRubric?.thumbstop ?? scores.hook ?? 0)],
+            ["Hold (3–10s)", Number(adRubric?.hold ?? scores.pacing ?? 0)],
+            ["Offer Clarity", Number(adRubric?.offerClarity ?? scores.audio ?? 0)],
+            ["Proof & Visuals", Number(adRubric?.proofStack ?? scores.visuals ?? 0)],
+            ["Direct CTA", Number(adRubric?.directCta ?? scores.cta ?? 0)],
+          ]
+        : [
+            ["Hook", Number(scores.hook ?? 0)],
+            ["Pacing", Number(scores.pacing ?? 0)],
+            ["Audio", Number(scores.audio ?? 0)],
+            ["Visuals", Number(scores.visuals ?? 0)],
+            ["CTA", Number(scores.cta ?? 0)],
+          ];
       const timeline = Array.isArray(analysis.timeline) ? analysis.timeline : [];
       const energyDips = (Array.isArray(analysis.energyDips) && analysis.energyDips.length)
         ? analysis.energyDips
@@ -6250,6 +6335,30 @@
                   </div>`;
               }).join("")}
             </div>
+
+            ${adRubric ? `
+              <div class="vs-subcard vs-stack-xs">
+                <div class="vs-eyebrow">Paid Ads Direct-Response Diagnostics</div>
+                <div class="vs-chip-row vs-mt-4">
+                  <span class="vs-pill vs-pill-blue">Funnel: ${esc(adRubric.funnelStage || "cold_prospecting")}</span>
+                  <span class="vs-pill vs-pill-yellow">CTR Tier: ${esc(adRubric.estimatedCtrTier || "average")}</span>
+                  <span class="vs-pill ${adRubric.roasReadiness === "ready_to_test" ? "vs-pill-green" : "vs-pill-amber"}">ROAS: ${esc(adRubric.roasReadiness || "needs_iteration")}</span>
+                  <span class="vs-pill ${adRubric.complianceRisk === "low" ? "vs-pill-green" : "vs-pill-amber"}">Compliance Risk: ${esc(adRubric.complianceRisk || "low")}</span>
+                  <span class="vs-pill ${adRubric.safeZoneRisk === "low" ? "vs-pill-green" : "vs-pill-amber"}">Safe-Zone Risk: ${esc(adRubric.safeZoneRisk || "low")}</span>
+                </div>
+              </div>
+            ` : convSig ? `
+              <div class="vs-subcard vs-stack-xs">
+                <div class="vs-eyebrow">Organic Conversion Signals (Goal: ${esc(analysis.conversionGoal || "balanced")})</div>
+                <div class="vs-chip-row vs-mt-4">
+                  <span class="vs-pill vs-pill-neutral">Stop Rate: <strong>${esc(String(convSig.stopRatePotential ?? "—"))}</strong></span>
+                  <span class="vs-pill vs-pill-neutral">Rewatch: <strong>${esc(String(convSig.rewatchPotential ?? "—"))}</strong></span>
+                  <span class="vs-pill vs-pill-neutral">Shareability: <strong>${esc(String(convSig.shareability ?? "—"))}</strong></span>
+                  <span class="vs-pill vs-pill-neutral">Saveability: <strong>${esc(String(convSig.saveability ?? "—"))}</strong></span>
+                  <span class="vs-pill vs-pill-green">Follow Trigger: <strong>${esc(String(convSig.followConversion ?? "—"))}</strong></span>
+                </div>
+              </div>
+            ` : ""}
 
             ${analysis.summary ? `
               <div class="vs-summary-card">
@@ -6520,16 +6629,49 @@
           <div class="vs-az-or-divider"><span>OR audit an already-captured local clip from ${esc(ws.name)}</span></div>
 
           <label class="vs-field">
-            <span>Captured Workspace Clip (optional alternative to file upload)</span>
+            <span>
+              ${isAdMode
+                ? `Sponsored / Paid-Boosted Ad Creatives (${clips.length})`
+                : `Organic Workspace Clips (${clips.length}${quarantinedAdsCount ? ` · ${quarantinedAdsCount} sponsored/paid ads quarantined` : ""})`}
+            </span>
             <select id="vs-az-clip-select" class="vs-select">
               <option value="">— None (use uploaded draft file above) —</option>
               ${clips.map((c) => `
                 <option value="${esc(c.shortCode)}" ${analyzerState.selectedClipCode === c.shortCode ? "selected" : ""}>
-                  @${esc(c.creator_username)} · ${esc(fmtNum(c.plays))} views · ${esc((c.hook || c.caption || c.shortCode).slice(0, 62))}
+                  ${c.hasFullClip ? "🔊 Full · " : "⚠ 3s stub · "}${c.isCommercial ? "[AD] " : ""}@${esc(c.creator_username)} · ${esc(fmtNum(c.plays))} views (${Number(c.engRatePct || 0).toFixed(2)}% ER) · ${esc((c.hook || c.caption || c.shortCode).slice(0, 56))}
                 </option>
               `).join("")}
             </select>
           </label>
+
+          <div class="vs-form-row-2">
+            <label class="vs-field">
+              <span>${isAdMode ? "Paid Ad Conversion Objective" : "Organic Conversion Goal"}</span>
+              <select id="vs-az-goal" class="vs-select">
+                ${isAdMode
+                  ? `
+                    <option value="purchases_roas" ${analyzerState.conversionGoal === "purchases_roas" ? "selected" : ""}>Direct Purchases / ROAS</option>
+                    <option value="leads_optin" ${analyzerState.conversionGoal === "leads_optin" ? "selected" : ""}>Lead Gen / Opt-In / Booked Calls</option>
+                    <option value="ctr_clicks" ${analyzerState.conversionGoal === "ctr_clicks" ? "selected" : ""}>Thumbstop &amp; Click-Through Rate (CTR)</option>
+                    <option value="retargeting" ${analyzerState.conversionGoal === "retargeting" ? "selected" : ""}>Warm Retargeting / Proof Closer</option>
+                  `
+                  : `
+                    <option value="balanced" ${analyzerState.conversionGoal === "balanced" ? "selected" : ""}>Balanced Growth (Views + Engagement + Follows)</option>
+                    <option value="reach" ${analyzerState.conversionGoal === "reach" ? "selected" : ""}>Max Reach &amp; Shares (TOFU Discovery)</option>
+                    <option value="follows" ${analyzerState.conversionGoal === "follows" ? "selected" : ""}>Follower Conversion (Authority &amp; Profile Visits)</option>
+                    <option value="saves" ${analyzerState.conversionGoal === "saves" ? "selected" : ""}>High-Save Utility &amp; Tutorials</option>
+                    <option value="comments_dm" ${analyzerState.conversionGoal === "comments_dm" ? "selected" : ""}>Comment Keyword / DM Lead Magnet</option>
+                  `}
+              </select>
+            </label>
+            <label class="vs-field" style="justify-content:center;">
+              <span>Multimodal Strategy Pass</span>
+              <label style="display:flex;align-items:center;gap:8px;font-weight:500;cursor:pointer;padding:6px 0;">
+                <input type="checkbox" id="vs-az-twopass" ${analyzerState.twoPass ? "checked" : ""} />
+                <span>Two-Pass (Watch+Listen Ledger → Strategist Synthesis)</span>
+              </label>
+            </label>
+          </div>
 
           <div class="vs-form-row-2">
             <label class="vs-field">
@@ -6563,12 +6705,20 @@
       <div class="vs-page">
         <header class="vs-page-head">
           <div>
-            <h1 class="vs-h1">Reel Analyzer</h1>
-            <p class="vs-sub">Audit unposted draft cuts before publishing — score Hook, Pacing, Audio, Visuals &amp; CTA, catch dead-air dips, and compare v1 → v2.</p>
+            <div class="vs-row-gap-xs vs-wrap" style="margin-bottom:6px;">
+              <div class="vs-seg" role="tablist" aria-label="Analyzer Mode">
+                <button type="button" role="tab" class="${!isAdMode ? "active" : ""}" data-az-mode="organic" aria-selected="${!isAdMode}">🌱 Organic Reel Analyzer</button>
+                <button type="button" role="tab" class="${isAdMode ? "active" : ""}" data-az-mode="ad" aria-selected="${isAdMode}">💰 Ads-Only Creative Analyzer</button>
+              </div>
+            </div>
+            <h1 class="vs-h1">${isAdMode ? "Ads-Only Creative Analyzer" : "Organic Reel Analyzer"}</h1>
+            <p class="vs-sub">${isAdMode
+              ? "Strictly for paid, boosted, or whitelisted ads — scores 0–3s Thumbstop, 3–10s Hold, Offer Clarity, Proof Stack, Compliance/Safe Zones & Direct-Response CTA."
+              : "Strictly organic, non-sponsored short-form reels — Watch+Listen analysis grounded in recent peer-sized niche outliers and calibrated by your personal Coach Memory."}</p>
           </div>
           <div class="vs-head-controls">
             <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-az-refresh">↻ Refresh Drafts</button>
-            <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-az-new-top">+ New Draft Upload</button>
+            <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-az-new-top">+ New ${isAdMode ? "Ad Creative" : "Reel Draft"}</button>
           </div>
         </header>
 
@@ -6619,6 +6769,19 @@
       renderAnalyzer(container, true);
     };
 
+    container.querySelectorAll("[data-az-mode]").forEach((btn) => btn.addEventListener("click", () => {
+      const nextMode = btn.getAttribute("data-az-mode") === "ad" ? "ad" : "organic";
+      if (analyzerState.analysisMode !== nextMode) {
+        analyzerState.analysisMode = nextMode;
+        analyzerState.conversionGoal = nextMode === "ad" ? "purchases_roas" : "balanced";
+        analyzerState.selectedDraftId = null;
+        analyzerState.selectedClipCode = "";
+        analyzerState.mode = "upload";
+        renderAnalyzer(container, true);
+      }
+    }));
+    container.querySelector("#vs-az-goal")?.addEventListener("change", (e) => { analyzerState.conversionGoal = e.target.value; });
+    container.querySelector("#vs-az-twopass")?.addEventListener("change", (e) => { analyzerState.twoPass = Boolean(e.target.checked); });
     container.querySelector("#vs-az-refresh")?.addEventListener("click", () => loadAnalyzerDrafts(container));
     container.querySelector("#vs-az-open-settings")?.addEventListener("click", () => OL.navigate("settings"));
     container.querySelector("#vs-az-new-top")?.addEventListener("click", () => startNewUpload("", ""));
@@ -6811,6 +6974,9 @@
           workspaceId: ws.id,
           title,
           scriptHint,
+          analysisMode: analyzerState.analysisMode,
+          conversionGoal: analyzerState.conversionGoal,
+          twoPass: analyzerState.twoPass,
         });
         if (!runRes || (!runRes.ok && !runRes.analysis)) {
           throw new Error(runRes?.message || "Draft analysis failed");
