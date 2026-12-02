@@ -1889,7 +1889,7 @@
                 <h4 class="olb-title" style="margin:0;">3. Backup Cloud API Keys (Optional Fallback)</h4>
                 <span class="olb-pill">5 Providers Supported</span>
               </div>
-              <p class="olb-sub">Add keys directly here — keys are saved server-side (${persistence === 'firestore' ? 'encrypted in Firestore' : 'protected local config file'}) and only masked previews are ever returned to the browser.</p>
+              <p class="olb-sub">${persistence === 'firestore' ? 'Keys are encrypted in Firestore; only masked previews are returned to the browser.' : (storage && storage.isServerless ? 'Cloud key saving is unavailable until durable Firebase server credentials are configured. Existing environment keys still work.' : 'Keys are encrypted in a local config file; only masked previews are returned to the browser.')}</p>
             </div>
           </div>
 

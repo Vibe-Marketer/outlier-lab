@@ -419,6 +419,13 @@ export async function getAiConfig(fallbackRouting = null) {
 }
 
 export async function saveAiConfig(body = {}, existingFallbackRouting = null) {
+  // Vercel's local filesystem is ephemeral and is not shared between instances.
+  // Never report a key as saved when it can disappear on the next request.
+  const changesKeys = (body?.apiKeys && Object.values(body.apiKeys).some((v) => v != null && String(v).trim())) ||
+    (Array.isArray(body?.clearKeys) && body.clearKeys.length > 0);
+  if (IS_VERCEL && getPersistenceMode() !== 'firestore' && changesKeys) {
+    throw new Error('Cloud key storage is not configured. Connect durable Firebase server credentials before saving API keys here.');
+  }
   const currentDoc = await loadAiConfigDoc();
   const baseRouting = normalizeRoutingConfig(
     currentDoc.routing && Object.keys(currentDoc.routing).length ? currentDoc.routing : existingFallbackRouting
