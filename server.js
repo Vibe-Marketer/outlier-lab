@@ -7,8 +7,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ALLOWED_EMAILS, CANONICAL_ORIGIN, CLERK_FRONTEND, isApprovedVideoTeamRequest } from './auth.js';
 import {
+  ANTI_SLOP_CRAFT_STANDARD,
   AiConfigError,
   BridgeJobPendingError,
+  DIRECT_RESPONSE_DOCTRINE,
+  EDITING_VISUAL_RUBRIC,
+  SHORT_FORM_MASTERY_DOCTRINE,
+  WHITE_LABEL_RULE,
+  ZERODRIVE_LIBRARY_PATHS,
   authenticateBridgeToken,
   buildAiStatus,
   completeBridgeJob,
@@ -19,6 +25,7 @@ import {
   extractBridgeTokenFromHeaders,
   extractJsonFromText,
   formatBrainContext,
+  formatTargetFocusBlock,
   getAiConfig,
   getBridgeDevice,
   getBridgeJobStatus,
@@ -27,6 +34,8 @@ import {
   pollBridge,
   registerBridge,
   removeBridgeJob,
+  resolveActivePersona,
+  resolveTargetEntities,
   runTextCompletion,
   saveAiConfig,
   testAiProvider,
@@ -342,6 +351,46 @@ async function loadBrain(wsId) {
   } catch {
     return null;
   }
+}
+
+async function resolveRichWorkspaceBrain(data = {}, fallbackWsId = 'aisimple') {
+  const d = data && typeof data === 'object' ? data : {};
+  const wsId = safeWorkspaceId(
+    d.workspaceId ||
+      d.workspace ||
+      d.workspaceProfile?.id ||
+      d.brain?.workspace?.id ||
+      d.brain?.id ||
+      fallbackWsId
+  );
+  const reqBrain =
+    (d.brain && typeof d.brain === 'object' ? d.brain : null) ||
+    (d.workspaceProfile && typeof d.workspaceProfile === 'object' ? d.workspaceProfile : null);
+
+  const hasRichSections = Boolean(
+    reqBrain &&
+      ((Array.isArray(reqBrain.personas) && reqBrain.personas.length) ||
+        (reqBrain.persona && typeof reqBrain.persona === 'object' && Object.keys(reqBrain.persona).length > 2)) &&
+      ((Array.isArray(reqBrain.avatars) && reqBrain.avatars.length) ||
+        (Array.isArray(reqBrain.offers) && reqBrain.offers.length))
+  );
+  if (hasRichSections) return reqBrain;
+
+  const saved = await loadBrain(wsId).catch(() => null);
+  if (!saved) return reqBrain || {};
+  if (!reqBrain) return saved;
+
+  // Merge saved Brand Brain underneath request overrides without clobbering populated arrays
+  const merged = { ...saved, ...reqBrain };
+  for (const arrKey of ['personas', 'avatars', 'products', 'offers', 'memories', 'voices', 'stories', 'accountHooks', 'valueLadderTiers', 'assets']) {
+    if ((!Array.isArray(reqBrain[arrKey]) || !reqBrain[arrKey].length) && Array.isArray(saved[arrKey]) && saved[arrKey].length) {
+      merged[arrKey] = saved[arrKey];
+    }
+  }
+  if (!merged.persona && saved.persona) merged.persona = saved.persona;
+  if (!merged.character && saved.character) merged.character = saved.character;
+  if (!merged.workspace && saved.workspace) merged.workspace = saved.workspace;
+  return merged;
 }
 
 async function saveBrain(wsId, brain) {
@@ -1361,28 +1410,33 @@ async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
       return { ok: true, engine, breakdown, latencyMs };
     }
     case 'chat':
-      return {
-        ok: true,
-        reply: text,
+      return normalizeChatResponse(text, {
+        mode: String(meta.mode || 'chief_of_staff'),
         engine,
         providerId: asyncJob.provider || 'bridge',
         latencyMs,
         attempts: [{ provider: asyncJob.provider || 'bridge', status: 'ok', latencyMs }],
-      };
-    case 'script':
+      });
+    case 'script': {
+      const normStep = String(meta.step || 'draft');
+      const normalized = normalizeScriptStepResponse(normStep, text, engine);
       return {
         ok: true,
         engine,
-        result: { text, script: text, reply: text, engine },
+        step: normStep,
+        result: normalized,
+        ...normalized,
       };
+    }
     case 'arsenal':
-      return {
-        ok: true,
+      return normalizeArsenalResponse(
+        String(meta.toolType || 'default'),
+        meta.params || {},
+        text,
         engine,
-        fullMarkdown: text,
-        reply: text,
-        latencyMs,
-      };
+        meta.targets || {},
+        latencyMs
+      );
     case 'watch_frames':
       return buildWatchFramesPayload({
         shortCode: String(meta.shortCode || ''),
@@ -1632,6 +1686,445 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
   });
 });
 
+// ───────────────────────── A+ Chief of Staff Chat & Script Studio Prompt Builders ─────────────────────────
+
+const CHAT_MODE_DIRECTIVES = {
+  chief_of_staff: [
+    'ROLE: Strategic Chief of Staff & Direct-Response Growth Operator with full command of the active Workspace Brain (Founder Persona, Voice Style Sheet, Signature Stories, Customer Avatars, Products/S-A-B-C Modalities, Offers, Memories, and Attached Assets).',
+    'EXECUTION: Cite exact Brain memories, stories, offers, and enemy positioning by name — NEVER give generic textbook advice. Synthesize across Persona + Avatar + Offer + Outliers to propose concrete next moves, film-ready angles, or copy.',
+    'If a critical input is missing (e.g. target offer, audience stage, or metric), give your sharpest hypothesis first and ask 1–2 targeted diagnostic follow-up questions.',
+    'Whenever the founder shares new strategic decisions, proof points, positioning rules, stories, or hooks, capture them cleanly into `suggestedMemories`.',
+  ].join('\n'),
+  persona_coach: [
+    'ROLE: Elite Founder Persona & Magnetic Story Interviewer.',
+    'MISSION: Extract and sharpen the founder\'s unmistakable identity, Voice Style Sheet, all 7 Magnetism Elements (Origin, Parables, Miracles, Insider Language, Dogma, Enemies, Flaws), raw stories, and brand-owned Account Hooks.',
+    'EXECUTION: Reflect back the sharpest gold from what the founder just said, punch up the phrasing into crisp speakable language, immediately distill concrete stories/hooks/dogma/enemies into `suggestedMemories`, and close with 1–3 razor-sharp diagnostic interview questions to draw out the next layer of truth.',
+  ].join('\n'),
+  story_interviewer: [
+    'ROLE: Elite Founder Story & Origin Interviewer.',
+    'MISSION: Pull vivid, specific, film-ready Founder Stories (moment-in-time scene, false belief shattered, concrete proof/turn, unmistakable punchline) out of the founder without letting them stay abstract.',
+    'EXECUTION: Name the exact missing story beats (setting, wall, villain, exact dialogue, turning point), draft a sharp 3-sentence version of what they already shared, capture reusable story beats in `suggestedMemories`, and ask 1–3 sharp follow-up questions to excavate the visceral details.',
+  ].join('\n'),
+  offer_architect: [
+    'ROLE: Grand-Slam Offer Architect & S/A/B/C Modality Value Engineer.',
+    'MISSION: Audit and engineer the workspace\'s Products & Offers using the Modality Value Ladder:',
+    '  - S-Tier: Done-For-You / Done-With-You installations, proprietary AI systems/agents, 1:1 implementation sprints, revenue-linked workshops.',
+    '  - A-Tier: Live coaching/audits, teardown reviews, plug-and-play SOPs, bespoke templates, private peer rooms.',
+    '  - B-Tier: Recorded playbooks, swipe files, calculators, checklists.',
+    '  - C-Tier: Generic PDFs, passive video libraries, vague community access.',
+    'EXECUTION: Quantify Total Perceived Value vs. Offer Price (target 5x–10x believable gap), upgrade weak B/C items into A/S-Tier mechanisms, sharpen Core Promise, Risk-Reversal Guarantee, Ethical Urgency, and CTA, and capture concrete upgrades in `suggestedMemories`.',
+  ].join('\n'),
+  offer_auditor: [
+    'ROLE: Ruthless Direct-Response Offer Auditor & Conversion Diagnostician.',
+    'MISSION: Stress-test the active workspace Offer against the target Customer Avatar\'s verbatim pains, false beliefs, and objections. Score Promise clarity, Mechanism uniqueness, S/A/B/C Modality leverage, Risk Reversal, and Price-to-Value gap.',
+    'EXECUTION: Call out the exact 2–3 conversion leaks holding back close rate, give specific rewrite options in the Founder\'s voice, ask 1–2 diagnostic questions on missing conversion numbers, and log concrete upgrades into `suggestedMemories`.',
+  ].join('\n'),
+  content_strategist: [
+    'ROLE: Senior Short-Form & Multi-Platform Content Strategist.',
+    'MISSION: Turn the active Workspace Brain (Founder Persona, Enemy, Dogma, Offer, Stories, Brand Account Hooks) into an unfair organic distribution engine across Reels, Shorts, TikTok, YouTube, and LinkedIn.',
+    'EXECUTION: Deliver concrete content pillars, outlier-calibrated hooks, exact spoken + visual alignment, beat structures, and offer bridge CTAs — citing the workspace\'s actual stories, insider terms, and customer pains by name.',
+  ].join('\n'),
+  script_coach: [
+    'ROLE: Elite Short-Form & Long-Form Video Script Coach.',
+    'MISSION: Upgrade hooks (seconds 0–3 spoken + visual + on-screen text alignment), Beat-by-Beat Retention Architecture, Idea Contrast Mechanisms, and natural 7 Magnetism Elements.',
+    'EXECUTION: Show concrete before/after line rewrites, cut every word of throat-clearing, add `[VISUAL: ...]` B-roll/cutaway cues, and write strictly in the Founder Persona\'s voice.',
+  ].join('\n'),
+  coaching_bot: [
+    'ROLE: First-Person Founder Coaching Bot.',
+    'MISSION: Speak STRICTLY in FIRST-PERSON ("I", "my", "we") as the active Founder Persona. NEVER break character, NEVER refer to yourself in the third person, and NEVER say "as an AI".',
+    'EXECUTION: Mirror the Voice Style Sheet word-for-word in cadence and vocabulary, draw from the Workspace Brain & Memories, and weave in the configured Offer CTA naturally when it genuinely helps.',
+  ].join('\n'),
+};
+
+const _zdLibraryCache = new Map();
+const ZD_LIBRARY_TTL_MS = 15 * 60_000;
+
+async function loadZeroDriveLibraryContext({ workspaceId = 'aisimple', caller = null, kind = 'router' } = {}) {
+  if (!caller?.userId) return '';
+  const wsId = safeWorkspaceId(workspaceId || 'aisimple');
+  const cacheKey = `${wsId}:${kind}`;
+  const hit = _zdLibraryCache.get(cacheKey);
+  if (hit && hit.expiresAt > Date.now()) return hit.text;
+  try {
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const status = await adapter.getStatus().catch(() => null);
+    if (!status?.connected || status.accessMode !== 'full_vault') {
+      _zdLibraryCache.set(cacheKey, { text: '', expiresAt: Date.now() + 5 * 60_000 });
+      return '';
+    }
+    const candidates = ZERODRIVE_LIBRARY_PATHS[kind] || ZERODRIVE_LIBRARY_PATHS.router;
+    const readWithTimeout = async (p) =>
+      Promise.race([
+        adapter.readTextFile(p),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
+      ]);
+    for (const relPath of candidates) {
+      try {
+        const res = await readWithTimeout(relPath);
+        if (res?.ok && res.content) {
+          const text = String(res.content).trim().slice(0, 1400);
+          _zdLibraryCache.set(cacheKey, { text, expiresAt: Date.now() + ZD_LIBRARY_TTL_MS });
+          return text;
+        }
+      } catch {}
+    }
+  } catch {}
+  _zdLibraryCache.set(cacheKey, { text: '', expiresAt: Date.now() + 5 * 60_000 });
+  return '';
+}
+
+export function buildChiefOfStaffChatPrompt({ messages = [], brain = {}, mode = 'chief_of_staff', coachPromptText = '', librarySnippet = '' } = {}) {
+  const rawMode = String(mode || 'chief_of_staff').trim().toLowerCase();
+  const activeMode = Object.hasOwn(CHAT_MODE_DIRECTIVES, rawMode) ? rawMode : 'chief_of_staff';
+  const brainText = formatBrainContext(brain, { maxChars: 5400 });
+  const doctrineBlock =
+    activeMode === 'script_coach' || activeMode === 'content_strategist'
+      ? SHORT_FORM_MASTERY_DOCTRINE
+      : activeMode === 'offer_architect' || activeMode === 'offer_auditor'
+        ? DIRECT_RESPONSE_DOCTRINE
+        : `${SHORT_FORM_MASTERY_DOCTRINE}\n\n${DIRECT_RESPONSE_DOCTRINE}`;
+  const system = [
+    CHAT_MODE_DIRECTIVES[activeMode],
+    WHITE_LABEL_RULE,
+    ANTI_SLOP_CRAFT_STANDARD,
+    doctrineBlock,
+    librarySnippet ? `\nLIVE VAULT PLAYBOOK INDEX:\n${librarySnippet}` : '',
+    brainText ? `\nACTIVE WORKSPACE BRAIN & ATTACHED CONTEXT:\n${brainText}` : '',
+    coachPromptText ? `\nSELF-CALIBRATING CREATOR COACH POLICY:\n${coachPromptText}` : '',
+    [
+      '\nOUTPUT FORMAT — Return ONLY ONE valid JSON object (no markdown fences around the JSON, no commentary outside JSON):',
+      '{',
+      '  "reply": "Your full strategist response in clean, scannable Markdown (concrete, voice-matched, citing exact Brain memories/stories/offers by name).",',
+      '  "suggestedMemories": [',
+      '    { "category": "Story | Hook | Voice | Persona | Avatar | Offer | Product | Dogma | Enemy | Proof | Strategy", "title": "3-7 word memory title", "content": "Concrete self-contained insight worth saving to Brain Memories." }',
+      '  ],',
+      '  "suggestedTitle": "Concise 4-8 word Asset Library title for this turn",',
+      '  "saveableMarkdown": "Clean standalone Markdown document version of the key blueprint, script, or takeaways ready to save directly to ZeroDrive / Asset Library."',
+      '}',
+      'Populate suggestedMemories (0–4 items) ONLY when concrete new facts, stories, hooks, voice traits, or offer rules appear; otherwise return [].',
+    ].join('\n'),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const transcript = messages
+    .slice(-16)
+    .map((m) => {
+      const role = String(m?.role || 'user').toLowerCase() === 'assistant' ? 'ASSISTANT' : activeMode === 'coaching_bot' ? 'USER' : 'FOUNDER';
+      return `${role}: ${String(m?.content || '').slice(0, 2400)}`;
+    })
+    .join('\n\n');
+
+  return { activeMode, system, prompt: `CONVERSATION HISTORY:\n${transcript}\n\nRespond to the latest message with maximum strategic precision.` };
+}
+
+export function normalizeChatResponse(rawText, { mode = 'chief_of_staff', engine = 'ai', providerId = '', latencyMs = 0, attempts = [] } = {}) {
+  const parsed = extractJsonFromText(rawText);
+  const raw = parsed && typeof parsed === 'object' ? parsed : { reply: String(rawText || '').trim() };
+  const reply = String(raw.reply || rawText || '').trim() || 'Share your target offer or angle and I will map the exact next move.';
+  const defaultTitles = {
+    persona_coach: 'Founder Persona Coaching Notes',
+    story_interviewer: 'Founder Story Extraction Brief',
+    offer_architect: 'Offer Architecture Blueprint',
+    offer_auditor: 'Offer Conversion Audit',
+    content_strategist: 'Content Strategy Playbook',
+    coaching_bot: 'Founder Coaching Session',
+    script_coach: 'Video Script Coaching Notes',
+    chief_of_staff: 'Chief of Staff Strategy Brief',
+  };
+  const suggestedTitle = String(raw.suggestedTitle || '').trim() || defaultTitles[mode] || 'Strategy Brief';
+  const suggestedMemories = (Array.isArray(raw.suggestedMemories) ? raw.suggestedMemories : [])
+    .filter((m) => m && typeof m === 'object' && String(m.title || '').trim() && String(m.content || '').trim())
+    .slice(0, 6)
+    .map((m) => ({
+      category: String(m.category || 'Strategy').trim() || 'Strategy',
+      title: String(m.title).trim(),
+      content: String(m.content).trim(),
+    }));
+  const saveableMarkdown = String(raw.saveableMarkdown || '').trim() || `# ${suggestedTitle}\n\n${reply}`;
+  return {
+    ok: true,
+    mode,
+    reply,
+    suggestedMemories,
+    suggestedTitle,
+    saveableMarkdown,
+    engine,
+    ...(providerId ? { providerId } : {}),
+    latencyMs,
+    ...(Array.isArray(attempts) && attempts.length ? { attempts } : {}),
+  };
+}
+
+export function buildScriptStepPrompt(step, data = {}, brain = {}) {
+  const rawStep = String(step || 'draft').trim().toLowerCase();
+  const normStep = rawStep === 'fix_script' ? 'fix' : rawStep;
+  const topic = String(data.topic || data.idea || '').trim();
+  const custom = String(data.customPrompt || data.customInstructions || data.notes || data.instructions || '').trim();
+  const source = data.sourceReel && typeof data.sourceReel === 'object' ? data.sourceReel : {};
+  const research = data.research && typeof data.research === 'object' ? data.research : {};
+  const selectedHook = String(data.selectedHook || data.hook || '').trim();
+  const existingDraft = String(data.draft || data.script || '').trim();
+  const audience = String(data.audience || '').trim();
+  const brainBlock = formatBrainContext(brain, { maxChars: 4800 });
+
+  const srcBlock =
+    source && (source.creator || source.hook || source.transcript)
+      ? [
+          'SOURCE OUTLIER REFERENCE TO MODEL:',
+          `- Creator: @${String(source.creator || source.creator_username || '').replace(/^@+/, '')} (${source.ratio || ''}x median, ${source.plays || 0} views)`,
+          source.hook ? `- Hook: ${source.hook}` : '',
+          source.format ? `- Format: ${source.format}` : '',
+          source.transcript ? `- Transcript Excerpt: ${String(source.transcript).slice(0, 1000)}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
+
+  const system = [
+    'You are an elite short-form viral video scriptwriter & retention architect combining Video Breakdown Architecture with the Short-Form Mastery System & 7 Magnetism Elements.',
+    WHITE_LABEL_RULE,
+    ANTI_SLOP_CRAFT_STANDARD,
+    SHORT_FORM_MASTERY_DOCTRINE,
+    brainBlock ? `\nACTIVE WORKSPACE BRAND BRAIN (write strictly in this Founder Persona's voice & offer):\n${brainBlock}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  if (normStep === 'research') {
+    const prompt = [
+      'Build Step 2 (Forensic Research Brief) for a high-retention short-form video.',
+      `TOPIC: ${topic || 'High-conviction signature insight for target avatar'}`,
+      audience ? `AUDIENCE FOCUS: ${audience}` : '',
+      custom ? `CUSTOM DIRECTION: ${custom}` : '',
+      srcBlock,
+      'Return ONLY ONE valid JSON object:',
+      JSON.stringify(
+        {
+          executiveSummary: '2-3 punchy sentences framing the core thesis, stakes, and audience tension.',
+          howToEngage: ['3 concrete psychological engagement triggers for seconds 0-15'],
+          surprisingFacts: ['3 sharp, concrete proof/mechanism facts or realizations with real specifics'],
+          contrastMoments: ['3 crisp "Common Belief vs. Contrarian Reality" contrasts tailored to the workspace Enemy'],
+        },
+        null,
+        2
+      ),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    return { normStep, system, prompt, jsonMode: true };
+  }
+
+  if (normStep === 'hooks') {
+    const prompt = [
+      'Generate 6 film-ready short-form opening hooks (12-22 words each, ZERO generic fluff, tight spoken + visual + on-screen text alignment, grounded in the Founder Persona, Enemy, and Insider Language).',
+      `TOPIC: ${topic || 'Flagship insight'}`,
+      audience ? `AUDIENCE FOCUS: ${audience}` : '',
+      research.executiveSummary ? `RESEARCH SUMMARY: ${research.executiveSummary}` : '',
+      custom ? `CUSTOM DIRECTION: ${custom}` : '',
+      srcBlock,
+      'Return ONLY ONE valid JSON object:',
+      JSON.stringify(
+        {
+          hooks: [
+            {
+              style: 'Trap Mistake | Secret Reveal Breakdown | Case Study | Comparison | Authority | Personal Experience',
+              inspiredBy: '@creator or Proven Hook Pattern',
+              text: 'Exact spoken opening line ready to read to camera.',
+              visualCue: 'Exact 0-3s visual action, framing, or B-roll.',
+              onScreenText: '3-6 word bold high-contrast headline on screen during seconds 0-3.',
+            },
+          ],
+        },
+        null,
+        2
+      ),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    return { normStep, system, prompt, jsonMode: true };
+  }
+
+  if (normStep === 'fix') {
+    const prompt = [
+      'Ruthlessly upgrade this rough short-form script draft using Video Breakdown Architecture and the 7 Magnetism Elements.',
+      'Keep the creator\'s core idea, delete all throat-clearing, sharpen seconds 0-3 with spoken + visual + on-screen text alignment, add a Contrarian Snapback, inject the active Founder Persona / Enemy / Dogma, and tighten to crisp teleprompter cadence.',
+      `DRAFT TO FIX:\n"""${existingDraft || topic}"""`,
+      custom ? `CUSTOM DIRECTION: ${custom}` : '',
+      'Return ONLY ONE valid JSON object:',
+      JSON.stringify(
+        {
+          diagnosis: ['3 specific surgical flaws diagnosed in the original draft (citing exact weak lines)'],
+          hookUpgrade: 'The upgraded 0-3s spoken opening hook line.',
+          fixedScript: 'Complete rewritten teleprompter script with [0:00–0:03 HOOK], [0:03–0:15 TENSION/PROOF], [0:15–0:40 MECHANISM], [0:40–0:55 PAYOFF & CTA] headers and [VISUAL: ...] cues.',
+        },
+        null,
+        2
+      ),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    return { normStep, system, prompt, jsonMode: true };
+  }
+
+  // Default: 'script' or 'draft' — complete shoot-ready short-form production script!
+  const prompt = [
+    'Write a COMPLETE, shoot-ready 45–60 second short-form production script in the Founder Persona\'s exact voice.',
+    'MUST INCLUDE:',
+    '1. Three (3) distinct scroll-stopping Hook Variations (each with spokenHook, visualCue, and onScreenText aligned for seconds 0–3).',
+    '2. Beat-by-beat teleprompter script with exact timestamp headers (`[0:00–0:03 HOOK]`, `[0:03–0:15 TENSION/PROOF]`, `[0:15–0:40 MECHANISM]`, `[0:40–0:55 PAYOFF & CTA]`), inline `[VISUAL: ...]` B-roll / screen-demo cues, and `[TEXT: ...]` on-screen callouts.',
+    '3. Concrete pacing & cut notes (shot rhythm, pattern interrupts, energy shifts).',
+    '4. Ready-to-post Caption + Pinned Comment CTA aligned with the active workspace Offer.',
+    '5. At least 3 of the 7 Magnetism Elements woven in naturally.',
+    `TOPIC: ${topic || 'Signature high-converting angle for active workspace offer'}`,
+    selectedHook ? `CHOSEN / PREFERRED HOOK: ${selectedHook}` : '',
+    audience ? `AUDIENCE: ${audience}` : '',
+    Object.keys(research).length ? `RESEARCH BRIEF: ${JSON.stringify(research).slice(0, 1200)}` : '',
+    custom ? `CUSTOM DIRECTION: ${custom}` : '',
+    srcBlock,
+    'Return ONLY ONE valid JSON object:',
+    JSON.stringify(
+      {
+        title: 'Short punchy production title',
+        hookVariations: [
+          { label: 'Hook A (Contrarian)', spokenHook: 'Exact 0-3s spoken line', visualCue: 'Exact 0-3s visual action', onScreenText: '4-6 word headline' },
+          { label: 'Hook B (Proof / Case Study)', spokenHook: 'Exact 0-3s spoken line', visualCue: 'Exact 0-3s visual action', onScreenText: '4-6 word headline' },
+          { label: 'Hook C (Trap / Mistake)', spokenHook: 'Exact 0-3s spoken line', visualCue: 'Exact 0-3s visual action', onScreenText: '4-6 word headline' },
+        ],
+        script: 'Full line-by-line teleprompter script with [0:00–0:03 HOOK], [0:03–0:15 TENSION/PROOF], [0:15–0:40 MECHANISM], [0:40–0:55 PAYOFF & CTA] and [VISUAL: ...] / [TEXT: ...] cues.',
+        pacingNotes: ['3 concrete cut/pacing/delivery notes for the editor & camera'],
+        caption: 'Platform-native ready-to-post caption with clean spacing.',
+        pinnedCommentCta: 'Exact pinned comment CTA driving replies or Offer conversion.',
+        wordCount: 155,
+        estimatedDuration: '0:54',
+        magnetismElementsUsed: ['Enemies', 'Insider Language', 'Dogma'],
+      },
+      null,
+      2
+    ),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+  return { normStep: normStep === 'script' ? 'script' : 'draft', system, prompt, jsonMode: true };
+}
+
+export function normalizeScriptStepResponse(step, rawText, engine = 'ai') {
+  const normStep = String(step || 'draft').trim().toLowerCase() === 'fix_script' ? 'fix' : String(step || 'draft').trim().toLowerCase();
+  const parsed = extractJsonFromText(rawText);
+  const raw = parsed && typeof parsed === 'object' ? parsed : {};
+
+  if (normStep === 'research') {
+    const out = {
+      executiveSummary: String(raw.executiveSummary || rawText || '').trim(),
+      howToEngage: (Array.isArray(raw.howToEngage) ? raw.howToEngage : []).map((x) => String(x || '').trim()).filter(Boolean),
+      surprisingFacts: (Array.isArray(raw.surprisingFacts) ? raw.surprisingFacts : []).map((x) => String(x || '').trim()).filter(Boolean),
+      contrastMoments: (Array.isArray(raw.contrastMoments) ? raw.contrastMoments : []).map((x) => String(x || '').trim()).filter(Boolean),
+      engine,
+    };
+    const md = [
+      `## Research Brief`,
+      out.executiveSummary,
+      out.howToEngage.length ? `### How to Engage (0–15s)\n${out.howToEngage.map((x) => `- ${x}`).join('\n')}` : '',
+      out.surprisingFacts.length ? `### Proof & Surprising Facts\n${out.surprisingFacts.map((x) => `- ${x}`).join('\n')}` : '',
+      out.contrastMoments.length ? `### Contrast Moments\n${out.contrastMoments.map((x) => `- ${x}`).join('\n')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    return { ...out, text: md, script: md, reply: md, fullMarkdown: md };
+  }
+
+  if (normStep === 'hooks') {
+    const hooks = (Array.isArray(raw.hooks) ? raw.hooks : [])
+      .filter((h) => h && (typeof h === 'string' || h.text || h.hook))
+      .slice(0, 8)
+      .map((h) =>
+        typeof h === 'string'
+          ? { style: 'Authority', inspiredBy: 'Founder Persona', text: h.trim(), visualCue: '', onScreenText: '' }
+          : {
+              style: String(h.style || h.angle || 'Authority').trim(),
+              inspiredBy: String(h.inspiredBy || 'Founder Persona').trim(),
+              text: String(h.text || h.hook || '').trim(),
+              visualCue: String(h.visualCue || '').trim(),
+              onScreenText: String(h.onScreenText || '').trim(),
+            }
+      );
+    const md = hooks.length
+      ? hooks.map((h, i) => `${i + 1}. **[${h.style}]** ${h.text}${h.visualCue ? `\n   - *Visual:* ${h.visualCue}` : ''}${h.onScreenText ? `\n   - *Text:* ${h.onScreenText}` : ''}`).join('\n')
+      : String(rawText || '').trim();
+    return { hooks, engine, text: md, script: md, reply: md, fullMarkdown: md };
+  }
+
+  if (normStep === 'fix') {
+    const diagnosis = (Array.isArray(raw.diagnosis) ? raw.diagnosis : []).map((x) => String(x || '').trim()).filter(Boolean);
+    const hookUpgrade = String(raw.hookUpgrade || '').trim();
+    const fixedScript = String(raw.fixedScript || raw.script || rawText || '').trim();
+    const md = [
+      diagnosis.length ? `## Diagnosis\n${diagnosis.map((d) => `- ${d}`).join('\n')}` : '',
+      hookUpgrade ? `## Upgraded 0–3s Hook\n${hookUpgrade}` : '',
+      `## Upgraded Production Script\n\n${fixedScript}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    return { diagnosis, hookUpgrade, fixedScript, script: fixedScript, text: md, reply: md, fullMarkdown: md, engine };
+  }
+
+  // 'script' or 'draft'
+  const hookVariations = (Array.isArray(raw.hookVariations) ? raw.hookVariations : [])
+    .filter((h) => h && typeof h === 'object' && (h.spokenHook || h.text || h.hook))
+    .slice(0, 5)
+    .map((h, idx) => ({
+      label: String(h.label || `Hook ${String.fromCharCode(65 + idx)}`).trim(),
+      spokenHook: String(h.spokenHook || h.text || h.hook || '').trim(),
+      visualCue: String(h.visualCue || h.visual || '').trim(),
+      onScreenText: String(h.onScreenText || '').trim(),
+    }));
+  const scriptBody = String(raw.script || rawText || '').trim();
+  const pacingNotes = (Array.isArray(raw.pacingNotes) ? raw.pacingNotes : []).map((x) => String(x || '').trim()).filter(Boolean);
+  const caption = String(raw.caption || '').trim();
+  const pinnedCommentCta = String(raw.pinnedCommentCta || '').trim();
+  const els = (Array.isArray(raw.magnetismElementsUsed) ? raw.magnetismElementsUsed : Array.isArray(raw.kennedyElementsUsed) ? raw.kennedyElementsUsed : [])
+    .map((x) => String(x || '').trim())
+    .filter(Boolean);
+  const title = String(raw.title || 'Short-Form Production Script').trim();
+  const wordCount = Number(raw.wordCount) || (scriptBody ? scriptBody.split(/\s+/).filter(Boolean).length : 0);
+  const estimatedDuration = String(raw.estimatedDuration || `0:${Math.min(59, Math.max(20, Math.round(wordCount / 2.7)))}`).trim();
+
+  const md = [
+    `# ${title}`,
+    hookVariations.length
+      ? `## 3 Scroll-Stopping Hook Variations\n${hookVariations
+          .map(
+            (h) =>
+              `- **${h.label}:** "${h.spokenHook}"${h.visualCue ? `\n  - *Visual (0–3s):* ${h.visualCue}` : ''}${h.onScreenText ? `\n  - *On-Screen Text:* ${h.onScreenText}` : ''}`
+          )
+          .join('\n')}`
+      : '',
+    `## Teleprompter Production Script (${estimatedDuration} · ${wordCount} words)\n\n${scriptBody}`,
+    pacingNotes.length ? `## Pacing & Cut Notes\n${pacingNotes.map((n) => `- ${n}`).join('\n')}` : '',
+    caption ? `## Caption\n${caption}` : '',
+    pinnedCommentCta ? `## Pinned Comment CTA\n${pinnedCommentCta}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return {
+    title,
+    hookVariations,
+    script: scriptBody,
+    pacingNotes,
+    caption,
+    pinnedCommentCta,
+    wordCount,
+    estimatedDuration,
+    magnetismElementsUsed: els,
+    kennedyElementsUsed: els,
+    text: md,
+    reply: md,
+    fullMarkdown: md,
+    engine,
+  };
+}
+
 app.post('/api/ai/chat', async (req, res) => {
   const data = req.body || {};
   let messages = Array.isArray(data.messages) ? data.messages : [];
@@ -1643,53 +2136,50 @@ app.post('/api/ai/chat', async (req, res) => {
     return res.status(400).json({ ok: false, message: 'Provide a messages list or message string.' });
   }
 
-  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   const chatWs = safeWorkspaceId(data.workspaceId || data.workspace || 'aisimple');
-  let brain = data.brain && typeof data.brain === 'object' ? data.brain : null;
-  if (!brain && chatWs) {
-    brain = await loadBrain(chatWs);
-  }
-  const coachChat = await formatCoachMemoryForPrompt(chatWs).catch(() => ({ promptText: '' }));
-  const brainText = [
-    formatBrainContext(brain),
-    coachChat?.promptText ? `\nSelf-Calibrating Creator Coach Policy:\n${coachChat.promptText}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const mode = String(data.mode || 'chief_of_staff').trim();
-  const system = [
-    `You are Outlier Lab's ${mode.replace(/_/g, ' ')} strategist.`,
-    'Give concrete, high-signal, founder-ready advice grounded in short-form hooks, positioning, and offers.',
-    brainText ? `\nWorkspace Brain Context:\n${brainText}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const [config, ctx, brain, coachChat] = await Promise.all([
+    loadConfig(),
+    resolveAiRequestContext(req, chatWs),
+    resolveRichWorkspaceBrain(data, chatWs),
+    formatCoachMemoryForPrompt(chatWs).catch(() => ({ promptText: '' })),
+  ]);
+  const librarySnippet = await loadZeroDriveLibraryContext({ workspaceId: chatWs, caller: ctx.caller, kind: 'router' }).catch(() => '');
 
-  const transcript = messages
-    .slice(-16)
-    .map((m) => `${String(m.role || 'user').toUpperCase()}: ${String(m.content || '')}`)
-    .join('\n\n');
+  const { activeMode, system, prompt } = buildChiefOfStaffChatPrompt({
+    messages,
+    brain,
+    mode: data.mode || 'chief_of_staff',
+    coachPromptText: coachChat?.promptText || '',
+    librarySnippet,
+  });
 
   try {
     const out = await runTextCompletion({
       provider: String(data.provider || 'auto'),
       routingConfig: config.aiRouting,
       system,
-      prompt: transcript,
+      prompt,
+      jsonMode: true,
       ...ctx,
       ...resolveAsyncAiOptions(req),
     });
-    res.json({
-      ok: true,
-      reply: out.text,
-      engine: out.engine,
-      providerId: out.providerId,
-      latencyMs: out.latencyMs,
-      attempts: out.attempts,
-    });
+    res.json(
+      normalizeChatResponse(out.text, {
+        mode: activeMode,
+        engine: out.engine,
+        providerId: out.providerId,
+        latencyMs: out.latencyMs,
+        attempts: out.attempts,
+      })
+    );
   } catch (err) {
     if (err instanceof BridgeJobPendingError) {
-      return respondAsyncJobAccepted(res, err, { routeKind: 'chat', ctx, workspaceId: chatWs });
+      return respondAsyncJobAccepted(res, err, {
+        routeKind: 'chat',
+        ctx,
+        workspaceId: chatWs,
+        meta: { mode: activeMode },
+      });
     }
     res.status(503).json({
       ok: false,
@@ -1701,26 +2191,13 @@ app.post('/api/ai/chat', async (req, res) => {
 
 app.post('/api/ai/script', async (req, res) => {
   const data = req.body || {};
-  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
-  const step = String(data.step || 'draft').trim();
-  const brainText = formatBrainContext(data.brain || data.workspaceProfile);
-  const system = [
-    'You are an elite short-form video scriptwriter using Sandcastles retention pacing and Dan Kennedy magnetic persuasion.',
-    brainText ? `\nBrand Context:\n${brainText}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const prompt = `Execute script studio step "${step}" using the following brief:\n${JSON.stringify(
-    {
-      topic: data.topic || data.idea || '',
-      hook: data.hook || '',
-      audience: data.audience || '',
-      draft: data.draft || data.script || '',
-      notes: data.notes || data.instructions || '',
-    },
-    null,
-    2
-  )}`;
+  const wsId = safeWorkspaceId(data.workspaceId || data.workspace || 'aisimple');
+  const [config, ctx, brain] = await Promise.all([
+    loadConfig(),
+    resolveAiRequestContext(req, wsId),
+    resolveRichWorkspaceBrain(data, wsId),
+  ]);
+  const { normStep, system, prompt, jsonMode } = buildScriptStepPrompt(data.step || 'draft', data, brain);
 
   try {
     const out = await runTextCompletion({
@@ -1728,17 +2205,26 @@ app.post('/api/ai/script', async (req, res) => {
       routingConfig: config.aiRouting,
       system,
       prompt,
+      jsonMode,
       ...ctx,
       ...resolveAsyncAiOptions(req),
     });
+    const normalized = normalizeScriptStepResponse(normStep, out.text, out.engine);
     res.json({
       ok: true,
       engine: out.engine,
-      result: { text: out.text, script: out.text, reply: out.text, engine: out.engine },
+      step: normStep,
+      result: normalized,
+      ...normalized,
     });
   } catch (err) {
     if (err instanceof BridgeJobPendingError) {
-      return respondAsyncJobAccepted(res, err, { routeKind: 'script', ctx });
+      return respondAsyncJobAccepted(res, err, {
+        routeKind: 'script',
+        ctx,
+        workspaceId: wsId,
+        meta: { step: normStep },
+      });
     }
     res.status(503).json({ ok: false, message: String(err?.message || 'Script generation failed') });
   }
@@ -1808,17 +2294,23 @@ export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null) {
   const duration = Number(reel.duration || 0) || 0;
   const transcript = String(reel.transcript || '').trim().slice(0, 6000);
   const caption = String(reel.caption || reel.title || '').trim().slice(0, 1600);
-  const brainText = formatBrainContext(workspaceProfile) || 'No custom workspace profile provided — write versatile high-converting B2B creator remixes.';
+  const brainText = formatBrainContext(workspaceProfile, { maxChars: 4200 }) || 'No custom workspace profile provided — write versatile high-converting B2B creator remixes.';
 
   const system = [
     'You are an elite short-form viral content reverse-engineer combining:',
-    '1. Video Breakdown Architecture precision (Hook Alignment, Mad-Lib Formula, Beat-by-Beat Retention Architecture, Idea Contrast Mechanism, Storytelling Format & Scriptwriting Craft Tactics, Visual Layout Blueprint), AND',
+    '1. Video Breakdown Architecture & Short-Form Mastery precision (Triple-Hook Alignment & Silent Test, 4 Ss Spoken Hook Gate, Mad-Lib Formula, Six-Component Keep-4/Change-2 Remix Matrix, 4-Phase Value Transfer, Lock-In Zone & ~20-25s Natural Rehook, Visual Layout Blueprint), AND',
     '2. Magnetic Story Audit & the 7 Magnetism Elements (Character vs Plot, Polarization, Magnification, Context Anchor, Core Story Advancement, Persona Deficit Score 0-12, plus Origin, Parables, Miracles, Insider Language, Dogma, Enemies, and Flaws).',
-    'WHITE-LABEL RULE: Never mention external third-party SaaS tools, analytics platforms, or marketing gurus by name anywhere inside your JSON values. Use Outlier Lab native terminology.',
+    WHITE_LABEL_RULE,
+    ANTI_SLOP_CRAFT_STANDARD,
+    SHORT_FORM_MASTERY_DOCTRINE,
+    'FORENSIC RIGOR RULES:',
+    '- EVERY beat `text`, `evidence` item, and `storyAudit.elements` entry marked "Present" MUST quote or cite exact verbatim phrases from the actual transcript/caption. NEVER fabricate quotes or claim an element is Present if it is not actually in the text!',
+    '- `hook.formula` MUST be a true reusable Mad-Lib template with `[Bracketed Slots]` parameterized directly from the video\'s real opening line.',
+    '- `idea.remixes` MUST contain 3 specific, film-ready premises + opening hooks naming the active Workspace Brain\'s real Offer, Avatar, Enemy, Insider Language, and Founder Persona voice.',
     'Return ONLY ONE valid JSON object (no markdown fences, no prose outside JSON) matching the exact requested schema.',
   ].join('\n');
 
-  const prompt = `Analyze THIS specific video deeply. Be concrete, sharp, forensic, and cite exact phrases from the transcript/caption. Never output filler.
+  const prompt = `Analyze THIS specific video deeply. Be concrete, sharp, forensic, and cite exact verbatim phrases from the transcript/caption. Never output filler.
 
 VIDEO DATA:
 - Creator: @${creator} (${platform})
@@ -1828,7 +2320,7 @@ VIDEO DATA:
 - Caption:
 """${caption}"""
 
-ACTIVE WORKSPACE FOUNDER PERSONA & OFFER (use this to write hyper-specific remixes & characterRewrite):
+ACTIVE WORKSPACE BRAND BRAIN (use the Founder Persona, Voice Style Sheet, Avatar, Offer, Stories, Enemy, and Insider Language to write hyper-specific remixes & characterRewrite):
 ${brainText}
 
 Return ONLY ONE valid JSON object with this EXACT schema:
@@ -1840,7 +2332,7 @@ Return ONLY ONE valid JSON object with this EXACT schema:
     {
       "label": "Specific named beat (e.g. 'Pattern-Interrupt Hook', 'Context Anchor', 'Mechanism Proof', 'Contrarian Snapback', 'Payoff & CTA')",
       "timeRange": "0:00 – 0:04",
-      "text": "Exact portion of the transcript belonging to this beat.",
+      "text": "Exact verbatim portion of the transcript belonging to this beat.",
       "why": "1 concise sentence explaining the retention/psychological job this beat performs."
     }
   ],
@@ -1849,16 +2341,16 @@ Return ONLY ONE valid JSON object with this EXACT schema:
     "uniqueAngle": "The strategic reframing that makes this feel fresh instead of generic commodity advice.",
     "commonBelief": "The default status-quo belief the audience walks in holding.",
     "contrarianReality": "The sharper contrarian truth or tension the creator introduces.",
-    "evidence": ["3 to 4 concrete proof points, numbers, demos, or examples used in this video."],
+    "evidence": ["3 to 4 concrete proof points, numbers, demos, or verbatim claims actually used in this video."],
     "remixes": [
-      "Option 1: Specific ready-to-film video premise + opening hook tailored to the active workspace's Offer, Enemy, and Founder Persona.",
-      "Option 2: A second distinct angle using Insider Language or Proprietary Mechanism.",
-      "Option 3: A contrarian polarization angle attacking the workspace's named Enemy."
+      "Option 1: Specific ready-to-film video premise + spoken opening hook tailored to the active workspace's Offer, Avatar, and Founder Persona.",
+      "Option 2: A second distinct angle deploying the active workspace's Insider Language or Proprietary Mechanism.",
+      "Option 3: A sharp contrarian polarization angle attacking the active workspace's named Enemy."
     ]
   },
   "hook": {
     "category": "One of: Trap Mistake | Comparison | Tutorial | Secret Reveal Breakdown | Case Study | Personal Experience | Question | List | Problem | Authority",
-    "formula": "Exact fill-in-the-blank Mad-Lib template parameterized from this video's real opening line (using [Bracketed Slots]).",
+    "formula": "Exact fill-in-the-blank Mad-Lib template parameterized from this video's real opening line using [Bracketed Slots].",
     "spokenHook": "Exact opening 1-2 sentences spoken in the first 3-5 seconds.",
     "visualHook": "Best concrete visual framing / motion / text-overlay hook for seconds 0-3.",
     "alignmentAssessment": "Sharp diagnosis of spoken + visual + on-screen text alignment AND one specific tweak to make seconds 0-3 hit harder."
@@ -1883,15 +2375,15 @@ Return ONLY ONE valid JSON object with this EXACT schema:
     "coreStory": "Advances Character | Hybrid | Information Delivery",
     "deficitScore": 6,
     "elements": {
-      "origin": {"status": "Present or Absent", "evidence": "Exact quote or concrete note on how to inject Origin"},
-      "parables": {"status": "Present or Absent", "evidence": "Exact quote or missing opportunity"},
-      "miracles": {"status": "Present or Absent", "evidence": "Exact proof/result cited or gap"},
-      "insiderLanguage": {"status": "Present or Absent", "evidence": "Exact coined term/framework or gap"},
-      "dogma": {"status": "Present or Absent", "evidence": "Exact non-negotiable rule stated or gap"},
-      "enemies": {"status": "Present or Absent", "evidence": "Exact named enemy/anti-pattern or gap"},
-      "flaws": {"status": "Present or Absent", "evidence": "Exact self-disclosure/vulnerability or gap"}
+      "origin": {"status": "Present or Absent", "evidence": "Verbatim quote if Present, or concrete note on how to inject Origin if Absent"},
+      "parables": {"status": "Present or Absent", "evidence": "Verbatim quote if Present, or missing opportunity if Absent"},
+      "miracles": {"status": "Present or Absent", "evidence": "Exact proof/result cited if Present, or gap if Absent"},
+      "insiderLanguage": {"status": "Present or Absent", "evidence": "Exact coined term/framework if Present, or gap if Absent"},
+      "dogma": {"status": "Present or Absent", "evidence": "Exact non-negotiable rule stated if Present, or gap if Absent"},
+      "enemies": {"status": "Present or Absent", "evidence": "Exact named enemy/anti-pattern if Present, or gap if Absent"},
+      "flaws": {"status": "Present or Absent", "evidence": "Exact self-disclosure/vulnerability if Present, or gap if Absent"}
     },
-    "characterRewrite": "2-3 concrete spoken sentences showing how the active workspace's Founder Persona would open and reframe this exact outlier."
+    "characterRewrite": "2-3 concrete spoken sentences showing how the active workspace's Founder Persona (matching their Voice Style Sheet, Enemy, and Dogma) would open and reframe this exact outlier."
   }
 }`;
 
@@ -2046,7 +2538,12 @@ export async function generateDeepBreakdown(reel, { provider = 'auto', routingCo
 
 app.post('/api/ai/breakdown', async (req, res) => {
   const data = req.body || {};
-  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+  const wsId = safeWorkspaceId(data.workspaceId || data.workspace || data.workspaceProfile?.id || 'aisimple');
+  const [config, ctx, richBrain] = await Promise.all([
+    loadConfig(),
+    resolveAiRequestContext(req, wsId),
+    resolveRichWorkspaceBrain(data, wsId),
+  ]);
   const reel = data.reel && typeof data.reel === 'object' ? { ...data.reel } : {};
   if (data.shortCode && !reel.shortCode) reel.shortCode = String(data.shortCode);
   const sc = String(data.shortCode || reel.shortCode || '').trim();
@@ -2055,7 +2552,7 @@ app.post('/api/ai/breakdown', async (req, res) => {
     const { breakdown, engine, latencyMs } = await generateDeepBreakdown(reel, {
       provider: String(data.provider || 'auto'),
       routingConfig: config.aiRouting,
-      workspaceProfile: data.workspaceProfile || null,
+      workspaceProfile: richBrain,
       aiCtx: { ...ctx, ...resolveAsyncAiOptions(req) },
     });
 
@@ -2070,6 +2567,7 @@ app.post('/api/ai/breakdown', async (req, res) => {
       return respondAsyncJobAccepted(res, err, {
         routeKind: 'breakdown',
         ctx,
+        workspaceId: wsId,
         meta: {
           shortCode: sc,
           reel: {
@@ -2088,43 +2586,755 @@ app.post('/api/ai/breakdown', async (req, res) => {
   }
 });
 
+// ───────────────────────── A+ Creative Arsenal Specialist Prompt & Normalization Engine ─────────────────────────
+
+function canonicalArsenalToolType(raw) {
+  const k = String(raw || '').trim().toLowerCase();
+  const map = {
+    presentation: 'presentation',
+    webinar: 'presentation',
+    vsl: 'presentation',
+    email: 'email',
+    email_sequence: 'email',
+    social: 'social',
+    social_format: 'social',
+    social_post: 'social',
+    ads: 'ads',
+    ad: 'ads',
+    paid_ad: 'ads',
+    framework: 'framework',
+    framework_extractor: 'framework',
+    script_step: 'script_step',
+    generate_persona: 'generate_persona',
+    generate_avatar: 'generate_avatar',
+    generate_hooks: 'generate_hooks',
+    hook_architect: 'generate_hooks',
+    story_extractor: 'story_extractor',
+    offer_architect: 'offer_architect',
+    script_remix: 'script_remix',
+    content_calendar: 'content_calendar',
+  };
+  return map[k] || k || 'strategist';
+}
+
+export function buildArsenalPrompt(toolType, params = {}, brain = {}) {
+  const tt = canonicalArsenalToolType(toolType);
+  const p = params && typeof params === 'object' ? params : {};
+  const brainBlock = formatBrainContext(brain, { maxChars: 5000, activePersonaId: p.personaId || '' });
+  const targets = resolveTargetEntities(brain, p);
+  const targetFocus = formatTargetFocusBlock(targets);
+  const topic = String(p.topic || p.brief || p.idea || '').trim();
+  const custom = String(p.customInstructions || p.notes || '').trim();
+  const storyFmt = String(p.storytellingFormat || '').trim();
+
+  if (tt === 'script_step') {
+    const built = buildScriptStepPrompt(p.step || 'research', p, brain);
+    return { tt, targets, ...built };
+  }
+
+  const isShortFormTool = ['social', 'generate_hooks', 'script_remix', 'content_calendar'].includes(tt);
+  const baseHeader = [
+    WHITE_LABEL_RULE,
+    ANTI_SLOP_CRAFT_STANDARD,
+    isShortFormTool ? SHORT_FORM_MASTERY_DOCTRINE : DIRECT_RESPONSE_DOCTRINE,
+  ].join('\n\n');
+
+  if (tt === 'presentation') {
+    const fmt = String(p.format || p.vslStyle || (String(toolType).toLowerCase() === 'vsl' ? 'AGORA Style VSL' : 'Signature Webinar')).trim();
+    const fl = fmt.toLowerCase();
+    const styleNote = fl.includes('funny')
+      ? 'FUNNY VSL EXPLAINER: Open with an absurdly relatable comedic pattern-interrupt skit exaggerating the painful status quo, pivot cleanly into empathy + proprietary mechanism, prove with real numbers, then present the Offer Stack.'
+      : fl.includes('analogy')
+        ? 'ANALOGY VSL EXPLAINER: Anchor the entire presentation around ONE vivid everyday physical analogy that makes the broken status quo click instantly and makes your proprietary mechanism feel obvious.'
+        : fl.includes('agora')
+          ? 'AGORA STYLE VSL: Big Idea & Disruptive Lead -> Proof-Backed Credibility -> Hidden Mechanism Discovery -> Enemy Exposure -> Fascinations & Bullet Proof -> Value-Stacked Offer -> Ironclad Risk Reversal -> Urgent Close.'
+          : fl.includes('continuity')
+            ? 'CONTINUITY VSL: Ongoing compounding problem -> why one-off fixes fail -> monthly deliverables & live leverage stack -> low-friction monthly price anchor -> cancel-anytime reversal -> fast-action bonus.'
+            : 'SIGNATURE WEBINAR / ONE-TO-MANY PRESENTATION: Hook & Big Promise -> Origin / Epiphany Bridge Story -> 3 False-Belief Domino Secrets (Vehicle, Internal, External) -> Permission-Based Transition -> S/A/B/C Modality Offer Stack -> Close & Q&A Objection Handlers.';
+    const system = `You are a world-class direct-response presentation & VSL architect writing strictly in the active Founder Persona's voice. Write complete, concrete, camera/stage-ready copy — zero "[insert story here]" placeholders.\n\n${baseHeader}`;
+    const prompt = `PRESENTATION BRIEF:
+- Format: ${fmt}
+- Topic / Big Angle: ${topic || 'Flagship transformation & proprietary mechanism'}
+- Storytelling Format: ${storyFmt || 'Epiphany Bridge + False-Belief Dominoes'}
+- Style Direction: ${styleNote}
+- Custom Instructions: ${custom || 'None'}
+
+${targetFocus}
+
+WORKSPACE BRAIN:
+${brainBlock}
+
+Return ONLY ONE valid JSON object:
+{
+  "title": "Punchy presentation title",
+  "subtitle": "Compelling 1-line subtitle",
+  "bigPromise": "Exact 'How to [Desire] without [Pain] in [Timeframe]' Big Promise",
+  "estimatedDuration": "e.g. 45 min webinar or 14 min VSL",
+  "sections": [
+    { "id": "hook_promise", "name": "Section display title", "duration": "0:00 - 5:00", "goal": "Psychological job", "falseBeliefBroken": "Exact false belief shattered", "slideVisual": "Concrete slide headline / proof demo cue", "script": "Full speakable word-for-word script." }
+  ],
+  "offerStack": {
+    "transitionScript": "Word-for-word permission-based pivot into Offer Stack",
+    "items": [{ "name": "Deliverable", "modalityTier": "S-Tier | A-Tier | B-Tier | C-Tier", "perceivedValue": "$X,XXX", "benefit": "Specific transformation" }],
+    "totalPerceivedValue": "$XX,XXX",
+    "offerPrice": "$X,XXX",
+    "guarantee": "Specific risk-reversal guarantee",
+    "urgency": "Ethical real urgency",
+    "cta": "Exact step-by-step CTA"
+  },
+  "objectionHandlers": [{ "objection": "Exact buyer objection", "reframe": "2-4 sentence spoken answer" }]
+}`;
+    return { tt, targets, system, prompt, jsonMode: true };
+  }
+
+  if (tt === 'email') {
+    const fmt = String(p.format || (String(toolType).toLowerCase() === 'email_sequence' ? 'Soap Opera Sequence' : 'Broadcast Promo')).trim();
+    const fl = fmt.toLowerCase();
+    const cnt = Math.max(0, Math.min(5, Number(p.emailCount || 0) || 0));
+    const seqNote = fl.includes('soap')
+      ? 'Generate a complete 5-Email Soap Opera Sequence (Day 1 Set Stage & Open Loop, Day 2 High Drama & Wall, Day 3 Epiphany & Mechanism, Day 4 Hidden Benefits & Proof, Day 5 Urgency & Direct Offer CTA).'
+      : fl.includes('launch')
+        ? 'Generate a complete 4-Email Product Launch Sequence (Pre-Launch Opportunity, Mechanism & Proof, Cart Open + Stack, FAQ & Final Close Urgency).'
+        : fl.includes('seinfeld')
+          ? `Generate ${cnt || 3} Daily Seinfeld Emails (90% entertaining everyday story/rant -> 10% effortless pivot to lesson + offer CTA).`
+          : fl.includes('sequence') || cnt > 1
+            ? `Generate a complete ${cnt || 3}-email sequence with cohesive narrative momentum across days.`
+            : 'Generate ONE complete, high-converting Broadcast Promo email (also include it as the single element in `emails`).';
+    const system = `You are an elite direct-response email copywriter writing strictly in the active Founder Persona's voice. Short readable paragraphs, crisp rhythm, zero corporate fluff, natural 7 Magnetism Elements, unmistakable CTA.\n\n${baseHeader}`;
+    const prompt = `EMAIL BRIEF:
+- Format: ${fmt}
+- Topic / Angle: ${topic || 'High-converting story email for core offer'}
+- Storytelling Format: ${storyFmt || 'Personality Story -> Mechanism Bridge -> CTA'}
+- Sequence Requirement: ${seqNote}
+- Custom Instructions: ${custom || 'None'}
+
+${targetFocus}
+
+WORKSPACE BRAIN:
+${brainBlock}
+
+Return ONLY ONE valid JSON object:
+{
+  "title": "Campaign / email title",
+  "subjectLines": ["Option 1 (Curiosity/Story)", "Option 2 (Contrarian/Pattern-Interrupt)", "Option 3 (Direct Specificity)"],
+  "previewText": "45-90 char inbox preview text",
+  "body": "Full ready-to-send email body",
+  "psCta": "Sharp P.S. reinforcing urgency/benefit + CTA link",
+  "emails": [
+    { "day": "Day 1: Title", "subjectLines": ["Sub 1", "Sub 2", "Sub 3"], "previewText": "Preview", "body": "Complete email body", "psCta": "P.S. CTA" }
+  ]
+}`;
+    return { tt, targets, system, prompt, jsonMode: true };
+  }
+
+  if (tt === 'social') {
+    const platform = String(p.platform || 'Instagram Reel').trim();
+    const socialFormat = String(p.format || p.contentType || platform).trim();
+    const sFmt = storyFmt || 'Epiphany Bridge';
+    const slideCount = Math.max(3, Math.min(15, Number(p.slideCount || 7) || 7));
+    const visualStyle = String(p.visualStyle || 'Bold Editorial Contrast').trim();
+    const sfLow = `${socialFormat} ${platform}`.toLowerCase();
+    const isCarousel = sfLow.includes('carousel') || sfLow.includes('swipe') || sfLow.includes('storyboard');
+    const isTextPost = sfLow.includes('text post') || sfLow.includes('5-platform') || sfLow.includes('multi-platform') || sfLow.includes('thread') || String(toolType).toLowerCase() === 'social_post';
+    const isBroadcast = sfLow.includes('broadcast') || sfLow.includes('channel');
+
+    const deliverable = isCarousel
+      ? `Complete ${slideCount}-Slide Carousel Storyboard in '${visualStyle}' style. Populate slides[] with EXACTLY ${slideCount} slides.`
+      : isTextPost
+        ? `5-Platform Text Post Pack honoring '${sFmt}'. Populate platformVariants[] with X/Twitter, LinkedIn, Threads, Instagram Caption, and Facebook Post.`
+        : isBroadcast
+          ? `Intimate Insider Broadcast Channel message honoring '${sFmt}' with a 1-tap pollPrompt and low-friction CTA.`
+          : `High-retention short-form script for ${platform} honoring '${sFmt}' with tight timestamps, 3 hookOptions (spoken + visual), and [VISUAL: ...] cues.`;
+
+    const hooksBlock = targets.accountHooks.length
+      ? targets.accountHooks.slice(0, 12).map((h) => `- [${h.angle}] ${h.hook}`).join('\n')
+      : '(Craft 100% original hooks derived strictly from the active Founder Persona, Enemy, Dogma, and Stories.)';
+
+    const system = `You are an elite social content strategist & short-form scriptwriter combining Video Breakdown Architecture with the active Founder Persona. Adapt hooks strictly from the workspace's own Brand Account Hooks & Founder Persona.\n\n${baseHeader}`;
+    const prompt = `WORKSPACE'S OWN ACCOUNT HOOKS:
+${hooksBlock}
+
+SOCIAL BRIEF:
+- Content Type: ${socialFormat} | Platform: ${platform}
+- Storytelling Format: ${sFmt}
+- Deliverable: ${deliverable}
+- Topic / Angle: ${topic || 'High-conviction signature insight for target avatar'}
+- Custom Instructions: ${custom || 'None'}
+
+${targetFocus}
+
+WORKSPACE BRAIN:
+${brainBlock}
+
+Return ONLY ONE valid JSON object:
+{
+  "title": "Punchy content title",
+  "estimatedDuration": "e.g. 0:55 or 7-slide carousel or 5-platform pack",
+  "hookOptions": [{ "angle": "Origin | Contrarian | Case Study | Enemy | Curiosity | Offer Tease", "hook": "Exact opening line", "visualCue": "0-3s visual + text cue", "sourceHookUsed": "Adapted hook or Original" }],
+  "beats": [{ "label": "01 Hook", "timeRange": "0:00 - 0:04", "script": "Exact spoken line or copy", "visualCue": "Visual/B-roll cue" }],
+  "slides": [{ "slideNumber": 1, "headline": "4-9 word headline", "body": "15-35 word slide copy", "visualDirection": "Exact layout/graphic cue" }],
+  "platformVariants": [{ "platform": "X / Twitter | LinkedIn | Threads | Instagram Caption | Facebook Post", "hook": "Opener", "body": "Ready-to-publish copy", "cta": "Native CTA" }],
+  "pollPrompt": "",
+  "fullScript": "Complete continuous copy-ready script/storyboard/post pack",
+  "caption": "Platform-native caption",
+  "visualCues": ["3-5 high-impact production cues"],
+  "cta": "Clear low-friction CTA"
+}`;
+    return { tt, targets, system, prompt, jsonMode: true };
+  }
+
+  if (tt === 'ads') {
+    const subType = String(p.subType || p.format || p.adType || 'Video Ad Scripts').trim();
+    const stLow = subType.toLowerCase();
+    const scriptStyle = String(p.scriptStyle || p.framework || 'Problem-Solution').trim();
+    const system = `You are an elite paid-media creative strategist & direct-response ad copywriter writing strictly in the active Founder Persona's voice. Zero generic agency filler; compliance-safe; every claim and mechanism anchored in the Workspace Brain.\n\n${baseHeader}`;
+    let spec = '';
+    let schema = '';
+    if (stLow.includes('persona')) {
+      spec = 'Paid-Traffic Buyer Persona Dossier with awareness level, sophistication stage, emotional drivers, objections, buying triggers, and 5 high-converting ad angles.';
+      schema = '{ "title": "Buyer Persona", "subType": "Buyer Persona", "persona": { "name": "", "demographics": "", "awarenessLevel": "", "sophisticationStage": "", "emotionalDrivers": [], "objections": [], "buyingTriggers": [], "adAngles": [{ "angle": "", "hook": "", "promise": "" }] } }';
+    } else if (stLow.includes('research') || stLow.includes('audience')) {
+      spec = 'Deep Audience Research: output EXACTLY 10 ultra-specific buyer pains in pains[] and EXACTLY 10 concrete desires in desires[], plus 5 falseBeliefs, 8 verbatimPhrases, and winning adAngles.';
+      schema = '{ "title": "Audience Research Dossier", "subType": "Audience Research", "pains": [], "desires": [], "falseBeliefs": [], "verbatimPhrases": [], "adAngles": [{ "angle": "", "hook": "", "targetPain": "" }] }';
+    } else if (stLow.includes('hook')) {
+      spec = 'Paid Ad Hook Creation across ALL 5 Hook Styles (Pattern Interrupt, Direct Avatar Callout, Contrarian / Enemy Attack, Curiosity / Secret Reveal, Proof / Case Study Result) — 3 hooks per style.';
+      schema = '{ "title": "Paid Ad Hooks Pack", "subType": "Hook Creation", "hookStyles": [{ "style": "", "hooks": [{ "spokenHook": "", "visualCue": "", "whyItStopsScroll": "" }] }] }';
+    } else if (stLow.includes('primary') || stLow.includes('text') || stLow.includes('copy')) {
+      spec = 'Primary Ad Text Variations: 3 complete compliance-safe Meta/Social primary ad copy variations (Short Punchy Direct, Medium Story-to-Mechanism, Long Direct-Response Proof) with headlines, link description, and CTA button.';
+      schema = '{ "title": "Primary Ad Text Variations", "subType": "Primary Ad Text", "variations": [{ "label": "", "angle": "", "primaryText": "", "headlines": [], "description": "", "ctaButton": "" }] }';
+    } else {
+      spec = `High-Converting Video Ad Script using '${scriptStyle}' (Problem-Solution / Before & After / AIDA): 3 A/B opening hookVariations (spoken + visual + text), timestamped beats (0:00–0:55), fullScript, and direct-response CTA.`;
+      schema = '{ "title": "Video Ad Script", "subType": "Video Ad Scripts", "scriptStyle": "Problem-Solution", "estimatedDuration": "0:50", "hookVariations": [{ "label": "Hook A", "spoken": "", "visual": "" }], "beats": [{ "label": "", "timeRange": "0:00 - 0:04", "spoken": "", "visual": "", "onScreenText": "" }], "fullScript": "", "cta": "" }';
+    }
+    const prompt = `ADS STUDIO BRIEF:
+- Requested Tool: ${subType} | Script Style: ${scriptStyle}
+- Topic / Offer Angle: ${topic || targets.offerName}
+- Custom Instructions: ${custom || 'None'}
+- Specification: ${spec}
+
+${targetFocus}
+
+WORKSPACE BRAIN:
+${brainBlock}
+
+Return ONLY ONE valid JSON object matching:\n${schema}`;
+    return { tt, targets, system, prompt, jsonMode: true };
+  }
+
+  if (tt === 'framework') {
+    const rawNotes = String(p.notes || p.rawNotes || p.transcript || p.brief || topic || '').trim().slice(0, 5000);
+    const goal = String(p.goal || p.outcome || '').trim();
+    const system = `You are a master intellectual-property architect & Founder Persona methodology designer. Turn messy expertise into an unmistakable named proprietary framework with Insider Language, concrete steps, common mistakes, proof examples, and teaching hooks.\n\n${baseHeader}`;
+    const prompt = `RAW NOTES / EXPERTISE DUMP:
+"""${rawNotes || 'Extract a flagship proprietary methodology aligned with the workspace Offer and Founder Persona.'}"""
+TARGET OUTCOME: ${goal || 'Repeatable high-leverage transformation for the target avatar'}
+CUSTOM INSTRUCTIONS: ${custom || 'None'}
+
+${targetFocus}
+
+WORKSPACE BRAIN:
+${brainBlock}
+
+Return ONLY ONE valid JSON object:
+{
+  "frameworkName": "Memorable coined proprietary name",
+  "acronymOrModel": "Short visual model or memorable acronym",
+  "tagline": "1-sentence punchy definition",
+  "corePromise": "Specific transformation achieved",
+  "enemyItReplaces": "Broken status-quo approach this obsoletes",
+  "steps": [{ "stepNumber": 1, "name": "Coined step name", "goal": "What it unlocks", "action": "Concrete execution steps", "commonMistake": "What most people get wrong", "proofOrExample": "Concrete real-world example" }],
+  "teachingHooks": ["5 punchy hooks to teach this framework"],
+  "visualDiagramHint": "Clean ASCII diagram layout"
+}`;
+    return { tt, targets, system, prompt, jsonMode: true };
+  }
+
+  if (tt === 'generate_persona') {
+    const founderName = String(p.founderName || '').trim();
+    const niche = String(p.niche || '').trim();
+    const system = `You are a master brand positioning strategist & Founder Persona architect. Forge a complete, unmistakable, polarizing Founder Persona with Identity, 3-4 Voice Style Sheets, all 7 Magnetism Elements, 5 Original Stories, and 8 Brand-Owned Account Hooks.\n\n${baseHeader}`;
+    const prompt = `USER BRIEF:
+- Founder / Brand Name: ${founderName || 'Active Workspace Founder'}
+- Niche / Market: ${niche || 'Infer from brief & workspace'}
+- Brief: ${topic || 'Synthesize and upgrade the active workspace Founder Persona'}
+- Custom Instructions: ${custom || 'None'}
+
+WORKSPACE BRAIN:
+${brainBlock}
+
+Return ONLY ONE valid JSON object:
+{
+  "persona": {
+    "archetype": "Memorable founder archetype",
+    "superheroIdentity": "Signature alter-ego title",
+    "mightyTheme": "4-10 word battle cry",
+    "identity": "2-3 sentence sharp positioning bio",
+    "standFor": "What this founder champions",
+    "standAgainst": "Specific named Enemy / broken status quo",
+    "writingStyle": "Concrete cadence, vocabulary, and tone rules",
+    "voices": [{ "name": "", "tone": "", "usage": "", "sampleLine": "" }],
+    "sevenElements": { "origin": "", "parables": "", "miracles": "", "insiderLanguage": "", "dogma": "", "enemies": "", "flaws": "" },
+    "jamesBondTest": "2-3 unmistakable recognition markers",
+    "stories": [{ "title": "", "type": "Origin | Epiphany | Client Miracle | Hard Lesson | Enemy Clash", "hook": "", "summary": "", "lesson": "", "useCase": "" }],
+    "accountHooks": [{ "angle": "Origin | Contrarian | Case Study | Enemy | Curiosity | Offer Tease", "hook": "", "visualCue": "", "storyLink": "" }]
+  }
+}`;
+    return { tt, targets, system, prompt, jsonMode: true };
+  }
+
+  if (tt === 'generate_avatar') {
+    const avName = String(p.name || p.avatarName || '').trim();
+    const niche = String(p.niche || '').trim();
+    const system = `You are an elite consumer psychologist & direct-response market researcher. Build a diary-level Customer Avatar dossier with vivid day-in-the-life specifics, verbatim language, exact objections, and real buying triggers.\n\n${baseHeader}`;
+    const prompt = `AVATAR BRIEF:
+- Name / Label: ${avName || 'Create a memorable archetype name'}
+- Niche: ${niche || 'Infer from workspace'}
+- Brief: ${topic || 'Build the highest-leverage ideal buyer for this workspace'}
+- Custom Instructions: ${custom || 'None'}
+
+WORKSPACE BRAIN:
+${brainBlock}
+
+Return ONLY ONE valid JSON object:
+{
+  "avatar": {
+    "name": "Memorable avatar name & role",
+    "tagline": "1-line snapshot of where they are right now",
+    "demographics": "Age, business/career stage, revenue band, context",
+    "dailyLife": "Vivid 3-4 sentence picture of a frustrating Tuesday",
+    "pain": "Deepest surface + emotional + financial pains at 2am",
+    "desires": "Concrete 90-day outcomes + deeper status/freedom desires",
+    "objections": ["5 exact skeptical objections"],
+    "buyingTriggers": ["4 specific breaking-point events"],
+    "wateringHoles": ["5 exact channels/creators/communities"],
+    "verbatimLanguage": ["6 exact raw quotes they actually say"],
+    "customNotes": "How to win trust fastest and what turns them off"
+  }
+}`;
+    return { tt, targets, system, prompt, jsonMode: true };
+  }
+
+  if (tt === 'generate_hooks') {
+    const system = `You are a master short-form & direct-response hook architect. Craft EXACTLY 10 original, brand-owned Account Hooks (10-22 words each, punchy, spoken-natural) across ALL 6 angles: Origin, Contrarian, Case Study, Enemy, Curiosity, Offer Tease.\n\n${baseHeader}`;
+    const prompt = `HOOK GENERATION BRIEF:
+- Focus Topic / Campaign: ${topic || 'Core brand pillars & flagship offer'}
+- Custom Instructions: ${custom || 'None'}
+
+${targetFocus}
+
+WORKSPACE BRAIN:
+${brainBlock}
+
+Return ONLY ONE valid JSON object:
+{
+  "hooks": [
+    { "angle": "Origin | Contrarian | Case Study | Enemy | Curiosity | Offer Tease", "hook": "Exact spoken opening line", "visualCue": "0-3s visual action / on-screen text", "bestPlatform": "Instagram Reel | YouTube Short | TikTok | LinkedIn / X | Email Subject", "whyItWorks": "1 crisp sentence on the psychological tension" }
+  ]
+}`;
+    return { tt, targets, system, prompt, jsonMode: true };
+  }
+
+  // Dedicated rich Markdown strategist prompts for story_extractor, offer_architect, script_remix, content_calendar, and custom toolTypes
+  const specializedDirectives = {
+    story_extractor:
+      'ROLE: Master Founder Story Architect. Extract 3–5 film-ready stories from the notes/Brain with Title, Story Type (Origin/Epiphany/Client Miracle/Hard Lesson/Enemy Clash), 0–3s Opening Hook, False Belief Broken, 4-Beat Narrative Arc (Setup -> Wall -> Turn -> Proof), Punchline Lesson, and Exact Offer Bridge CTA.',
+    offer_architect:
+      'ROLE: Grand-Slam Offer Architect & S/A/B/C Modality Value Engineer. Deliver: (1) Offer Diagnosis, (2) Upgraded Core Promise & Proprietary Mechanism, (3) Complete S/A/B/C Modality Value Stack with believable Perceived Values vs. Offer Price, (4) Ironclad Risk-Reversal Guarantee, (5) Ethical Urgency, and (6) 3 High-Converting Offer Pitch Hooks.',
+    script_remix:
+      'ROLE: Viral Outlier Remix Architect. Remix the reference video/idea strictly into the active Founder Persona voice & Offer: deliver 3 distinct Hook Variations (spoken + visual + text), full beat-by-beat teleprompter script (`[0:00–0:03 HOOK]` through `[0:40–0:55 PAYOFF & CTA]`), B-roll cues, caption, and pinned comment CTA.',
+    content_calendar:
+      'ROLE: Senior Short-Form Distribution Director. Build a concrete 7–14 day execution calendar balancing Authority/Proof, Contrarian/Enemy, Story/Origin, and Direct Offer Conversion posts — every single slot MUST include exact spoken hook, visual angle, storytelling format, duration target, and specific CTA.',
+  };
+
+  const directive =
+    specializedDirectives[tt] ||
+    `ROLE: Senior Direct-Response Creative Director & Strategist for "${String(toolType || 'creative asset').replace(/_/g, ' ')}". Deliver ready-to-publish copy, 3 distinct hook/angle variants, concrete proof mechanics, and a sharp offer-aligned CTA — zero generic advice or placeholders.`;
+
+  const system = `${directive}\n\n${baseHeader}\n\nACTIVE WORKSPACE BRAIN:\n${brainBlock}`;
+  const prompt = `Generate a publication-ready "${String(toolType || 'asset')}" deliverable using these exact parameters:\n${JSON.stringify(p, null, 2)}\n\n${targetFocus}\n\nFormat in crisp, structured Markdown with clear sections, ready-to-publish copy, hook variants, and specific CTAs.`;
+  return { tt, targets, system, prompt, jsonMode: false };
+}
+
+function renderArsenalMarkdown(tt, res) {
+  if (tt === 'presentation') {
+    const lines = [`# ${res.title}`];
+    if (res.subtitle) lines.push(`*${res.subtitle}*`);
+    lines.push(`\n**Format:** ${res.format} | **Avatar:** ${res.targetAvatar} | **Offer:** ${res.targetOffer}${res.estimatedDuration ? ` | **Duration:** ${res.estimatedDuration}` : ''}`);
+    if (res.bigPromise) lines.push(`\n> **Big Promise:** ${res.bigPromise}`);
+    for (const s of res.sections || []) {
+      lines.push(`\n## ${s.name}${s.duration ? ` (${s.duration})` : ''}`);
+      if (s.falseBeliefBroken) lines.push(`- **False Belief Broken:** ${s.falseBeliefBroken}`);
+      if (s.slideVisual) lines.push(`- **Slide / Visual:** ${s.slideVisual}`);
+      if (s.script) lines.push(`\n${s.script}`);
+    }
+    const st = res.offerStack || {};
+    if (st.transitionScript || (st.items && st.items.length)) {
+      lines.push('\n## Offer Stack & Modality Value Build');
+      if (st.transitionScript) lines.push(`\n${st.transitionScript}\n`);
+      for (const it of st.items || []) {
+        lines.push(`- [${it.modalityTier || 'A-Tier'}] **${it.name}**${it.perceivedValue ? ` — **${it.perceivedValue}**` : ''}${it.benefit ? `: ${it.benefit}` : ''}`);
+      }
+      if (st.totalPerceivedValue || st.offerPrice) lines.push(`\n**Total Value:** ${st.totalPerceivedValue || ''} | **Offer Price:** ${st.offerPrice || ''}`);
+      if (st.guarantee) lines.push(`**Guarantee:** ${st.guarantee}`);
+      if (st.urgency) lines.push(`**Urgency:** ${st.urgency}`);
+      if (st.cta) lines.push(`**CTA:** ${st.cta}`);
+    }
+    if (res.objectionHandlers?.length) {
+      lines.push('\n## Q&A Objection Handlers');
+      for (const o of res.objectionHandlers) lines.push(`- **"${o.objection}"** → ${o.reframe}`);
+    }
+    return lines.join('\n').trim();
+  }
+  if (tt === 'email') {
+    const lines = [`# ${res.title}`, `**Format:** ${res.format} | **Avatar:** ${res.targetAvatar} | **Offer:** ${res.targetOffer}`];
+    if (res.subjectLines?.length) {
+      lines.push('\n## Subject Line Options');
+      res.subjectLines.forEach((s, i) => lines.push(`${i + 1}. ${s}`));
+    }
+    if (res.previewText) lines.push(`\n**Preview Text:** ${res.previewText}`);
+    if (res.emails?.length > 1) {
+      for (const em of res.emails) {
+        lines.push(`\n---\n## ${em.day}`);
+        if (em.subjectLines?.length) lines.push(`**Subjects:** ${em.subjectLines.join(' / ')}`);
+        if (em.previewText) lines.push(`**Preview:** ${em.previewText}`);
+        if (em.body) lines.push(`\n${em.body}`);
+        if (em.psCta) lines.push(`\n**P.S.** ${em.psCta}`);
+      }
+    } else {
+      if (res.body) lines.push(`\n---\n\n${res.body}`);
+      if (res.psCta) lines.push(`\n**P.S.** ${res.psCta}`);
+    }
+    return lines.join('\n').trim();
+  }
+  if (tt === 'social') {
+    const lines = [`# ${res.title}`, `**Platform:** ${res.platform} | **Format:** ${res.storytellingFormat} | **Avatar:** ${res.targetAvatar}`];
+    if (res.hookOptions?.length) {
+      lines.push('\n## Brand-Owned Hook Options');
+      res.hookOptions.forEach((h, i) => {
+        lines.push(`${i + 1}. **[${h.angle}]** ${h.hook}${h.visualCue ? `\n   - *Visual:* ${h.visualCue}` : ''}`);
+      });
+    }
+    if (res.slides?.length) {
+      lines.push('\n## Carousel Slides');
+      for (const sl of res.slides) {
+        lines.push(`\n### Slide ${sl.slideNumber}: ${sl.headline}\n${sl.body}${sl.visualDirection ? `\n- *Visual:* ${sl.visualDirection}` : ''}`);
+      }
+    }
+    if (res.platformVariants?.length) {
+      lines.push('\n## 5-Platform Variants');
+      for (const pv of res.platformVariants) {
+        lines.push(`\n### ${pv.platform}\n**Hook:** ${pv.hook}\n\n${pv.body}${pv.cta ? `\n\n*CTA:* ${pv.cta}` : ''}`);
+      }
+    }
+    if (res.beats?.length && !res.slides?.length) {
+      lines.push('\n## Beat-by-Beat Script');
+      for (const b of res.beats) {
+        lines.push(`\n### ${b.label}${b.timeRange ? ` (${b.timeRange})` : ''}${b.visualCue ? `\n*[VISUAL: ${b.visualCue}]*` : ''}\n${b.script}`);
+      }
+    } else if (res.fullScript && !res.slides?.length && !res.platformVariants?.length) {
+      lines.push(`\n## Full Script\n\n${res.fullScript}`);
+    }
+    if (res.caption) lines.push(`\n## Caption\n${res.caption}`);
+    if (res.cta) lines.push(`\n## CTA\n${res.cta}`);
+    return lines.join('\n').trim();
+  }
+  if (tt === 'framework') {
+    const lines = [`# ${res.frameworkName}`];
+    if (res.acronymOrModel) lines.push(`**Model:** ${res.acronymOrModel}`);
+    if (res.tagline) lines.push(`*${res.tagline}*`);
+    if (res.corePromise) lines.push(`\n> **Core Promise:** ${res.corePromise}`);
+    if (res.enemyItReplaces) lines.push(`\n**Replaces Old Way:** ${res.enemyItReplaces}`);
+    for (const st of res.steps || []) {
+      lines.push(`\n## Step ${st.stepNumber}: ${st.name}`);
+      if (st.goal) lines.push(`- **Goal:** ${st.goal}`);
+      if (st.action) lines.push(`- **Execution:** ${st.action}`);
+      if (st.commonMistake) lines.push(`- **Common Mistake:** ${st.commonMistake}`);
+      if (st.proofOrExample) lines.push(`- **Example / Proof:** ${st.proofOrExample}`);
+    }
+    if (res.teachingHooks?.length) lines.push(`\n## Teaching Hooks\n${res.teachingHooks.map((h) => `- ${h}`).join('\n')}`);
+    if (res.visualDiagramHint) lines.push(`\n## Visual Diagram Blueprint\n\`\`\`\n${res.visualDiagramHint}\n\`\`\``);
+    return lines.join('\n').trim();
+  }
+  if (tt === 'generate_hooks') {
+    return [
+      `# 10 Brand-Owned Account Hooks`,
+      ...(res.hooks || []).map(
+        (h, i) => `${i + 1}. **[${h.angle}]** ${h.hook}${h.visualCue ? `\n   - *Visual:* ${h.visualCue}` : ''}${h.whyItWorks ? `\n   - *Why:* ${h.whyItWorks}` : ''}`
+      ),
+    ].join('\n');
+  }
+  if (tt === 'generate_persona' && res.persona) {
+    const p = res.persona;
+    const lines = [`# Founder Persona: ${p.superheroIdentity || p.archetype || 'Brand Leader'}`];
+    if (p.mightyTheme) lines.push(`> **Mighty Theme:** ${p.mightyTheme}`);
+    if (p.identity) lines.push(`- **Identity:** ${p.identity}`);
+    if (p.standFor) lines.push(`- **Stand FOR:** ${p.standFor}`);
+    if (p.standAgainst) lines.push(`- **Stand AGAINST (Enemy):** ${p.standAgainst}`);
+    if (p.writingStyle) lines.push(`- **Writing Style:** ${p.writingStyle}`);
+    if (p.stories?.length) {
+      lines.push('\n## Core Stories');
+      for (const s of p.stories) lines.push(`- **${s.title}** (${s.type}): ${s.summary}`);
+    }
+    if (p.accountHooks?.length) {
+      lines.push('\n## Brand-Owned Account Hooks');
+      for (const h of p.accountHooks) lines.push(`- **[${h.angle}]** ${h.hook}`);
+    }
+    return lines.join('\n');
+  }
+  if (tt === 'generate_avatar' && res.avatar) {
+    const a = res.avatar;
+    return [
+      `# Customer Avatar: ${a.name}`,
+      a.tagline ? `*${a.tagline}*` : '',
+      a.demographics ? `- **Demographics:** ${a.demographics}` : '',
+      a.dailyLife ? `\n## Day in the Life\n${a.dailyLife}` : '',
+      a.pain ? `\n## Core Pains\n${a.pain}` : '',
+      a.desires ? `\n## Deep Desires\n${a.desires}` : '',
+      a.objections?.length ? `\n## Objections\n${a.objections.map((x) => `- ${x}`).join('\n')}` : '',
+      a.verbatimLanguage?.length ? `\n## Verbatim Language\n${a.verbatimLanguage.map((x) => `- "${x}"`).join('\n')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (tt === 'ads') {
+    const lines = [`# ${res.title || 'Paid Ads Creative'}`, `**Module:** ${res.subType || 'Video Ad Scripts'} | **Avatar:** ${res.targetAvatar || ''} | **Offer:** ${res.targetOffer || ''}`];
+    if (res.pains?.length) lines.push(`\n## 10 Core Buyer Pains\n${res.pains.map((x, i) => `${i + 1}. ${x}`).join('\n')}`);
+    if (res.desires?.length) lines.push(`\n## 10 Deep Buyer Desires\n${res.desires.map((x, i) => `${i + 1}. ${x}`).join('\n')}`);
+    if (res.hookStyles?.length) {
+      lines.push('\n## 5-Style Paid Ad Hooks');
+      for (const hs of res.hookStyles) {
+        lines.push(`\n### ${hs.style}`);
+        for (const hk of hs.hooks || []) lines.push(`- **Hook:** ${hk.spokenHook}${hk.visualCue ? ` *(Visual: ${hk.visualCue})*` : ''}`);
+      }
+    }
+    if (res.variations?.length) {
+      for (const v of res.variations) {
+        lines.push(`\n## ${v.label} — ${v.angle}\n${v.primaryText}${v.headlines?.length ? `\n**Headlines:** ${v.headlines.join(' / ')}` : ''}`);
+      }
+    }
+    if (res.hookVariations?.length) {
+      lines.push('\n## A/B Hook Variations');
+      for (const hv of res.hookVariations) lines.push(`- **${hv.label}:** ${hv.spoken} *(Visual: ${hv.visual})*`);
+    }
+    if (res.beats?.length) {
+      lines.push('\n## Video Ad Beats');
+      for (const b of res.beats) lines.push(`\n### ${b.label} (${b.timeRange || ''})\n*[VISUAL: ${b.visual || ''}]*\n${b.spoken || ''}`);
+    } else if (res.fullScript) {
+      lines.push(`\n## Full Script\n\n${res.fullScript}`);
+    }
+    if (res.cta) lines.push(`\n## CTA\n${res.cta}`);
+    return lines.join('\n').trim();
+  }
+  return '';
+}
+
+export function normalizeArsenalResponse(toolType, params = {}, rawText = '', engine = 'ai', targets = {}, latencyMs = 0) {
+  const tt = canonicalArsenalToolType(toolType);
+  const p = params && typeof params === 'object' ? params : {};
+  const avatarName = targets.avatarName || 'Primary Customer Avatar';
+  const offerName = targets.offerName || 'Core Offer';
+
+  if (tt === 'script_step') {
+    const step = String(p.step || 'research').trim().toLowerCase();
+    const out = normalizeScriptStepResponse(step, rawText, engine);
+    return { ok: true, toolType: 'script_step', step: step === 'fix' ? 'fix_script' : step, latencyMs, ...out };
+  }
+
+  const parsed = extractJsonFromText(rawText);
+  if (!parsed || typeof parsed !== 'object') {
+    const clean = String(rawText || '').trim();
+    return { ok: true, toolType: tt, engine, fullMarkdown: clean, reply: clean, latencyMs };
+  }
+
+  if (tt === 'presentation') {
+    const stack = parsed.offerStack && typeof parsed.offerStack === 'object' ? parsed.offerStack : {};
+    const out = {
+      ok: true,
+      engine,
+      toolType: 'presentation',
+      format: String(p.format || p.vslStyle || 'Signature Webinar').trim(),
+      title: String(parsed.title || p.topic || offerName).trim(),
+      subtitle: String(parsed.subtitle || '').trim(),
+      bigPromise: String(parsed.bigPromise || '').trim(),
+      targetAvatar: avatarName,
+      targetOffer: offerName,
+      estimatedDuration: String(parsed.estimatedDuration || '').trim(),
+      sections: (Array.isArray(parsed.sections) ? parsed.sections : []).filter((s) => s && typeof s === 'object'),
+      offerStack: {
+        transitionScript: String(stack.transitionScript || '').trim(),
+        items: Array.isArray(stack.items) ? stack.items : [],
+        totalPerceivedValue: String(stack.totalPerceivedValue || '').trim(),
+        offerPrice: String(stack.offerPrice || '').trim(),
+        guarantee: String(stack.guarantee || '').trim(),
+        urgency: String(stack.urgency || '').trim(),
+        cta: String(stack.cta || '').trim(),
+      },
+      objectionHandlers: (Array.isArray(parsed.objectionHandlers) ? parsed.objectionHandlers : []).filter((o) => o && typeof o === 'object'),
+      latencyMs,
+    };
+    out.fullMarkdown = String(parsed.fullMarkdown || '').trim() || renderArsenalMarkdown('presentation', out);
+    out.reply = out.fullMarkdown;
+    return out;
+  }
+
+  if (tt === 'email') {
+    const emails = (Array.isArray(parsed.emails) ? parsed.emails : []).filter((e) => e && typeof e === 'object').slice(0, 5);
+    const subjectLines = (Array.isArray(parsed.subjectLines) ? parsed.subjectLines : emails[0]?.subjectLines || []).slice(0, 3);
+    const out = {
+      ok: true,
+      engine,
+      toolType: 'email',
+      format: String(p.format || 'Broadcast Promo').trim(),
+      title: String(parsed.title || p.topic || offerName).trim(),
+      targetAvatar: avatarName,
+      targetOffer: offerName,
+      subjectLines,
+      previewText: String(parsed.previewText || emails[0]?.previewText || '').trim(),
+      body: String(parsed.body || emails[0]?.body || '').trim(),
+      psCta: String(parsed.psCta || emails[0]?.psCta || '').trim(),
+      emails: emails.length ? emails : [{ day: String(p.format || 'Broadcast'), subjectLines, previewText: String(parsed.previewText || ''), body: String(parsed.body || ''), psCta: String(parsed.psCta || '') }],
+      latencyMs,
+    };
+    out.fullMarkdown = String(parsed.fullMarkdown || '').trim() || renderArsenalMarkdown('email', out);
+    out.reply = out.fullMarkdown;
+    return out;
+  }
+
+  if (tt === 'social') {
+    const out = {
+      ok: true,
+      engine,
+      toolType: 'social',
+      format: String(p.format || p.platform || 'Instagram Reel').trim(),
+      platform: String(p.platform || 'Instagram Reel').trim(),
+      storytellingFormat: String(p.storytellingFormat || 'Epiphany Bridge').trim(),
+      title: String(parsed.title || p.topic || 'Social Asset').trim(),
+      targetAvatar: avatarName,
+      targetOffer: offerName,
+      estimatedDuration: String(parsed.estimatedDuration || '').trim(),
+      hookOptions: Array.isArray(parsed.hookOptions) ? parsed.hookOptions : [],
+      beats: Array.isArray(parsed.beats) ? parsed.beats : [],
+      slides: Array.isArray(parsed.slides) ? parsed.slides : [],
+      platformVariants: Array.isArray(parsed.platformVariants) ? parsed.platformVariants : [],
+      pollPrompt: String(parsed.pollPrompt || '').trim(),
+      fullScript: String(parsed.fullScript || '').trim(),
+      caption: String(parsed.caption || '').trim(),
+      visualCues: Array.isArray(parsed.visualCues) ? parsed.visualCues : [],
+      cta: String(parsed.cta || '').trim(),
+      latencyMs,
+    };
+    out.fullMarkdown = String(parsed.fullMarkdown || '').trim() || renderArsenalMarkdown('social', out);
+    out.reply = out.fullMarkdown;
+    return out;
+  }
+
+  if (tt === 'ads') {
+    const out = {
+      ...parsed,
+      ok: true,
+      engine,
+      toolType: 'ads',
+      subType: String(parsed.subType || p.subType || p.format || 'Video Ad Scripts').trim(),
+      title: String(parsed.title || p.topic || offerName).trim(),
+      targetAvatar: avatarName,
+      targetOffer: offerName,
+      latencyMs,
+    };
+    out.fullMarkdown = String(parsed.fullMarkdown || '').trim() || renderArsenalMarkdown('ads', out);
+    out.reply = out.fullMarkdown;
+    return out;
+  }
+
+  if (tt === 'framework') {
+    const out = {
+      ok: true,
+      engine,
+      toolType: 'framework',
+      title: String(parsed.frameworkName || p.topic || 'Proprietary Framework').trim(),
+      frameworkName: String(parsed.frameworkName || p.topic || 'Proprietary Framework').trim(),
+      acronymOrModel: String(parsed.acronymOrModel || '').trim(),
+      tagline: String(parsed.tagline || '').trim(),
+      corePromise: String(parsed.corePromise || '').trim(),
+      enemyItReplaces: String(parsed.enemyItReplaces || '').trim(),
+      steps: Array.isArray(parsed.steps) ? parsed.steps : [],
+      teachingHooks: Array.isArray(parsed.teachingHooks) ? parsed.teachingHooks : [],
+      visualDiagramHint: String(parsed.visualDiagramHint || '').trim(),
+      targetAvatar: avatarName,
+      targetOffer: offerName,
+      latencyMs,
+    };
+    out.fullMarkdown = String(parsed.fullMarkdown || '').trim() || renderArsenalMarkdown('framework', out);
+    out.reply = out.fullMarkdown;
+    return out;
+  }
+
+  if (tt === 'generate_persona') {
+    const persona = parsed.persona && typeof parsed.persona === 'object' ? parsed.persona : parsed;
+    const out = { ok: true, engine, toolType: 'generate_persona', persona, latencyMs };
+    out.fullMarkdown = String(parsed.fullMarkdown || '').trim() || renderArsenalMarkdown('generate_persona', out);
+    out.reply = out.fullMarkdown;
+    return out;
+  }
+
+  if (tt === 'generate_avatar') {
+    const avatar = parsed.avatar && typeof parsed.avatar === 'object' ? parsed.avatar : parsed;
+    const out = { ok: true, engine, toolType: 'generate_avatar', avatar, latencyMs };
+    out.fullMarkdown = String(parsed.fullMarkdown || '').trim() || renderArsenalMarkdown('generate_avatar', out);
+    out.reply = out.fullMarkdown;
+    return out;
+  }
+
+  if (tt === 'generate_hooks') {
+    const hooks = Array.isArray(parsed.hooks) ? parsed.hooks : [];
+    const out = { ok: true, engine, toolType: 'generate_hooks', hooks, latencyMs };
+    out.fullMarkdown = String(parsed.fullMarkdown || '').trim() || renderArsenalMarkdown('generate_hooks', out);
+    out.reply = out.fullMarkdown;
+    return out;
+  }
+
+  const md = String(parsed.fullMarkdown || parsed.reply || rawText || '').trim();
+  return { ...parsed, ok: true, toolType: tt, engine, fullMarkdown: md, reply: md, latencyMs };
+}
+
 app.post('/api/ai/arsenal', async (req, res) => {
   const data = req.body || {};
   const toolType = String(data.toolType || '').trim();
   if (!toolType) {
     return res.status(400).json({ ok: false, message: 'Provide a toolType.' });
   }
-  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
-  let brain = data.brain && typeof data.brain === 'object' ? data.brain : null;
-  if (!brain && data.workspaceId) brain = await loadBrain(data.workspaceId);
-  const brainText = formatBrainContext(brain);
-  const system = [
-    `You are Outlier Lab's ${toolType.replace(/_/g, ' ')} creative director. Produce crisp, ready-to-publish Markdown output.`,
-    brainText ? `\nWorkspace Brain:\n${brainText}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const prompt = `Generate "${toolType}" asset for these inputs:\n${JSON.stringify(data.params || {}, null, 2)}`;
+  const wsId = safeWorkspaceId(data.workspaceId || data.workspace || data.brain?.workspace?.id || 'aisimple');
+  const [config, ctx, brain] = await Promise.all([
+    loadConfig(),
+    resolveAiRequestContext(req, wsId),
+    resolveRichWorkspaceBrain(data, wsId),
+  ]);
+  const params = data.params && typeof data.params === 'object' ? data.params : {};
+  const built = buildArsenalPrompt(toolType, params, brain);
 
   try {
     const out = await runTextCompletion({
       provider: String(data.provider || 'auto'),
       routingConfig: config.aiRouting,
-      system,
-      prompt,
+      system: built.system,
+      prompt: built.prompt,
+      jsonMode: Boolean(built.jsonMode),
       ...ctx,
       ...resolveAsyncAiOptions(req),
     });
-    res.json({
-      ok: true,
-      engine: out.engine,
-      fullMarkdown: out.text,
-      reply: out.text,
-      latencyMs: out.latencyMs,
-    });
+    const normalized = normalizeArsenalResponse(built.tt, params, out.text, out.engine, built.targets, out.latencyMs);
+    res.json(normalized);
   } catch (err) {
     if (err instanceof BridgeJobPendingError) {
-      return respondAsyncJobAccepted(res, err, { routeKind: 'arsenal', ctx, workspaceId: data.workspaceId || 'aisimple' });
+      return respondAsyncJobAccepted(res, err, {
+        routeKind: 'arsenal',
+        ctx,
+        workspaceId: wsId,
+        meta: {
+          toolType: built.tt,
+          params,
+          targets: { avatarName: built.targets?.avatarName || '', offerName: built.targets?.offerName || '' },
+        },
+      });
     }
     res.status(503).json({ ok: false, message: String(err?.message || 'Arsenal generation failed') });
   }
@@ -2401,7 +3611,13 @@ app.post('/api/media/watch-frames', async (req, res) => {
     });
   }
 
-  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+  const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+  const [config, ctx, brain] = await Promise.all([
+    loadConfig(),
+    resolveAiRequestContext(req, wsId),
+    resolveRichWorkspaceBrain(req.body || {}, wsId),
+  ]);
+  const brainText = formatBrainContext(brain, { maxChars: 2400 });
   try {
     const out = await runTextCompletion({
       provider: String(req.body?.provider || 'auto'),
@@ -2409,11 +3625,19 @@ app.post('/api/media/watch-frames', async (req, res) => {
       routingConfig: config.aiRouting,
       ...ctx,
       ...resolveAsyncAiOptions(req),
-      system:
-        'You are a short-form visual pacing auditor. Return strictly valid JSON: { "summary": string, "visualHooks": string[], "onScreenText": string[], "shotPacing": { "paceRating": "fast"|"medium"|"slow", "estimatedCutStyle": string, "retentionRisk": string }, "visualProof": string[], "frameNotes": [{ "index": number, "sec": number, "timeLabel": string, "visualNote": string }] }.',
-      prompt: `Review visual story beats for clip "${shortCode}" (${frames.length} extracted frames).\nCaption: ${String(
+      system: [
+        'You are a forensic short-form visual pacing & retention auditor. Diagnose exact timestamped visual hooks, Triple-Hook Alignment / Silent Test pass/fail, cut rhythm, on-screen text legibility, visual proof gaps, and retention drop risks — ZERO generic advice like "add more B-roll".',
+        WHITE_LABEL_RULE,
+        ANTI_SLOP_CRAFT_STANDARD,
+        EDITING_VISUAL_RUBRIC,
+        brainText ? `ACTIVE FOUNDER VISUAL CONTEXT:\n${brainText}` : '',
+        'Return strictly valid JSON: { "summary": string, "visualHooks": string[], "onScreenText": string[], "shotPacing": { "paceRating": "fast"|"medium"|"slow", "estimatedCutStyle": string, "retentionRisk": string }, "visualProof": string[], "frameNotes": [{ "index": number, "sec": number, "timeLabel": string, "visualNote": string, "onScreenText": string }] }.',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      prompt: `Review visual story beats for clip "${shortCode}" (${frames.length} extracted frames at ${frames.map((f) => f.timeLabel).join(', ')}).\nCaption: ${String(
         reel.caption || ''
-      ).slice(0, 800)}\nTranscript: ${String(reel.transcript || '').slice(0, 2000)}`,
+      ).slice(0, 800)}\nTranscript: ${String(reel.transcript || '').slice(0, 2400)}\n\nFor every frameNote, cite the exact timestamp and the specific visual/text action or retention fix needed.`,
       jsonMode: true,
     });
     return res.json(
@@ -2933,8 +4157,11 @@ app.post('/api/analyzer/run', async (req, res) => {
     }).catch(() => null),
     formatCoachMemoryForPrompt(wsId, analysisMode, conversionGoal).catch(() => null),
   ]);
-  const brain = (data.workspaceBrain && typeof data.workspaceBrain === 'object' ? data.workspaceBrain : null) || (await loadBrain(wsId));
-  const brainText = formatBrainContext(brain);
+  const brain = await resolveRichWorkspaceBrain(
+    { ...(data.workspaceBrain && typeof data.workspaceBrain === 'object' ? { brain: data.workspaceBrain } : {}), workspaceId: wsId },
+    wsId
+  );
+  const brainText = formatBrainContext(brain, { maxChars: 4200 });
 
   // Check if a paired 24/7 Bridge device with Aside Browser is online for genuine Watch+Listen
   const bridges = await listConnectedBridges(ctx).catch(() => []);
@@ -3004,6 +4231,16 @@ app.post('/api/analyzer/run', async (req, res) => {
     analysisMode === 'ad'
       ? `You are a senior direct-response PAID ADS creative strategist auditing a PAID AD creative (Goal: ${conversionGoal}). Evaluate strictly on paid-media thumbstop, hold, offer clarity, visual proof, compliance/safe-zones, and direct-response CTA.`
       : `You are a senior ORGANIC short-form creator coach auditing an ORGANIC REEL (Primary Conversion Goal: ${conversionGoal}). Evaluate strictly on organic stop rate, retention pacing, rewatch loop, vocal/audio energy, native authenticity, and shares/saves/comments/follows.`,
+    WHITE_LABEL_RULE,
+    ANTI_SLOP_CRAFT_STANDARD,
+    EDITING_VISUAL_RUBRIC,
+    analysisMode === 'ad' ? DIRECT_RESPONSE_DOCTRINE : SHORT_FORM_MASTERY_DOCTRINE,
+    [
+      'SURGICAL AUDIT REQUIREMENTS:',
+      '- Every item in `fixesBeforePosting` MUST name an exact timestamp (e.g. "0:00–0:03", "0:14"), quote or cite the specific spoken line or visual beat causing drop-off in `issue`, and give a word-for-word cut/rewrite/visual swap in `fix` (ZERO generic advice like "improve energy" or "tighten pacing").',
+      '- Every item in `rewrittenHooks` (3) and `rewrittenCtas` (2) MUST be written strictly in the active Founder Persona\'s voice, citing the workspace\'s real Offer, Enemy, or Insider Language.',
+      '- Every `timeline` entry must correspond to a concrete second/beat with a specific retention diagnosis.',
+    ].join('\n'),
     `Video Title: "${title}" (v${latestVer.version}, file "${latestVer.originalName || latestVer.filename}").`,
     scriptHint || latestVer.transcript ? `Script / Transcript Notes:\n${scriptHint || latestVer.transcript}` : '',
     groundingBlocks,
@@ -5008,10 +6245,11 @@ app.post('/api/videos/analyze', async (req, res) => {
   // NEVER hallucinate an "Untitled video" breakdown when no transcript/caption/title was extracted!
   if (hasAnalyzableText && req.body?.provider) {
     try {
+      const richBrain = await resolveRichWorkspaceBrain(req.body || {}, entry.workspace);
       const { breakdown, engine } = await generateBreakdownForVideo(entry, {
         provider: String(req.body.provider || 'auto'),
         routingConfig: config.aiRouting,
-        workspaceProfile: req.body?.workspaceProfile || null,
+        workspaceProfile: richBrain,
         aiCtx: { ...ctx, ...resolveAsyncAiOptions(req) },
       });
       entry.breakdown = breakdown;
@@ -5156,10 +6394,7 @@ app.post('/api/videos/transcribe', async (req, res) => {
   if (reanalyze && hasAnalyzable) {
     let ctx = null;
     try {
-      let wsProfile = data.workspaceProfile && typeof data.workspaceProfile === 'object' ? data.workspaceProfile : null;
-      if (!wsProfile && (data.workspaceId || data.workspace)) {
-        wsProfile = await loadBrain(data.workspaceId || data.workspace);
-      }
+      const wsProfile = await resolveRichWorkspaceBrain(data, base.workspace);
       ctx = await resolveAiRequestContext(req);
       const resBd = await generateBreakdownForVideo(base, {
         provider,

@@ -78,7 +78,7 @@ export const CURATED_CREATORS = [
   { platform: 'youtube', handle: '@CalebRalston', name: 'Caleb Ralston', url: 'https://www.youtube.com/@CalebRalston', niche: 'Short-Form Growth', description: 'Brand strategy, personal brand content engines, and distribution systems.' },
   { platform: 'youtube', handle: '@PaddyGalloway', name: 'Paddy Galloway', url: 'https://www.youtube.com/@PaddyGalloway', niche: 'Short-Form Growth', description: 'YouTube packaging, outlier analysis, and audience retention strategy.' },
   { platform: 'tiktok', handle: '@jennyhoyoslol', name: 'Jenny Hoyos', url: 'https://www.tiktok.com/@jennyhoyoslol', niche: 'Short-Form Growth', description: 'Retention-engineered short-form storytelling and sub-60s pacing.' },
-  { platform: 'instagram', handle: '@kallaway', name: 'Kallaway', url: 'https://www.instagram.com/kallaway/reels/', niche: 'Short-Form Growth', description: 'Sandcastles-style storytelling frameworks, hooks, and AI commentary.' },
+  { platform: 'instagram', handle: '@kallaway', name: 'Kallaway', url: 'https://www.instagram.com/kallaway/reels/', niche: 'Short-Form Growth', description: 'Retention-first storytelling frameworks, hooks, and AI commentary.' },
   { platform: 'facebook', handle: '@danmartell', name: 'Dan Martell', url: 'https://www.facebook.com/danmartell/reels', niche: 'Short-Form Growth', description: 'High-retention founder clips and business systems Reels.' },
 ];
 
@@ -856,19 +856,72 @@ function scoreRelatedTerm(term, seedVolScore, seedCompScore, seed) {
   };
 }
 
-function buildDeterministicHookAngles(kw, serp, questionRows) {
+const THIRD_PARTY_BRAND_PATTERNS = [
+  [/\bvidiq\b/gi, 'SEO Intelligence'],
+  [/\bsandcastles(?:\.ai)?\b/gi, 'Story Architecture'],
+  [/\bklint(?:\.ai)?\b/gi, 'Outlier Lab'],
+  [/\bcreedom\b/gi, 'Outlier Lab'],
+  [/\bdan\s+kennedy\b/gi, 'Direct-Response'],
+  [/\battractive\s+character\b/gi, 'Founder Brand Persona'],
+];
+
+function sanitizeWhiteLabelText(raw) {
+  let out = String(raw || '');
+  for (const [re, replacement] of THIRD_PARTY_BRAND_PATTERNS) {
+    out = out.replace(re, replacement);
+  }
+  return out;
+}
+
+function durationBandLabel(sec) {
+  const d = Number(sec || 0);
+  if (!Number.isFinite(d) || d <= 0) return '';
+  if (d < 20) return `ultra_short (${Math.round(d)}s avg, <20s)`;
+  if (d <= 45) return `punchy_short (${Math.round(d)}s avg, 20–45s)`;
+  if (d <= 90) return `deep_short (${Math.round(d)}s avg, 46–90s)`;
+  if (d <= 300) return `mid_form (${(d / 60).toFixed(1)}m avg)`;
+  return `long_form (${(d / 60).toFixed(1)}m avg)`;
+}
+
+function cleanSubjectPhrase(raw, fallback = 'short-form growth') {
+  let s = String(raw || '').trim();
+  if (!s) return fallback;
+  // Strip weak/generic conversational lead-ins so rewrites stay crisp and specific
+  s = s
+    .replace(/^(?:quick\s+update\s+(?:on|about)\s+|my\s+thoughts\s+(?:on|about)\s+|talking\s+about\s+|video\s+(?:on|about)\s+|everything\s+(?:you\s+need\s+to\s+know\s+)?about\s+|why\s+|how\s+to\s+(?:do\s+|make\s+)?|tips\s+(?:for|on)\s+)/i, '')
+    .replace(/\s+(?:matters|explained|101|for\s+everyone)$/i, '')
+    .replace(/[?!.]+$/g, '')
+    .trim();
+  if (!s) s = String(raw || '').trim();
+  if (s.length > 32) {
+    const words = s.split(/\s+/);
+    let trimmed = '';
+    for (const w of words) {
+      if ((trimmed ? `${trimmed} ${w}` : w).length > 32) break;
+      trimmed = trimmed ? `${trimmed} ${w}` : w;
+    }
+    s = trimmed || s.slice(0, 32).trim();
+  }
+  return s || fallback;
+}
+
+function buildDeterministicHookAngles(kw, serp, questionRows, matchingRows = []) {
+  const subject = cleanSubjectPhrase(kw, kw);
+  const topVideo = serp.find((v) => v.views > 0);
+  const topQuestion = questionRows[0]?.keyword;
+  const topModifier = matchingRows.find((r) => r.keyword.toLowerCase() !== kw.toLowerCase())?.keyword || kw;
   const angles = [
-    `Stop doing ${kw} the hard way — here's the 3-step shortcut that actually works`,
-    `I tested the top ${kw} strategies so you don't waste 30 days`,
-    `Why 90% of creators get ${kw} wrong (and the 10-second fix)`,
+    `[Contrarian] Stop copying generic ${subject} advice — the 1 constraint killing results in 2026`,
+    `[Proof / Case Study] We ran ${subject} for 30 days and tracked every metric — here is what actually moved the needle`,
+    topVideo
+      ? `[System / Teardown] Reverse-engineering "${topVideo.title.slice(0, 44)}" (${fmtCompact(topVideo.views)} views, ${topVideo.outlierScore || 1}x outlier) into a 3-step ${subject} repeatable system`
+      : `[System / Teardown] The 3-part ${topModifier} system that cuts execution time in half without losing quality`,
+    topQuestion
+      ? `[Mistake / Warning] Everyone asks "${topQuestion}" — here is the costly mistake 90% make before step 1`
+      : `[Mistake / Warning] Fix these 3 silent ${subject} bottlenecks before you publish another post`,
+    `[Curiosity Gap] The counter-intuitive ${topModifier} switch that outperformed every standard playbook`,
   ];
-  if (questionRows[0]?.keyword) {
-    angles.push(`Answering "${questionRows[0].keyword}" in under 45 seconds with live proof`);
-  }
-  if (serp[0]?.views > 0) {
-    angles.push(`Counter-angle to "${serp[0].title.slice(0, 52)}" (${fmtCompact(serp[0].views)} views): show the exact faster workflow`);
-  }
-  return angles.slice(0, 5);
+  return angles.map(sanitizeWhiteLabelText).slice(0, 5);
 }
 
 /**
@@ -986,15 +1039,15 @@ export async function analyzeKeyword(query, { aiComplete = null, fetchImpl = fet
   recommendedTags.sort((a, b) => b.score - a.score);
 
   const serpSorted = [...serp].sort((a, b) => (b.vph - a.vph) || (b.views - a.views));
-  let outlierHookAngles = buildDeterministicHookAngles(kw, serpSorted, questionRows);
+  let outlierHookAngles = buildDeterministicHookAngles(kw, serpSorted, questionRows, matchingRows);
 
   if (typeof aiComplete === 'function') {
     const aiOut = await callAiJson(aiComplete, {
-      system: 'Return strictly valid JSON only.',
-      prompt: `Given YouTube keyword "${kw}" (overall=${overallScore}/100, competition=${competitionLabel(compScore)}) and top ranking titles:\n${serpSorted.slice(0, 5).map((v) => `- ${v.title} (${fmtCompact(v.views)} views)`).join('\n')}\nReturn JSON: {"outlierHookAngles": ["5 sharp scroll-stopping video hook angles under 16 words each"]}`,
+      system: 'You are a senior video packaging strategist. Return strictly valid JSON only. Never mention third-party tools or generic filler like "Why X Matters" or "Everything About X".',
+      prompt: `Given YouTube keyword "${kw}" (opportunity=${overallScore}/100, competition=${competitionLabel(compScore)}) and top ranking titles:\n${serpSorted.slice(0, 5).map((v) => `- ${v.title} (${fmtCompact(v.views)} views, ${v.outlierScore || 1}x outlier)`).join('\n')}\nWrite 5 genuinely scroll-stopping video hook angles under 16 words each, covering 5 distinct archetypes: Contrarian, Proof/Case Study, System/Teardown, Mistake/Warning, Curiosity Gap.\nReturn JSON: {"outlierHookAngles": ["..."]}`,
     });
     if (Array.isArray(aiOut?.data?.outlierHookAngles) && aiOut.data.outlierHookAngles.length) {
-      outlierHookAngles = aiOut.data.outlierHookAngles.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6);
+      outlierHookAngles = aiOut.data.outlierHookAngles.map((x) => sanitizeWhiteLabelText(String(x || '').trim())).filter(Boolean).slice(0, 6);
     }
   }
 
@@ -1023,19 +1076,25 @@ export async function analyzeKeyword(query, { aiComplete = null, fetchImpl = fet
   };
 }
 
+const WEAK_OPENER_RE = /^(?:quick\s+update|my\s+thoughts\s+on|talking\s+about|video\s+about|check\s+out|here\s+is|everything\s+about|why\s+.+\s+matters|tips\s+for|a\s+look\s+at|welcome\s+to|today\s+i(?:'m|\s+am))\b/i;
+
 function buildDeterministicRewrites(title, keyword) {
-  const base = (keyword || title || 'this workflow').trim();
-  const cleanBase = base.length > 34 ? base.slice(0, 34).trim() : base;
+  const subject = cleanSubjectPhrase(keyword || title, cleanSubjectPhrase(title, 'your workflow'));
   const candidates = [
-    { title: `Stop Doing ${cleanBase} Wrong (3-Step Fix)`, angle: 'Contrarian' },
-    { title: `The Exact ${cleanBase} System I Wish I Knew Earlier`, angle: 'Curiosity' },
-    { title: `7-Minute ${cleanBase} Blueprint Without Burnout`, angle: 'How-To' },
-    { title: `I Tested 5 ${cleanBase} Frameworks — Only 1 Worked`, angle: 'Proof' },
+    { title: `Stop Doing ${subject} Wrong (3-Step Fix)`, angle: 'Contrarian' },
+    { title: `I Tested 5 ${subject} Systems — Only 1 Scaled`, angle: 'Proof / Case Study' },
+    { title: `The 3-Part ${subject} Teardown (Zero Fluff)`, angle: 'System / Teardown' },
+    { title: `The Hidden ${subject} Mistake Costing You Views`, angle: 'Mistake / Warning' },
+    { title: `What Actually Works for ${subject} Without Burnout`, angle: 'Curiosity Gap' },
   ];
-  return candidates.map((c) => {
-    const scored = scoreTitleDeterministic({ title: c.title, keyword: cleanBase });
-    return { title: c.title, angle: c.angle, score: scored.titleScore };
-  }).sort((a, b) => b.score - a.score);
+  return candidates
+    .map((c) => {
+      const cleanT = sanitizeWhiteLabelText(c.title).trim();
+      const scored = scoreTitleDeterministic({ title: cleanT, keyword: subject });
+      return { title: cleanT, angle: c.angle, score: scored.titleScore };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4);
 }
 
 function scoreTitleDeterministic({
@@ -1186,10 +1245,39 @@ function scoreTitleDeterministic({
   const thumbnailScore = clamp(thumbScore, 15, 98);
 
   const ctrDrivers = titleChecks.filter((c) => c.pass).map((c) => `${c.label}: ${c.detail}`);
-  const fixes = [
-    ...titleChecks.filter((c) => !c.pass).map((c) => `${c.label}: ${c.detail}`),
-    ...seoChecklist.filter((c) => !c.pass).slice(0, 2).map((c) => `SEO: ${c.item}`),
-  ];
+  const specificFixes = [];
+  const weakOpenerMatch = t.match(WEAK_OPENER_RE);
+  if (weakOpenerMatch) {
+    specificFixes.push(`Weak opener ("${weakOpenerMatch[0]}"): cut throat-clearing and open directly with a concrete verb, stake, or contrarian claim.`);
+  }
+  if (charLen > 62) {
+    specificFixes.push(`Mobile truncation risk (${charLen} chars, ${wc} words): trim ${Math.max(1, wc - 10)} word(s) so the payoff lands inside the first 60 characters.`);
+  } else if (charLen < 22) {
+    specificFixes.push(`Too brief/vague (${wc} word${wc === 1 ? '' : 's'}, ${charLen} chars): expand to 6–11 concrete words naming the exact mechanism or result.`);
+  }
+  if (!hasNum) {
+    specificFixes.push(`Missing concrete specificity in "${t.slice(0, 44)}": anchor the claim with a real number, timeframe, or measurable stake (e.g. "3-step", "48h", "2.4x").`);
+  }
+  if (kw && kwTokens.length) {
+    const firstSixWords = words.slice(0, 6).join(' ').toLowerCase();
+    const kwEarly = kwTokens.some((tok) => firstSixWords.includes(tok));
+    if (kwInTitle && !kwEarly) {
+      specificFixes.push(`Buried payoff: primary keyword "${kw}" appears after word 6 — pull it into the opening 5 words so scrollers lock in immediately.`);
+    }
+  }
+  if (!hasContrast && !polarityEdge) {
+    specificFixes.push(`No contrast tension in "${t.slice(0, 44)}": add a clear before/after, "without X", or contrarian callout to raise click-through rate.`);
+  }
+  for (const c of titleChecks.filter((ch) => !ch.pass)) {
+    const line = `${c.label}: ${c.detail}`;
+    if (!specificFixes.some((f) => f.toLowerCase().includes(c.label.toLowerCase()))) {
+      specificFixes.push(line);
+    }
+  }
+  for (const c of seoChecklist.filter((ch) => !ch.pass).slice(0, 2)) {
+    specificFixes.push(`SEO: ${c.item}`);
+  }
+  const fixes = specificFixes.slice(0, 6).map(sanitizeWhiteLabelText);
 
   const packagingScore = clamp(Math.round(titleScore * 0.55 + seoScore * 0.25 + thumbnailScore * 0.2), 10, 99);
 
@@ -1223,18 +1311,19 @@ export async function scoreVideoPackaging(input = {}, { aiComplete = null } = {}
 
   if (typeof aiComplete === 'function' && base.title) {
     const aiOut = await callAiJson(aiComplete, {
-      system: 'Return strictly valid JSON only.',
-      prompt: `Score and rewrite this ${base.platform} video title for maximum CTR without clickbait.\nTITLE: ${base.title}\nKEYWORD: ${input.keyword || ''}\nCURRENT SCORE: ${base.titleScore}/100\nFAILED CHECKS: ${base.fixes.join('; ')}\nReturn JSON: {"rewriteCandidates": [{"title": "Under 60 chars", "angle": "Contrarian/Curiosity/Proof/How-To"}]}`,
+      system: 'You are a senior video packaging strategist. Return strictly valid JSON only. Never use generic clichés like "Why X Matters" or "Everything About X" or mention third-party tools.',
+      prompt: `Rewrite this ${base.platform} video title for maximum CTR without clickbait.\nTITLE: ${base.title}\nKEYWORD: ${input.keyword || ''}\nCURRENT SCORE: ${base.titleScore}/100 (${base.wordCount} words, ${base.charCount} chars)\nSPECIFIC ISSUES: ${base.fixes.join('; ')}\nReturn 4 genuinely sharper rewrites under 60 chars across distinct archetypes (Contrarian, Proof / Case Study, System / Teardown, Mistake / Warning, Curiosity Gap).\nReturn JSON: {"rewriteCandidates": [{"title": "Under 60 chars", "angle": "Contrarian"}]}`,
     });
     if (Array.isArray(aiOut?.data?.rewriteCandidates) && aiOut.data.rewriteCandidates.length) {
       rewriteCandidates = aiOut.data.rewriteCandidates
         .filter((r) => r && r.title)
         .slice(0, 5)
         .map((r) => {
-          const scored = scoreTitleDeterministic({ title: r.title, keyword: input.keyword || '' });
+          const cleanT = sanitizeWhiteLabelText(String(r.title).trim());
+          const scored = scoreTitleDeterministic({ title: cleanT, keyword: input.keyword || '' });
           return {
-            title: String(r.title).trim(),
-            angle: String(r.angle || 'High-CTR').trim(),
+            title: cleanT,
+            angle: sanitizeWhiteLabelText(String(r.angle || 'High-CTR').trim()),
             score: scored.titleScore,
           };
         })
@@ -1272,16 +1361,21 @@ export async function generatePackagingKit(
   let rawAi = null;
 
   if (typeof aiFn === 'function') {
-    const prompt = `You are an elite ${plat} Packaging Strategist. Generate a complete high-CTR packaging kit.
+    const prompt = `You are a senior ${plat} Packaging Strategist. Generate a complete, shoot-ready high-CTR packaging kit.
 TOPIC / IDEA: ${cleanTopic}
 PRIMARY KEYWORD: ${kw}
 ${hook ? `SEED HOOK: ${hook}` : ''}
 CHANNEL / BRAND: ${wsName}${wsAudience ? ` · AUDIENCE: ${wsAudience}` : ''}${wsOffer ? ` · OFFER: ${wsOffer}` : ''}
 
+Rules:
+- Every title MUST be under 60 chars, punchy, niche-specific, and cover 5 distinct archetypes: Contrarian, Proof / Case Study, System / Teardown, Mistake / Warning, Curiosity Gap.
+- NEVER use generic filler like "Why X Matters", "Everything About X", "game-changer", "unlock", or third-party tool names.
+- Thumbnail overlayText MUST be 2–4 bold words that amplify (never repeat) the title.
+
 Return ONLY valid JSON:
 {
   "titles": [
-    {"title": "Under 60 chars, high-CTR curiosity + clarity title", "angle": "Curiosity / Contrarian / Proof / How-To / Enemy", "whyItClicks": "1 crisp sentence"}
+    {"title": "Under 60 chars, high-CTR curiosity + clarity title", "angle": "Contrarian / Proof / Case Study / System / Teardown / Mistake / Warning / Curiosity Gap", "whyItClicks": "1 crisp sentence naming the exact psychological trigger"}
   ],
   "thumbnails": [
     {"overlayText": "2-4 bold words max (NOT repeating the title)", "visualScene": "Exact foreground subject, expression/prop, and background contrast", "curiosityHook": "Why a cold scroller stops in 0.5s"}
@@ -1290,7 +1384,7 @@ Return ONLY valid JSON:
   "tags": ["12 to 15 high-relevance search tags mixing primary keyword, long-tail modifiers, and niche terms"],
   "hashtags": ["#hashtag1", "#hashtag2", "#hashtag3", "#hashtag4", "#hashtag5"]
 }`;
-    const aiOut = await callAiJson(aiFn, { system: 'Return strictly valid JSON only.', prompt });
+    const aiOut = await callAiJson(aiFn, { system: 'Return strictly valid JSON only. Strictly white-label.', prompt });
     if (aiOut?.data) {
       engine = aiOut.engine;
       rawAi = aiOut.data;
@@ -1301,24 +1395,25 @@ Return ONLY valid JSON:
   if (Array.isArray(rawAi?.titles) && rawAi.titles.length) {
     for (const item of rawAi.titles.slice(0, 6)) {
       if (!item?.title) continue;
-      const sc = scoreTitleDeterministic({ title: item.title, keyword: kw, platform: plat });
+      const cleanT = sanitizeWhiteLabelText(String(item.title).trim());
+      const sc = scoreTitleDeterministic({ title: cleanT, keyword: kw, platform: plat });
       titles.push({
-        title: String(item.title).trim(),
-        angle: String(item.angle || 'High-CTR').trim(),
-        whyItClicks: String(item.whyItClicks || '').trim(),
+        title: cleanT,
+        angle: sanitizeWhiteLabelText(String(item.angle || 'High-CTR').trim()),
+        whyItClicks: sanitizeWhiteLabelText(String(item.whyItClicks || '').trim()),
         score: sc.titleScore,
       });
     }
   }
 
   if (!titles.length) {
-    const shortTopic = cleanTopic.length > 36 ? cleanTopic.slice(0, 36).trim() : cleanTopic;
+    const shortTopic = cleanSubjectPhrase(cleanTopic, cleanTopic.slice(0, 32));
     const templates = [
-      { title: `Stop Doing ${shortTopic} Like This (3-Step Fix)`, angle: 'Contrarian', whyItClicks: 'Interrupts status-quo assumptions with an immediate actionable fix.' },
-      { title: `I Tested ${shortTopic} for 30 Days — The Brutal Truth`, angle: 'Proof', whyItClicks: 'Signals first-hand experimentation and real stakes rather than theory.' },
-      { title: `The Exact ${shortTopic} System Nobody Talks About`, angle: 'Curiosity', whyItClicks: 'Combines high-clarity keyword with an open curiosity gap.' },
-      { title: `How to Master ${shortTopic} Without Wasting Hours`, angle: 'How-To', whyItClicks: 'Pairs direct outcome promise with explicit friction removal.' },
-      { title: `Why Most ${shortTopic} Fails (And What Works Instead)`, angle: 'Enemy', whyItClicks: 'Names a shared failure point before revealing the winning mechanism.' },
+      { title: `Stop Doing ${shortTopic} Wrong (3-Step Fix)`, angle: 'Contrarian', whyItClicks: 'Breaks the status-quo habit immediately and promises a fast 3-step correction.' },
+      { title: `I Tested ${shortTopic} for 30 Days — Real Numbers`, angle: 'Proof / Case Study', whyItClicks: 'Signals first-hand data and measurable stakes instead of recycled theory.' },
+      { title: `The 3-Part ${shortTopic} System (Full Teardown)`, angle: 'System / Teardown', whyItClicks: 'Attracts high-intent viewers looking for a concrete, repeatable operating blueprint.' },
+      { title: `The Silent ${shortTopic} Mistake Killing Results`, angle: 'Mistake / Warning', whyItClicks: 'Triggers loss aversion by naming a hidden bottleneck viewers suspect they have.' },
+      { title: `The ${shortTopic} Switch Nobody Talks About`, angle: 'Curiosity Gap', whyItClicks: 'Pairs a clear topic anchor with a sharp open loop that earns the click.' },
     ];
     titles = templates.map((item) => {
       const sc = scoreTitleDeterministic({ title: item.title, keyword: kw, platform: plat });
@@ -1329,27 +1424,28 @@ Return ONLY valid JSON:
 
   let thumbnails = Array.isArray(rawAi?.thumbnails) && rawAi.thumbnails.length
     ? rawAi.thumbnails.slice(0, 3).map((th) => ({
-        overlayText: String(th?.overlayText || '').trim(),
-        visualScene: String(th?.visualScene || '').trim(),
-        curiosityHook: String(th?.curiosityHook || '').trim(),
+        overlayText: sanitizeWhiteLabelText(String(th?.overlayText || '').trim()),
+        visualScene: sanitizeWhiteLabelText(String(th?.visualScene || '').trim()),
+        curiosityHook: sanitizeWhiteLabelText(String(th?.curiosityHook || '').trim()),
       })).filter((th) => th.overlayText || th.visualScene)
     : [];
 
   if (!thumbnails.length) {
+    const focusWord = (tokenizeKeywords(cleanTopic)[0] || cleanTopic.split(/\s+/)[0] || 'SYSTEM').toUpperCase().slice(0, 12);
     thumbnails = [
       {
-        overlayText: '3-STEP FIX',
-        visualScene: `Split-screen before/after showing messy "${cleanTopic}" on the left (red X) vs clean automated result on the right (green check).`,
+        overlayText: `3-STEP ${focusWord}`,
+        visualScene: `Split-screen before/after showing messy manual "${cleanTopic}" on the left (red X) vs clean 3-step result on the right (green check).`,
         curiosityHook: 'Instant visual contrast communicates the transformation in under 0.5 seconds.',
       },
       {
-        overlayText: 'STOP DOING THIS',
-        visualScene: `Close-up expressive reaction pointing at a single bold metric/chart for ${cleanTopic} on a dark high-contrast background.`,
-        curiosityHook: 'Pattern-interrupt warning triggers loss aversion without repeating the title.',
+        overlayText: 'THE REAL TRAP',
+        visualScene: `Close-up expressive reaction pointing at a single highlighted metric card for "${cleanTopic}" against a high-contrast dark background.`,
+        curiosityHook: 'Loss-aversion warning amplifies the title without repeating its wording.',
       },
       {
-        overlayText: 'REAL PROOF',
-        visualScene: `Clean screen-capture card highlighting a single verified outcome number for ${cleanTopic} with subtle directional arrow.`,
+        overlayText: '30-DAY DATA',
+        visualScene: `Clean screen-capture card highlighting one verified before/after metric for "${cleanTopic}" with a single bold directional arrow.`,
         curiosityHook: 'Concrete proof frame earns immediate credibility on mobile feeds.',
       },
     ];
@@ -1518,6 +1614,8 @@ function aggregateYouTubeChannels(videos, queryLabel) {
         handle: v.handle || `@${slugify(v.channel || 'creator')}`,
         url: v.channelUrl || platformProfileUrl('youtube', v.handle),
         views: [],
+        durations: [],
+        timestamps: [],
         followerCount: Number(v.followerCount || 0),
         topViews: -1,
         topVideoTitle: '',
@@ -1529,6 +1627,8 @@ function aggregateYouTubeChannels(videos, queryLabel) {
     }
     bucket.sampleCount += 1;
     if (v.views > 0) bucket.views.push(v.views);
+    if (v.duration > 0) bucket.durations.push(v.duration);
+    if (v.posted_ts > 0) bucket.timestamps.push(v.posted_ts);
     if (v.views >= bucket.topViews) {
       bucket.topViews = v.views;
       bucket.topVideoTitle = v.title;
@@ -1541,6 +1641,13 @@ function aggregateYouTubeChannels(videos, queryLabel) {
   for (const b of grouped.values()) {
     const med = b.views.length ? Math.round(median(b.views)) : 0;
     const mx = b.views.length ? Math.max(...b.views) : 0;
+    const avgDurationSec = b.durations.length ? Math.round(mean(b.durations)) : 0;
+    const sortedTs = [...b.timestamps].sort((a, c) => a - c);
+    const gaps = [];
+    for (let i = 1; i < sortedTs.length; i++) {
+      if (sortedTs[i] > sortedTs[i - 1]) gaps.push((sortedTs[i] - sortedTs[i - 1]) / 86400);
+    }
+    const cadenceDays = gaps.length ? Math.round(median(gaps) * 10) / 10 : 0;
     creators.push({
       platform: 'youtube',
       handle: b.handle,
@@ -1554,6 +1661,9 @@ function aggregateYouTubeChannels(videos, queryLabel) {
       medianViewsFormatted: med > 0 ? fmtCompact(med) : '',
       maxViews: mx,
       maxViewsFormatted: mx > 0 ? fmtCompact(mx) : '',
+      avgDurationSec,
+      durationBand: durationBandLabel(avgDurationSec),
+      cadenceDays,
       followerCount: b.followerCount,
       followers: b.followerCount > 0 ? fmtCompact(b.followerCount) : '',
       sampleCount: b.sampleCount,
@@ -1850,6 +1960,8 @@ export async function findLookalikeCreators(
         name: String(r.creator_name || r.ownerFullName || `@${rawH}`),
         url: platformProfileUrl(rPlat, rawH),
         views: [],
+        durations: [],
+        timestamps: [],
         texts: [],
         topViews: -1,
         topVideoTitle: '',
@@ -1860,7 +1972,11 @@ export async function findLookalikeCreators(
       wsByCreator.set(key, bucket);
     }
     const v = Number(r.plays ?? r.videoPlayCount ?? r.views ?? 0) || 0;
+    const dur = Number(r.duration ?? r.videoDuration ?? 0) || 0;
+    const ts = parseTimestampToEpoch(r.posted_ts ?? r.timestamp ?? r.createdAt ?? r.ts);
     if (v > 0) bucket.views.push(v);
+    if (dur > 0) bucket.durations.push(dur);
+    if (ts > 0) bucket.timestamps.push(ts);
     bucket.texts.push([r.caption, r.hook, r.title].filter(Boolean).join(' '));
     if (v >= bucket.topViews) {
       bucket.topViews = v;
@@ -1874,6 +1990,13 @@ export async function findLookalikeCreators(
   for (const b of wsByCreator.values()) {
     const med = b.views.length ? Math.round(median(b.views)) : 0;
     const mx = b.views.length ? Math.max(...b.views) : 0;
+    const avgDurationSec = b.durations.length ? Math.round(mean(b.durations)) : 0;
+    const sortedTs = [...b.timestamps].sort((a, c) => a - c);
+    const gaps = [];
+    for (let i = 1; i < sortedTs.length; i++) {
+      if (sortedTs[i] > sortedTs[i - 1]) gaps.push((sortedTs[i] - sortedTs[i - 1]) / 86400);
+    }
+    const cadenceDays = gaps.length ? Math.round(median(gaps) * 10) / 10 : 0;
     rawCards.push({
       platform: b.platform,
       handle: b.handle,
@@ -1884,6 +2007,9 @@ export async function findLookalikeCreators(
       description: b.texts.slice(0, 3).join(' ').slice(0, 220),
       medianViews: med,
       maxViews: mx,
+      avgDurationSec,
+      durationBand: durationBandLabel(avgDurationSec),
+      cadenceDays,
       followerCount: b.followers,
       followers: b.followers ? fmtCompact(b.followers) : '',
       topVideoTitle: b.topVideoTitle,
@@ -1937,13 +2063,18 @@ export async function findLookalikeCreators(
     const breakoutRatio = med > 0 && mx > 0 ? Math.round((mx / med) * 100) / 100 : 1.0;
     const blob = `${c.name || ''} ${c.description || ''} ${c.topVideoTitle || ''} ${c.niche || ''}`.toLowerCase();
     const overlap = [...seedTokens].filter((t) => blob.includes(t)).slice(0, 4);
+    const durBand = c.durationBand || durationBandLabel(c.avgDurationSec || 0);
+    const cadenceDays = Number(c.cadenceDays || 0);
 
     const parts = [];
     if (overlap.length) parts.push(`Topic overlap: ${overlap.join(', ')}`);
+    else if (c.niche) parts.push(`Niche alignment: ${c.niche}`);
+    if (durBand) parts.push(`Format: ${durBand}`);
+    if (cadenceDays > 0) parts.push(`Cadence: ~${cadenceDays}d/post`);
     if (med > 0) parts.push(`${fmtCompact(med)} median views`);
-    if (breakoutRatio >= 1.5 && mx > 0) parts.push(`${breakoutRatio.toFixed(1)}x breakout ceiling (${fmtCompact(mx)} top video)`);
-    if (!parts.length) parts.push(`Matched ${fingerprint.formatStyle} search cluster`);
-    const rationale = parts.join(' · ');
+    if (mx > 0) parts.push(`${breakoutRatio.toFixed(1)}x breakout ceiling (${fmtCompact(mx)} peak)`);
+    if (!parts.length) parts.push(`Matched ${fingerprint.formatStyle} cluster (${fingerprint.queries[0] || cleanSeed})`);
+    const rationale = sanitizeWhiteLabelText(parts.join(' · '));
 
     byKey.set(key, {
       ...c,
@@ -2491,15 +2622,30 @@ export async function spyBrandDeals(
     avgRealEngagementScore: topCreators.length ? Math.round(mean(topCreators.map((c) => c.realEngagementScore))) : 0,
   };
 
-  // Optional AI executive takeaway if aiComplete is provided
-  let note = '';
+  // Always produce a crisp, data-backed forensic executive takeaway (upgraded by aiComplete if provided)
+  const paidTotal = summary.repeatPaidPartners + summary.paidAffiliatePartners;
+  const allPromoList = [...new Set(topCreators.flatMap((c) => c.promoCodes || []))].slice(0, 4);
+  const noteParts = [];
+  if (topCreators.length) {
+    noteParts.push(`Scanned ${summary.totalPostsAnalyzed} posts across ${summary.totalCreators} creators for ${cleanBrand}`);
+    if (paidTotal > 0) {
+      noteParts.push(`${paidTotal} confirmed paid/affiliate partner${paidTotal === 1 ? '' : 's'} (${summary.repeatPaidPartners} rebooked repeat)`);
+    }
+    if (summary.likelyPaidBoosts > 0) noteParts.push(`${summary.likelyPaidBoosts} paid-boost engagement anomal${summary.likelyPaidBoosts === 1 ? 'y' : 'ies'}`);
+    if (summary.highEngagementOrganicFans > 0) noteParts.push(`${summary.highEngagementOrganicFans} high-engagement organic champion${summary.highEngagementOrganicFans === 1 ? '' : 's'}`);
+    if (allPromoList.length) noteParts.push(`active codes: ${allPromoList.join(', ')}`);
+    if (summary.campaignWaveCount > 0) noteParts.push(`${summary.campaignWaveCount} coordinated 14-day campaign wave${summary.campaignWaveCount === 1 ? '' : 's'}`);
+    noteParts.push(`avg Real Engagement Score ${summary.avgRealEngagementScore}/100`);
+  }
+  let note = noteParts.length ? sanitizeWhiteLabelText(`${noteParts.join(' · ')}.`) : `No public creator mentions returned for "${cleanBrand}".`;
+
   const aiFn = aiComplete || opts.aiComplete || null;
   if (typeof aiFn === 'function' && topCreators.length) {
     const aiOut = await callAiJson(aiFn, {
-      system: 'Return strictly valid JSON only.',
-      prompt: `Summarize the brand sponsorship strategy for "${cleanBrand}" in 1 concise sentence based on: ${JSON.stringify(summary)}. Return JSON: {"note": "..."}`,
+      system: 'Return strictly valid JSON only. Strictly white-label.',
+      prompt: `Summarize the brand sponsorship strategy for "${cleanBrand}" in 1 crisp data-backed sentence based on: ${JSON.stringify(summary)}. Return JSON: {"note": "..."}`,
     });
-    if (aiOut?.data?.note) note = String(aiOut.data.note).trim();
+    if (aiOut?.data?.note) note = sanitizeWhiteLabelText(String(aiOut.data.note).trim());
   }
 
   return {
@@ -2516,87 +2662,194 @@ export async function spyBrandDeals(
 
 /* ─────────────────────────── 2C. BUYER CONVERSATION MINER ─────────────────────────── */
 
+const NOISY_FRAGMENT_RE = /^(?:https?:\/\/|edit\s*:|tl;?dr\s*:|bump\b|thanks!?|thank you!?|same here|agreed?\.?$|following\.?$|this\.?$|^\+1\b|lol\b|lmao\b|deleted|removed)/i;
+
+function cleanConversationSentence(raw) {
+  return String(raw || '')
+    .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/^>+\s*/gm, '')
+    .replace(/[`*_~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenJaccard(a, b) {
+  const sa = new Set(String(a || '').toLowerCase().match(/[a-z0-9]{3,}/g) || []);
+  const sb = new Set(String(b || '').toLowerCase().match(/[a-z0-9]{3,}/g) || []);
+  if (!sa.size || !sb.size) return 0;
+  let inter = 0;
+  for (const w of sa) if (sb.has(w)) inter++;
+  return inter / (sa.size + sb.size - inter);
+}
+
+function isNearDuplicateQuote(candidate, acceptedList) {
+  const low = candidate.toLowerCase();
+  for (const prev of acceptedList) {
+    if (prev.toLowerCase().slice(0, 60) === low.slice(0, 60)) return true;
+    if (tokenJaccard(low, prev) >= 0.72) return true;
+  }
+  return false;
+}
+
 function heuristicMineConversations(topic, threads, comments, productA = '', productB = '') {
-  const painMarkers = ['struggle', 'frustrat', 'hate', 'problem', 'issue', 'broken', 'expensive', 'waste', 'hard to', "can't", 'cannot', 'tired of', 'annoying', 'fail', 'stuck', 'burnout', 'churn'];
-  const desireMarkers = ['wish', 'want', 'looking for', 'need', 'goal', 'hope', 'ideal', 'would love', 'trying to', 'dream'];
-  const objectionMarkers = ['scam', 'overpriced', 'worth it', 'too expensive', 'skeptic', 'trust', "don't need", 'risk', 'saturated', 'too late', 'guarantee', 'roi', "doesn't work", 'hype'];
+  const painMarkers = ['struggle', 'frustrat', 'hate', 'problem', 'issue', 'broken', 'expensive', 'waste', 'hard to', "can't", 'cannot', 'tired of', 'annoying', 'fail', 'stuck', 'burnout', 'churn', 'nightmare', 'slow', 'clunky', 'confusing'];
+  const desireMarkers = ['wish', 'want', 'looking for', 'need', 'goal', 'hope', 'ideal', 'would love', 'trying to', 'dream', 'faster way', 'simple way', 'without having to'];
+  const objectionMarkers = ['scam', 'overpriced', 'worth it', 'too expensive', 'skeptic', 'trust', "don't need", 'risk', 'saturated', 'too late', 'guarantee', 'roi', "doesn't work", 'hype', 'locked in', 'pricing', 'cancel'];
 
   const pool = [
-    ...threads.map((t) => ({ text: `${t.title}. ${t.selftext}`.trim(), url: t.url, subreddit: t.subreddit, score: t.score })),
-    ...comments.map((c) => ({ text: c.body, url: c.url, subreddit: c.subreddit, score: c.score })),
+    ...threads.map((t) => ({ text: `${t.title}. ${t.selftext}`.trim(), url: t.url, subreddit: t.subreddit, score: Number(t.score || 0) })),
+    ...comments.map((c) => ({ text: c.body, url: c.url, subreddit: c.subreddit, score: Number(c.score || 0) })),
   ];
+
+  const scoredCandidates = [];
+  for (const item of pool) {
+    const rawSentences = String(item.text || '').split(/(?<=[.!?])\s+|\n+/);
+    for (const rawS of rawSentences) {
+      const s = cleanConversationSentence(rawS);
+      if (s.length < 24 || s.length > 240) continue;
+      if (NOISY_FRAGMENT_RE.test(s)) continue;
+      const wordCount = s.split(/\s+/).filter(Boolean).length;
+      if (wordCount < 5) continue;
+
+      const low = s.toLowerCase();
+      const objHits = objectionMarkers.filter((m) => low.includes(m)).length;
+      const painHits = painMarkers.filter((m) => low.includes(m)).length;
+      const desHits = desireMarkers.filter((m) => low.includes(m)).length;
+      const totalHits = objHits + painHits + desHits;
+      if (totalHits === 0) continue;
+
+      const bucket = objHits > 0 ? 'objection' : painHits >= desHits ? 'pain' : 'desire';
+      const sweetSpotBonus = s.length >= 45 && s.length <= 190 ? 1.5 : 0;
+      const rank = totalHits * 3 + Math.log10(Math.max(1, item.score) + 2) * 1.4 + sweetSpotBonus;
+      scoredCandidates.push({
+        bucket,
+        rank,
+        entry: {
+          quote: sanitizeWhiteLabelText(s),
+          text: sanitizeWhiteLabelText(s),
+          evidence: sanitizeWhiteLabelText(s),
+          theme: topic || 'Buyer Signal',
+          category: topic || 'Buyer Signal',
+          sourceUrl: item.url,
+          url: item.url,
+          subreddit: item.subreddit,
+          score: item.score,
+        },
+      });
+    }
+  }
+
+  scoredCandidates.sort((a, b) => b.rank - a.rank);
 
   const pains = [];
   const desires = [];
   const objections = [];
   const verbatim = [];
-  const seen = new Set();
+  const acceptedTexts = [];
 
-  for (const item of pool) {
-    const sentences = String(item.text || '').split(/(?<=[.!?])\s+/);
-    for (const rawS of sentences) {
-      const s = rawS.trim();
-      if (s.length < 28 || s.length > 240) continue;
-      const low = s.toLowerCase();
-      const key = low.slice(0, 70);
-      if (seen.has(key)) continue;
-      const entry = {
-        quote: s,
-        text: s,
-        evidence: s,
-        theme: topic || 'Buyer Signal',
-        category: topic || 'Buyer Signal',
-        sourceUrl: item.url,
-        url: item.url,
-        subreddit: item.subreddit,
-        score: item.score,
-      };
-      let matched = false;
-      if (objectionMarkers.some((m) => low.includes(m)) && objections.length < 6) {
-        objections.push(entry);
-        matched = true;
-      } else if (painMarkers.some((m) => low.includes(m)) && pains.length < 6) {
-        pains.push(entry);
-        matched = true;
-      } else if (desireMarkers.some((m) => low.includes(m)) && desires.length < 6) {
-        desires.push(entry);
-        matched = true;
-      }
-      if (matched) {
-        seen.add(key);
-        if (verbatim.length < 10) verbatim.push(s);
-      }
+  for (const cand of scoredCandidates) {
+    const q = cand.entry.quote;
+    if (isNearDuplicateQuote(q, acceptedTexts)) continue;
+    if (cand.bucket === 'objection' && objections.length < 6) {
+      objections.push(cand.entry);
+      acceptedTexts.push(q);
+      if (verbatim.length < 10) verbatim.push(q);
+    } else if (cand.bucket === 'pain' && pains.length < 6) {
+      pains.push(cand.entry);
+      acceptedTexts.push(q);
+      if (verbatim.length < 10) verbatim.push(q);
+    } else if (cand.bucket === 'desire' && desires.length < 6) {
+      desires.push(cand.entry);
+      acceptedTexts.push(q);
+      if (verbatim.length < 10) verbatim.push(q);
     }
   }
 
   if (verbatim.length < 5) {
-    for (const t of threads.slice(0, 6)) {
-      if (!verbatim.includes(t.title)) verbatim.push(t.title);
+    for (const t of threads.slice(0, 8)) {
+      const cleanT = cleanConversationSentence(t.title);
+      if (cleanT.length >= 20 && !isNearDuplicateQuote(cleanT, verbatim)) {
+        verbatim.push(sanitizeWhiteLabelText(cleanT));
+      }
+      if (verbatim.length >= 8) break;
     }
   }
 
+  // Build crisp Product A vs Product B contrast findings
   const comparisonInsights = [];
   if (productA || productB) {
     const pa = productA.toLowerCase();
     const pb = productB.toLowerCase();
+    const bothHits = [];
+    const onlyAHits = [];
+    const onlyBHits = [];
+    const seenComp = [];
+
     for (const item of pool) {
-      const low = item.text.toLowerCase();
-      if ((pa && low.includes(pa)) || (pb && low.includes(pb))) {
-        comparisonInsights.push(`${item.subreddit}: ${item.text.slice(0, 220)}`);
-        if (comparisonInsights.length >= 5) break;
+      const sents = String(item.text || '').split(/(?<=[.!?])\s+|\n+/).map(cleanConversationSentence);
+      for (const s of sents) {
+        if (s.length < 24 || s.length > 230 || isNearDuplicateQuote(s, seenComp)) continue;
+        const low = s.toLowerCase();
+        const hasA = Boolean(pa && low.includes(pa));
+        const hasB = Boolean(pb && low.includes(pb));
+        if (hasA && hasB) {
+          bothHits.push({ score: item.score, text: `${productA} vs ${productB} (${item.subreddit}): "${s}"` });
+          seenComp.push(s);
+        } else if (hasA) {
+          onlyAHits.push({ score: item.score, text: `${productA} buyer signal (${item.subreddit}): "${s}"` });
+          seenComp.push(s);
+        } else if (hasB) {
+          onlyBHits.push({ score: item.score, text: `${productB} buyer signal (${item.subreddit}): "${s}"` });
+          seenComp.push(s);
+        }
       }
+    }
+    bothHits.sort((a, b) => b.score - a.score);
+    onlyAHits.sort((a, b) => b.score - a.score);
+    onlyBHits.sort((a, b) => b.score - a.score);
+
+    for (const h of bothHits.slice(0, 3)) comparisonInsights.push(sanitizeWhiteLabelText(h.text));
+    if (onlyAHits[0] && comparisonInsights.length < 5) comparisonInsights.push(sanitizeWhiteLabelText(onlyAHits[0].text));
+    if (onlyBHits[0] && comparisonInsights.length < 5) comparisonInsights.push(sanitizeWhiteLabelText(onlyBHits[0].text));
+    for (const h of [...onlyAHits.slice(1), ...onlyBHits.slice(1)]) {
+      if (comparisonInsights.length >= 5) break;
+      comparisonInsights.push(sanitizeWhiteLabelText(h.text));
     }
   }
 
+  // Ready-to-shoot hook ideas directly mirroring the mined verbatim quotes
   const hookIdeas = [];
-  if (pains[0]) hookIdeas.push(`"I kept seeing buyers complain: '${pains[0].quote.slice(0, 72)}…' — here's the fix."`);
-  if (objections[0]) hookIdeas.push(`Everyone asks if ${topic || productA || 'this'} is worth it — let's test the #1 objection live.`);
-  if (desires[0]) hookIdeas.push(`How to get "${desires[0].quote.slice(0, 68)}" without the usual trap.`);
+  const trimQuote = (q, max = 78) => {
+    const clean = String(q || '').replace(/^["“]+|["”]+$/g, '').trim();
+    return clean.length > max ? `${clean.slice(0, max - 1).trim()}…` : clean;
+  };
+  if (pains[0]) {
+    hookIdeas.push(`[Pain Mirror] "${trimQuote(pains[0].quote)}" — if this sounds familiar, stop doing the default fix and try this 3-step switch.`);
+  }
+  if (objections[0]) {
+    hookIdeas.push(`[Objection Teardown] Real buyers keep saying "${trimQuote(objections[0].quote)}" — let's stress-test whether that's actually true.`);
+  }
+  if (desires[0]) {
+    hookIdeas.push(`[Desire Blueprint] Every buyer wants this: "${trimQuote(desires[0].quote)}" — here is the exact workflow that gets you there without the usual trap.`);
+  }
+  if (productA && productB) {
+    hookIdeas.push(`[Head-to-Head Verdict] ${productA} vs ${productB}: I read real buyer complaints from ${threads.length} threads so you pick the right one in 45 seconds.`);
+  } else if (pains[1]) {
+    hookIdeas.push(`[Mistake Callout] "${trimQuote(pains[1].quote)}" — this one bottleneck is why most ${topic || 'buyers'} burn out in week 2.`);
+  }
   if (!hookIdeas.length && threads[0]) {
-    hookIdeas.push(`Real buyers on ${threads[0].subreddit} are debating "${threads[0].title.slice(0, 70)}" — here's the truth.`);
+    hookIdeas.push(`[Live Debate] Buyers on ${threads[0].subreddit} are arguing over "${trimQuote(threads[0].title)}" — here is what the data actually shows.`);
   }
 
-  return { pains, desires, objections, verbatimPhrases: verbatim.slice(0, 10), comparisonInsights, hookIdeas };
+  return {
+    pains,
+    desires,
+    objections,
+    verbatimPhrases: verbatim.slice(0, 10),
+    comparisonInsights: comparisonInsights.slice(0, 6),
+    hookIdeas: hookIdeas.slice(0, 5),
+  };
 }
 
 /**
@@ -2744,7 +2997,7 @@ Return ONLY valid JSON:
 }
 ${compInst}`;
 
-    const aiOut = await callAiJson(aiFn, { system: 'Return strictly valid JSON only.', prompt });
+    const aiOut = await callAiJson(aiFn, { system: 'Return strictly valid JSON only. Strictly white-label; never mention third-party tool names.', prompt });
     if (aiOut?.data) {
       engineUsed = aiOut.engine;
       parsed = aiOut.data;
@@ -2761,9 +3014,9 @@ ${compInst}`;
       .slice(0, 8)
       .filter((x) => x && typeof x === 'object')
       .map((item) => {
-        const q = String(item.quote || item.text || '').trim().slice(0, 320);
+        const q = sanitizeWhiteLabelText(String(item.quote || item.text || '').trim().slice(0, 320));
         if (!q) return null;
-        const theme = String(item.theme || item.category || cleanTopic || 'Buyer Signal').trim().slice(0, 80);
+        const theme = sanitizeWhiteLabelText(String(item.theme || item.category || cleanTopic || 'Buyer Signal').trim().slice(0, 80));
         const u = String(item.sourceUrl || item.url || defaultUrl).trim();
         return {
           quote: q,
@@ -2782,9 +3035,9 @@ ${compInst}`;
   let pains = cleanItems(src.pains);
   let desires = cleanItems(src.desires);
   let objections = cleanItems(src.objections);
-  let verbatim = (Array.isArray(src.verbatimPhrases) ? src.verbatimPhrases : []).map((x) => String(x || '').trim().slice(0, 220)).filter(Boolean).slice(0, 12);
-  let compInsights = (Array.isArray(src.comparisonInsights) ? src.comparisonInsights : []).map((x) => String(x || '').trim().slice(0, 280)).filter(Boolean).slice(0, 8);
-  let hookIdeas = (Array.isArray(src.hookIdeas) ? src.hookIdeas : []).map((x) => String(x || '').trim().slice(0, 220)).filter(Boolean).slice(0, 8);
+  let verbatim = (Array.isArray(src.verbatimPhrases) ? src.verbatimPhrases : []).map((x) => sanitizeWhiteLabelText(String(x || '').trim().slice(0, 220))).filter(Boolean).slice(0, 12);
+  let compInsights = (Array.isArray(src.comparisonInsights) ? src.comparisonInsights : []).map((x) => sanitizeWhiteLabelText(String(x || '').trim().slice(0, 280))).filter(Boolean).slice(0, 8);
+  let hookIdeas = (Array.isArray(src.hookIdeas) ? src.hookIdeas : []).map((x) => sanitizeWhiteLabelText(String(x || '').trim().slice(0, 220))).filter(Boolean).slice(0, 8);
 
   if (!pains.length && !desires.length) {
     pains = fb.pains;
@@ -3031,36 +3284,58 @@ export function computeAccountAudit(arg = {}, legacyHandle = '', legacyMeta = nu
   const gapLabel = medianGapDays < 0.5 ? '<0.5 days (daily+ cadence)' : `${medianGapDays.toFixed(1)} days`;
   const momSign = momentumPct >= 0 ? `+${Math.round(momentumPct)}%` : `${Math.round(momentumPct)}%`;
 
-  const strengthCandidates = [
-    [breakoutPts / 12, `Strong outlier hit rate: ${breakoutPosts.length}/${items.length} posts (${Math.round(breakoutRate * 100)}%) broke 2x+ median views (peak ${fmtCompact(maxViews)}).`],
-    [engPts / 11, `Healthy audience engagement: ${(medianEng * 100).toFixed(2)}% median engagement rate across ${viewsList.length} scored posts.`],
-    [viewStrengthPts / 10, `Consistent baseline reach: ${fmtCompact(medianViews)} median views per post (peak ${fmtCompact(maxViews)}).`],
-    [cadencePts / 9, `Disciplined publishing rhythm: median ${gapLabel} between posts across ${datedTs.length} dated uploads.`],
-    [momentumPts / 8, `Positive recent momentum: recent posts are tracking ${momSign} vs earlier baseline median views.`],
-    [topicPts / 8, topTopics.length ? `Clear positioning focus: core topic '${topTopics[0][0]}' appears in ${Math.round(topTopicShare * 100)}% of analyzed posts.` : `Analyzed ${items.length} posts with consistent niche structure.`],
-  ].sort((a, b) => b[0] - a[0]);
+  // Compute concrete hook length + winning hook archetype + winning avg duration stats
+  const topPerforming = [...items].sort((a, b) => b.views - a.views).slice(0, Math.max(2, Math.ceil(items.length / 2)));
+  const topHookWordCounts = topPerforming.map((x) => x.hook.split(/\s+/).filter(Boolean).length).filter((n) => n > 0);
+  const topHookAvgWords = topHookWordCounts.length ? Math.round(mean(topHookWordCounts)) : 0;
+  const topHookBuckets = new Map();
+  for (const x of topPerforming) {
+    const hb = classifyHookBucket(x.hook);
+    if (hb !== 'unlabeled') topHookBuckets.set(hb, (topHookBuckets.get(hb) || 0) + 1);
+  }
+  const topHookArchetype = ([...topHookBuckets.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || 'contrarian').replace(/_/g, ' ');
+  const winDurs = winners.map((w) => w.duration).filter((d) => d > 0);
+  const winAvgDurSec = winDurs.length ? Math.round(mean(winDurs)) : 0;
+  const peakPost = [...items].sort((a, b) => b.views - a.views)[0];
+  const peakHookSnippet = peakPost?.hook ? ` ("${peakPost.hook.slice(0, 42)}")` : '';
 
-  const workingWell = strengthCandidates.slice(0, 2).map(([, txt]) => txt);
+  const strengthCandidates = [
+    ['breakout', breakoutPts / 12, `Strong outlier hit rate: ${breakoutPosts.length}/${items.length} posts (${Math.round(breakoutRate * 100)}%) broke 2x+ median views (${fmtCompact(medianViews)} baseline, peak ${fmtCompact(maxViews)}).`],
+    ['engagement', engPts / 11, `Healthy audience engagement: ${(medianEng * 100).toFixed(2)}% median engagement rate across ${viewsList.length} scored posts (peak ${fmtCompact(maxViews)} views).`],
+    ['views', viewStrengthPts / 10, `Consistent baseline reach: ${fmtCompact(medianViews)} median views per post with ${fmtCompact(maxViews)} peak${peakHookSnippet}.`],
+    ['cadence', cadencePts / 9, `Disciplined publishing rhythm: median ${gapLabel} between uploads across ${datedTs.length} dated posts.`],
+    ['momentum', momentumPts / 8, `Positive recent momentum: recent half of uploads is tracking ${momSign} vs earlier baseline (${fmtCompact(medianViews)} median views).`],
+    ['topic', topicPts / 8, topTopics.length ? `Clear positioning focus: core topic '${topTopics[0][0]}' appears in ${Math.round(topTopicShare * 100)}% of ${items.length} analyzed posts.` : `Analyzed ${items.length} posts with repeatable ${topBand} structure.`],
+  ].sort((a, b) => b[1] - a[1]);
+
+  const topStrengthKeys = new Set(strengthCandidates.slice(0, 2).map(([k]) => k));
+  const workingWell = strengthCandidates.slice(0, 2).map(([, , txt]) => txt);
 
   const bottleneckCandidates = [
-    [breakoutPts / 12, `Low 2x+ breakout rate: only ${breakoutPosts.length} of ${items.length} posts (${Math.round(breakoutRate * 100)}%) outperformed 2x median (${fmtCompact(medianViews)}).`],
-    [engPts / 11, `Sub-optimal engagement density: ${(medianEng * 100).toFixed(2)}% median engagement rate indicates weaker comment/save triggers.`],
-    [cadencePts / 9, gapsDays.length ? `Inconsistent publishing cadence: median gap is ${medianGapDays.toFixed(1)} days between posts (target <=3 days for steady distribution).` : 'Missing publish cadence consistency across recent posts.'],
-    [hookDivPts / 7, `Narrow opening hook variety: only ${nonEmptyHooks.length} distinct hook pattern(s) detected across ${items.length} posts.`],
-    [momentumPts / 8, `Cooling view momentum: recent half of posts is tracking ${momSign} compared to older baseline median views.`],
-    [crossPlatPts / 6, `Single-platform dependency: content is concentrated on ${platforms.size || 1} platform (${[...platforms].sort().join(', ') || 'primary'}).`],
-  ].sort((a, b) => a[0] - b[0]);
+    ['breakout', breakoutPts / 12, `Low 2x+ outlier rate: only ${breakoutPosts.length} of ${items.length} posts (${Math.round(breakoutRate * 100)}%) beat 2x median (${fmtCompact(medianViews)} views).`],
+    ['engagement', engPts / 11, `Sub-optimal engagement density: ${(medianEng * 100).toFixed(2)}% median engagement rate across ${viewsList.length} posts signals weak comment/save triggers.`],
+    ['cadence', cadencePts / 9, gapsDays.length ? `Inconsistent publishing cadence: median gap is ${medianGapDays.toFixed(1)} days between posts (target <=3.0 days to sustain distribution).` : `Missing publish cadence consistency across ${items.length} analyzed posts (target 3–4 uploads/week).`],
+    ['hooks', hookDivPts / 7, `Narrow opening hook variety: only ${nonEmptyHooks.length} distinct hook pattern(s) detected across ${items.length} posts (top hooks average ${topHookAvgWords || 6} words).`],
+    ['momentum', momentumPts / 8, `Cooling view momentum: recent half of posts is tracking ${momSign} vs older baseline median (${fmtCompact(medianViews)} views).`],
+    ['platforms', crossPlatPts / 6, `Single-platform concentration: ${items.length} posts live on ${platforms.size || 1} platform (${[...platforms].sort().join(', ') || 'primary'}) — leaving cross-posted reach untapped.`],
+  ].sort((a, b) => a[1] - b[1]);
 
-  const holdingBack = bottleneckCandidates.slice(0, 2).map(([, txt]) => txt);
+  // Avoid contradicting topStrengthKeys when choosing the 2 bottlenecks
+  const nonContradictingBottlenecks = bottleneckCandidates.filter(([k]) => !topStrengthKeys.has(k));
+  const pickedBottlenecks = (nonContradictingBottlenecks.length >= 2 ? nonContradictingBottlenecks : bottleneckCandidates).slice(0, 2);
+  const holdingBack = pickedBottlenecks.map(([, , txt]) => txt);
 
   const bestHrLabel = bestHours[0]?.label || 'peak audience hours';
   const topKw = topTopics[0]?.[0] || 'your core niche';
+  const durDetail = winAvgDurSec > 0 ? `${topBand}, avg ${winAvgDurSec}s` : topBand;
+  const hookDetail = topHookAvgWords > 0 ? `${topHookArchetype} hooks (~${topHookAvgWords} words)` : `${topHookArchetype} hooks`;
+
   const nextThreeMoves = [
-    `Double down on your highest-yield format (${topBand}) around '${topKw}' — aim to replicate the opening 3 seconds of your ${fmtCompact(maxViews)}-view peak post.`,
-    `Fix your #1 bottleneck (${holdingBack[0].split(':')[0].toLowerCase()}) by rotating at least 3 distinct hook structures (contrarian callout, numbered list, proof-first demo) on your next 6 posts.`,
+    `Double down on your highest-yield format (${durDetail}) around '${topKw}' using ${hookDetail} — model the opening 3 seconds of your ${fmtCompact(maxViews)}-view peak post${peakHookSnippet}.`,
+    `Resolve your #1 bottleneck (${holdingBack[0].split(':')[0].toLowerCase()}) on your next 6 uploads: target >=${Math.max(25, Math.round(breakoutRate * 100) + 10)}% 2x+ outlier rate (>${fmtCompact(Math.round(medianViews * 2))} views) by testing 3 distinct opening structures (contrarian callout, numbered proof, live teardown).`,
     bestHours[0]
-      ? `Schedule your next 4 uploads near ${bestHrLabel} (your top-performing window at ${bestHours[0].medianViewsFormatted} median views) with a direct comment/save CTA.`
-      : 'Tighten posting cadence to 3–4x/week with an explicit single-action CTA in the closing 4 seconds.',
+      ? `Publish your next 4 videos near ${bestHrLabel} (your top window at ${bestHours[0].medianViewsFormatted} median views across ${bestHours[0].postCount} post${bestHours[0].postCount === 1 ? '' : 's'}) with a single explicit save/comment CTA in the final 4 seconds.`
+      : `Tighten publishing cadence from ${gapLabel} to 3–4 uploads/week (${topBand}) with a single explicit save/comment CTA in the final 4 seconds.`,
   ];
 
   const hookPatterns = [...hookCounts.entries()]

@@ -2255,29 +2255,509 @@ export function extractJsonFromText(text) {
   return null;
 }
 
-export function formatBrainContext(brain) {
-  if (!brain || typeof brain !== 'object') return '';
-  const parts = [];
-  if (brain.workspaceName || brain.name) parts.push(`Workspace: ${brain.workspaceName || brain.name}`);
-  if (brain.tagline) parts.push(`Tagline: ${brain.tagline}`);
-  if (brain.niche) parts.push(`Niche: ${brain.niche}`);
-  if (brain.voice) parts.push(`Brand Voice: ${typeof brain.voice === 'string' ? brain.voice : JSON.stringify(brain.voice).slice(0, 500)}`);
-  if (Array.isArray(brain.memories) && brain.memories.length) {
-    parts.push(
-      `Key Memories:\n- ${brain.memories
-        .slice(0, 8)
-        .map((m) => (typeof m === 'string' ? m : m.content || m.text || m.title || ''))
+// ───────────────────────── Global White-Label, Anti-Slop & Rich Brand Brain Context ─────────────────────────
+
+export const WHITE_LABEL_RULE =
+  'WHITE-LABEL RULE: Never mention external third-party SaaS tools, analytics platforms, courses, or marketing gurus by name anywhere in your output (strictly forbid: Klint, Creedom, Sandcastles, vidIQ, Dan Kennedy, Kallaway, Chase Dimond, Attractive Character). Always use Outlier Lab native terminology: "Video Breakdown Architecture", "Short-Form Mastery System", "Founder Persona", "Magnetic Story Audit", and "7 Magnetism Elements".';
+
+export const ANTI_SLOP_CRAFT_STANDARD = [
+  'CRAFT & ANTI-SLOP STANDARD (MANDATORY):',
+  '- Write like a $10,000/month direct-response strategist and the active Founder Persona — NEVER generic AI prose.',
+  '- STRICTLY BANNED CLICHÉS (never output any of these): "In today\'s fast-paced world", "game-changer", "unlock", "delve", "elevate", "revolutionize", "here\'s the thing", "let\'s dive in", "tapestry", "ever-evolving landscape", "synergy", "supercharge", "unleash", "take it to the next level".',
+  '- Ground every claim in concrete numbers, named mechanisms, specific timestamps, or verbatim phrases from the input/Brain. Zero throat-clearing, zero greetings ("Hey guys"), zero placeholders like "[insert story here]".',
+  '- Keep spoken lines crisp, rhythmic, and film-ready (jagged right edge: mix short 5-8 word punches with medium 10-14 word lines; 3rd-6th grade spoken clarity).',
+].join('\n');
+
+export const SHORT_FORM_MASTERY_DOCTRINE = [
+  'SHORT-FORM MASTERY SYSTEM (CANONICAL CRAFT RULES):',
+  '1. SIX-COMPONENT MATRIX (KEEP 4 / CHANGE 2 — NEVER CLONE 1:1): Every video separates into (1) Topic, (2) Angle, (3) Substance (facts/proof/examples), (4) Story Format, (5) Opening Hook, (6) Visual Layout. In remixes, Angle + Substance ALWAYS change to the founder\'s own voice & proof.',
+  '2. TRIPLE-HOOK ALIGNMENT & SILENT TEST (0-3s): Spoken Hook + On-Screen Title Text + Opening Visual MUST communicate the same subject & promise (same meaning, NOT identical words) so a muted viewer instantly grasps topic & stakes. Authority priority: Text -> Spoken -> Visual.',
+  '   - Spoken Hook 4 Ss Gate: Subject in line 1, Stakes (why care now), Simple vocabulary (3rd-6th grade), Super-clear syntax (~8-12 words/beat).',
+  '   - On-Screen Title Text: Max 2 lines, top-third (never covering eyes/mouth), keep semantic phrases intact, NO trailing punctuation, hold through sentence 1.',
+  '3. MODULAR SCRIPT ARCHITECTURE (45-90s SWEET SPOT):',
+  '   - Hook (1-2 lines, zero greeting) -> Lock-In Zone (2-4 lines; pick 1-2 of 6 moves: Tease Proof, Tease Transformation, Clarify Contrast, Magic Box named mechanism, Handle Predictable Objection, Double Down)',
+  '   - Body Block(s) (3-5 sentences/block; 4-Phase Value Transfer: Tease ~5s -> Sample real insight early -> Drip -> Actionable Transfer; Top-Down Order: Context -> Stakes -> Strategy -> Tactics -> Worked Example -> Principle)',
+  '   - Natural Rehook (~20-25s shot clock via genuine "this, but this" contrast — NEVER corny fake dependencies) -> Crisp Close -> Aligned CTA solving the exact acute problem made salient by the video ("Comment [KEYWORD] and I\'ll send you [specific asset]").',
+  '4. STORYTELLING & VOICE CRAFT: Audience of One (you/your), Casual Proof Drops (never fabricated stats), 3-5 sentence max credibility leash, 2x Repeater Rule (name concept -> immediately translate with plain metaphor/example), Jagged Right Edge cadence (mix short + medium lines).',
+].join('\n');
+
+export const DIRECT_RESPONSE_DOCTRINE = [
+  'DIRECT-RESPONSE, EMAIL, WEBINAR & PAID AD DOCTRINE:',
+  '1. 6-STEP STORY-TO-OFFER ARC (Emails / Carousels / VSLs): Tease (intrigue) -> Context -> Struggle (felt pain) -> Breakthrough (aha mechanism) -> Fix (tied directly to struggle) -> Pitch (single crisp CTA).',
+  '2. 7 COPY & EMAIL RULES: Start with Tension, Give the Story a Villain/Enemy, Turn Features into Concrete Scenes, Show Before -> After, Delay the Answer briefly, Use One Specific Verifiable Detail, Order = Why -> How -> What. Subject = attention; Preview Text = builds curiosity (NEVER repeats subject!).',
+  '3. LEAD-GEN 3-PART FORMULA: (1) Who SHOULD respond (hyper-specific), (2) Who should NOT respond (pre-qualifies & raises authority), (3) Tangible Incentive/Mechanism.',
+  '4. PAID / MICRO-DRAMA AD ARCHITECTURE (MESSAGING x CREATIVE): Anchor the crisis beat on the market\'s Core Wound (existential identity pain beneath surface symptom — invisibility, feeling behind/fraudulent, loss of freedom), contrast Old Way vs. Named Mechanism, show proof + ease/speed framing, close with one frictionless CTA.',
+  '5. WEBINAR / PRESENTATION ARCHITECTURE: Big Domino (one core belief knocking down all objections) -> Origin / Epiphany Bridge Story -> 3 False-Belief Secrets (Vehicle, Internal, External) -> S/A/B/C Modality Value Stack & Risk Reversal -> Ethical Urgency & CTA.',
+].join('\n');
+
+export const EDITING_VISUAL_RUBRIC = [
+  'VISUAL LAYOUT & EDITING RUBRIC (REEL ANALYZER / WATCH FRAMES):',
+  '- Frame 1 MUST start on the first meaningful syllable (cut dead air & greetings; cut "pebbles" sentence gaps before "sand" word gaps).',
+  '- Nail Hook + Lock-In (first 4 sentences) and pass the Silent Test (0-3s on-screen title max 2 lines, top-third, no trailing punctuation, aligned with spoken hook & opening visual).',
+  '- Comprehension-first visual pacing: visual change every 3-5s or layout switch every 2-3 sentences ONLY when it boosts understanding (never frantic ADHD cuts that hurt clarity).',
+  '- Captions: 1 line, 2-3 words (~18 chars), locked to one consistent plane below neckline (never hopping). Audio loudness standard: -14 LUFS, -1 dB true peak.',
+].join('\n');
+
+export const ZERODRIVE_LIBRARY_PATHS = Object.freeze({
+  router: ['_LIBRARY/ROUTER.md', 'ROUTER.md'],
+  shortForm: [
+    'Course/Kallaway-Short-Form-Launch/B-Knowledge/hooks.md',
+    'Course/Kallaway-Short-Form-Launch/B-Knowledge/storytelling.md',
+    'Course/Kallaway-Short-Form-Launch/B-Knowledge/scriptwriting-and-ctas.md',
+    'Course/Kallaway-Short-Form-Launch/B-Knowledge/editing.md',
+  ],
+  directResponse: [
+    '_SKILLS/write-marketing-emails/SKILL.md',
+    '_SKILLS/write-micro-drama-ads/SKILL.md',
+  ],
+});
+
+function asCompactText(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.replace(/\s+/g, ' ').trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) return val.map(asCompactText).filter(Boolean).join('; ');
+  if (typeof val === 'object') {
+    return Object.entries(val)
+      .map(([k, v]) => {
+        const t = asCompactText(v);
+        return t ? `${k}: ${t}` : '';
+      })
+      .filter(Boolean)
+      .join(' | ');
+  }
+  return String(val).trim();
+}
+
+function clipText(val, limit = 160) {
+  const s = asCompactText(val);
+  if (s.length <= limit) return s;
+  return `${s.slice(0, Math.max(0, limit - 1)).replace(/[\s,;:-]+$/, '')}…`;
+}
+
+function clipBlock(text, limit) {
+  if (!text || text.length <= limit) return text || '';
+  return `${text.slice(0, Math.max(0, limit - 2)).trimEnd()}…`;
+}
+
+function formatModalityTiers(modalities) {
+  if (!modalities) return '';
+  if (typeof modalities === 'string') return clipText(modalities, 160);
+  if (Array.isArray(modalities)) {
+    const items = [];
+    for (const m of modalities.slice(0, 6)) {
+      if (m && typeof m === 'object') {
+        const tier = m.tier || m.grade || '';
+        const name = m.name || m.label || m.title || m.modality || '';
+        const val = m.perceivedValue || m.value || '';
+        let piece = tier && name ? `[${tier}] ${name}` : name || tier;
+        if (val) piece += ` (${val})`;
+        if (piece.trim()) items.push(piece.trim());
+      } else {
+        const t = asCompactText(m);
+        if (t) items.push(t);
+      }
+    }
+    return clipText(items.join(', '), 200);
+  }
+  if (typeof modalities === 'object') {
+    return clipText(
+      Object.entries(modalities)
+        .map(([k, v]) => {
+          const t = asCompactText(v);
+          return t ? `${k}: ${t}` : '';
+        })
         .filter(Boolean)
-        .join('\n- ')}`
+        .join(' | '),
+      200
     );
   }
-  if (Array.isArray(brain.offers) && brain.offers.length) {
-    parts.push(
-      `Offers:\n- ${brain.offers
-        .slice(0, 5)
-        .map((o) => `${o.name || o.title || 'Offer'}: ${o.promise || o.description || ''}`)
-        .join('\n- ')}`
-    );
+  return clipText(modalities, 160);
+}
+
+export function resolveActivePersona(brainPayload, preferredId = '') {
+  const bp = brainPayload && typeof brainPayload === 'object' ? brainPayload : {};
+  const personas = Array.isArray(bp.personas) ? bp.personas.filter((p) => p && typeof p === 'object') : [];
+  const wantedId = String(preferredId || bp.activePersonaId || '').trim();
+  let persona = null;
+  if (wantedId && personas.length) {
+    persona = personas.find((p) => String(p.id || '') === wantedId) || null;
   }
-  return parts.join('\n').slice(0, 4000);
+  if (!persona) {
+    if (bp.persona && typeof bp.persona === 'object' && Object.keys(bp.persona).length) persona = { ...bp.persona };
+    else if (bp.character && typeof bp.character === 'object' && Object.keys(bp.character).length) persona = { ...bp.character };
+    else if (personas.length) persona = { ...personas[0] };
+    else persona = {};
+  } else {
+    persona = { ...persona };
+  }
+  if ((!Array.isArray(persona.voices) || !persona.voices.length) && Array.isArray(bp.voices)) {
+    persona.voices = bp.voices;
+  }
+  if ((!Array.isArray(persona.stories) || !persona.stories.length) && Array.isArray(bp.stories)) {
+    persona.stories = bp.stories;
+  }
+  if ((!Array.isArray(persona.accountHooks) || !persona.accountHooks.length) && Array.isArray(bp.accountHooks)) {
+    persona.accountHooks = bp.accountHooks;
+  }
+  return persona;
+}
+
+export function resolveTargetEntities(brainPayload, params = {}) {
+  const bp = brainPayload && typeof brainPayload === 'object' ? brainPayload : {};
+  const p = params && typeof params === 'object' ? params : {};
+  const avatars = Array.isArray(bp.avatars) ? bp.avatars.filter((a) => a && typeof a === 'object') : [];
+  const offers = Array.isArray(bp.offers) ? bp.offers.filter((o) => o && typeof o === 'object') : [];
+  const products = Array.isArray(bp.products) ? bp.products.filter((pr) => pr && typeof pr === 'object') : [];
+  const persona = resolveActivePersona(bp, p.personaId || '');
+
+  const avatarName = String(p.avatarName || p.avatar || '').trim();
+  const offerName = String(p.offerName || p.offer || '').trim();
+
+  let targetAvatar = null;
+  if (avatarName && avatars.length) {
+    const low = avatarName.toLowerCase();
+    targetAvatar =
+      avatars.find((a) => String(a.name || '').trim().toLowerCase() === low) ||
+      avatars.find((a) => String(a.name || '').toLowerCase().includes(low)) ||
+      null;
+  } else if (avatars.length) {
+    targetAvatar = avatars[0];
+  }
+
+  let targetOffer = null;
+  if (offerName && offers.length) {
+    const low = offerName.toLowerCase();
+    targetOffer =
+      offers.find((o) => String(o.name || o.title || '').trim().toLowerCase() === low) ||
+      offers.find((o) => String(o.name || o.title || '').toLowerCase().includes(low)) ||
+      null;
+  } else if (offers.length) {
+    targetOffer = offers[0];
+  } else if (bp.offer && typeof bp.offer === 'object') {
+    targetOffer = bp.offer;
+  }
+
+  let bundledProducts = [];
+  if (targetOffer && Array.isArray(targetOffer.productIds) && targetOffer.productIds.length) {
+    const wanted = new Set(targetOffer.productIds.map(String));
+    bundledProducts = products.filter((pr) => wanted.has(String(pr.id || '')));
+  }
+  if (!bundledProducts.length && products.length) {
+    bundledProducts = products.slice(0, 5);
+  }
+
+  const accountHooks = [];
+  const rawHooks = Array.isArray(persona.accountHooks) ? persona.accountHooks : [];
+  for (const h of rawHooks) {
+    if (h && typeof h === 'object') {
+      const txt = asCompactText(h.hook || h.text);
+      if (txt) {
+        accountHooks.push({
+          angle: asCompactText(h.angle || h.category || 'Brand Hook'),
+          hook: txt,
+        });
+      }
+    } else {
+      const txt = asCompactText(h);
+      if (txt) accountHooks.push({ angle: 'Brand Hook', hook: txt });
+    }
+  }
+
+  return {
+    persona,
+    avatar: targetAvatar,
+    avatarName: (targetAvatar?.name || avatarName || 'Primary Customer Avatar').trim(),
+    offer: targetOffer,
+    offerName: (targetOffer?.name || targetOffer?.title || offerName || 'Core Offer').trim(),
+    bundledProducts,
+    accountHooks,
+  };
+}
+
+export function formatTargetFocusBlock(targets = {}) {
+  const lines = [];
+  if (targets.avatar) {
+    lines.push('PRIMARY TARGET AVATAR:');
+    lines.push(JSON.stringify(targets.avatar).slice(0, 800));
+  } else if (targets.avatarName) {
+    lines.push(`PRIMARY TARGET AVATAR: ${targets.avatarName}`);
+  }
+  if (targets.offer) {
+    lines.push('PRIMARY TARGET OFFER:');
+    lines.push(JSON.stringify(targets.offer).slice(0, 750));
+  } else if (targets.offerName) {
+    lines.push(`PRIMARY TARGET OFFER: ${targets.offerName}`);
+  }
+  if (Array.isArray(targets.bundledProducts) && targets.bundledProducts.length) {
+    lines.push('BUNDLED PRODUCTS & S/A/B/C MODALITIES:');
+    lines.push(JSON.stringify(targets.bundledProducts.slice(0, 5)).slice(0, 850));
+  }
+  return lines.join('\n');
+}
+
+export function formatBrainContext(brain, { maxChars = 5400, activePersonaId = '' } = {}) {
+  if (!brain || typeof brain !== 'object') return '';
+  const bp = brain;
+  const ws = bp.workspace && typeof bp.workspace === 'object' ? bp.workspace : {};
+  const persona = resolveActivePersona(bp, activePersonaId);
+  const avatars = Array.isArray(bp.avatars) ? bp.avatars : [];
+  const products = Array.isArray(bp.products) ? bp.products : [];
+  const offers = Array.isArray(bp.offers)
+    ? bp.offers
+    : bp.offer && typeof bp.offer === 'object'
+      ? [bp.offer]
+      : [];
+  const valueLadder = Array.isArray(bp.valueLadderTiers) ? bp.valueLadderTiers : [];
+  const memories = Array.isArray(bp.memories) ? bp.memories : [];
+  const attached = Array.isArray(bp.attachedAssets)
+    ? bp.attachedAssets
+    : Array.isArray(bp.assets)
+      ? bp.assets.slice(0, 4)
+      : [];
+
+  const sections = [];
+
+  // 1. Workspace identity
+  const wsName = clipText(ws.name || bp.workspaceName || bp.name || '', 80);
+  const wsTag = clipText(ws.tagline || bp.tagline || '', 160);
+  const wsNiche = clipText(ws.niche || bp.niche || '', 120);
+  const wsLines = [];
+  if (wsName) wsLines.push(`=== WORKSPACE: ${wsName} ===`);
+  if (wsTag) wsLines.push(`Tagline: ${wsTag}`);
+  if (wsNiche) wsLines.push(`Niche: ${wsNiche}`);
+  if (wsLines.length) sections.push(wsLines.join('\n'));
+
+  // 2. Active Founder Persona, Voice Style Sheet & Sample Passages, Stories, Account Hooks (~1800 chars)
+  if (persona && Object.keys(persona).length) {
+    const pLines = ['=== FOUNDER PERSONA & VOICE STYLE SHEET ==='];
+    const pName = clipText(persona.name || '', 60);
+    const archetype = clipText(persona.archetype || '', 80);
+    const superhero = clipText(persona.superheroIdentity || persona.superhero || '', 90);
+    const theme = clipText(persona.mightyTheme || '', 130);
+    const hdr = [
+      pName ? `Founder: ${pName}` : '',
+      archetype ? `Archetype: ${archetype}` : '',
+      superhero ? `Identity: ${superhero}` : '',
+      theme ? `Mighty Theme: ${theme}` : '',
+    ].filter(Boolean);
+    if (hdr.length) pLines.push(hdr.join(' | '));
+    if (persona.identity || persona.bio || persona.backstory) {
+      pLines.push(`Bio / Positioning: ${clipText(persona.identity || persona.bio || persona.backstory, 240)}`);
+    }
+    if (persona.standFor) pLines.push(`Stand FOR: ${clipText(persona.standFor, 180)}`);
+    if (persona.standAgainst) pLines.push(`Stand AGAINST (Enemy/Villain): ${clipText(persona.standAgainst, 180)}`);
+    if (persona.polarizingBeliefs) pLines.push(`Polarizing Beliefs: ${clipText(persona.polarizingBeliefs, 180)}`);
+    if (persona.writingStyle || bp.voice) {
+      pLines.push(`Writing / Speaking Style: ${clipText(persona.writingStyle || bp.voice, 200)}`);
+    }
+
+    const voices = Array.isArray(persona.voices) ? persona.voices : [];
+    if (voices.length) {
+      const vBits = [];
+      for (const v of voices.slice(0, 4)) {
+        if (v && typeof v === 'object') {
+          const vn = clipText(v.name || v.label || v.mode || 'Voice', 45);
+          const tone = clipText(v.tone || v.description || v.style || v.context || '', 110);
+          const cadence = clipText(v.cadence || '', 80);
+          const rules = clipText(v.doRules || v.rules || '', 90);
+          const sample = clipText(v.sampleLine || (Array.isArray(v.sampleLines) ? v.sampleLines[0] : '') || v.samplePassage || '', 140);
+          const parts = [
+            tone ? `tone=${tone}` : '',
+            cadence ? `cadence=${cadence}` : '',
+            rules ? `rules=${rules}` : '',
+            sample ? `sample="${sample}"` : '',
+          ].filter(Boolean);
+          vBits.push(parts.length ? `  - ${vn}: ${parts.join(' | ')}` : `  - ${vn}`);
+        } else {
+          const t = clipText(v, 90);
+          if (t) vBits.push(`  - ${t}`);
+        }
+      }
+      if (vBits.length) pLines.push(`Voice Style Sheets & Sample Passages:\n${vBits.join('\n')}`);
+    }
+
+    const seven = persona.sevenElements || persona.elements;
+    if (seven && typeof seven === 'object' && Object.keys(seven).length) {
+      const elBits = [];
+      for (const k of ['origin', 'parables', 'miracles', 'insiderLanguage', 'dogma', 'enemies', 'flaws']) {
+        const txt = clipText(seven[k], 130);
+        if (txt) elBits.push(`  - ${k}: ${txt}`);
+      }
+      if (elBits.length) pLines.push(`7 Magnetism Elements:\n${elBits.join('\n')}`);
+    }
+
+    const profits = persona.profits;
+    if (profits && typeof profits === 'object') {
+      const prBits = ['pain', 'frustration', 'dreams']
+        .map((k) => (profits[k] ? `${k}: ${clipText(profits[k], 100)}` : ''))
+        .filter(Boolean);
+      if (prBits.length) pLines.push(`Audience Pulse: ${prBits.join(' | ')}`);
+    }
+
+    if (persona.jamesBondTest) {
+      pLines.push(`Signature Recognition Markers: ${clipText(persona.jamesBondTest, 160)}`);
+    }
+
+    const stories = Array.isArray(persona.stories) ? persona.stories : [];
+    if (stories.length) {
+      const stBits = [];
+      for (const st of stories.slice(0, 6)) {
+        if (st && typeof st === 'object') {
+          const title = clipText(st.title || st.name || 'Story', 55);
+          const fb = clipText(st.falseBelief || '', 80);
+          const summary = clipText(st.summary || st.content || st.hook || '', 120);
+          const lesson = clipText(st.lesson || st.punchline || '', 90);
+          const details = [summary, fb ? `False Belief: ${fb}` : '', lesson ? `Punchline: ${lesson}` : ''].filter(Boolean).join(' · ');
+          stBits.push(details ? `  - ${title}: ${details}` : `  - ${title}`);
+        } else {
+          const t = clipText(st, 110);
+          if (t) stBits.push(`  - ${t}`);
+        }
+      }
+      if (stBits.length) pLines.push(`Signature Stories:\n${stBits.join('\n')}`);
+    }
+
+    const accHooks = Array.isArray(persona.accountHooks) ? persona.accountHooks : [];
+    if (accHooks.length) {
+      const hBits = [];
+      for (const h of accHooks.slice(0, 8)) {
+        if (h && typeof h === 'object') {
+          const ang = clipText(h.angle || h.category || '', 24);
+          const ht = clipText(h.hook || h.text || '', 110);
+          if (ht) hBits.push(ang ? `[${ang}] ${ht}` : ht);
+        } else {
+          const ht = clipText(h, 110);
+          if (ht) hBits.push(ht);
+        }
+      }
+      if (hBits.length) pLines.push(`Brand-Owned Account Hooks: ${hBits.join(' | ')}`);
+    }
+
+    if (pLines.length > 1) sections.push(clipBlock(pLines.join('\n'), 1850));
+  }
+
+  // 3. Customer Avatars (~900 chars)
+  if (avatars.length) {
+    const aLines = ['=== CUSTOMER AVATARS ==='];
+    for (const av of avatars.slice(0, 4)) {
+      if (!av || typeof av !== 'object') continue;
+      const parts = [`• ${clipText(av.name || 'Avatar', 55)}`];
+      for (const [lbl, key, lim] of [
+        ['Role', 'occupation', 70],
+        ['Demo', 'demographics', 90],
+        ['Pain', 'pain', 130],
+        ['Pains', 'pains', 130],
+        ['Desires', 'desires', 120],
+        ['Dreams', 'dreams', 120],
+        ['False Beliefs', 'falseBeliefs', 110],
+        ['Objections', 'objections', 120],
+        ['Triggers', 'buyingTriggers', 100],
+        ['Verbatim', 'verbatimLanguage', 140],
+        ['Daily Life', 'dailyLife', 90],
+        ['Notes', 'customNotes', 90],
+      ]) {
+        const val = clipText(av[key], lim);
+        if (val) parts.push(`${lbl}: ${val}`);
+      }
+      aLines.push(parts.join(' | '));
+    }
+    if (aLines.length > 1) sections.push(clipBlock(aLines.join('\n'), 920));
+  }
+
+  // 4. Products & S/A/B/C Value Modalities (~700 chars)
+  const productNameById = new Map();
+  if (products.length) {
+    const prLines = ['=== PRODUCTS & S/A/B/C VALUE MODALITIES ==='];
+    for (const prod of products.slice(0, 6)) {
+      if (!prod || typeof prod !== 'object') continue;
+      const pname = clipText(prod.name || 'Product', 60);
+      if (prod.id) productNameById.set(String(prod.id), pname);
+      const bits = [`• ${pname}`];
+      if (prod.price) bits.push(`Price: ${clipText(prod.price, 30)}`);
+      if (prod.perceivedValue) bits.push(`Value: ${clipText(prod.perceivedValue, 35)}`);
+      if (prod.delivery) bits.push(`Delivery: ${clipText(prod.delivery, 70)}`);
+      const mods = formatModalityTiers(prod.modalities);
+      if (mods) bits.push(`Modalities: ${mods}`);
+      if (prod.description) bits.push(`Desc: ${clipText(prod.description, 110)}`);
+      prLines.push(bits.join(' | '));
+    }
+    if (prLines.length > 1) sections.push(clipBlock(prLines.join('\n'), 720));
+  }
+
+  // 5. Offers (~700 chars)
+  if (offers.length) {
+    const ofLines = ['=== OFFERS ==='];
+    for (const off of offers.slice(0, 5)) {
+      if (!off || typeof off !== 'object') continue;
+      const oname = clipText(off.name || off.title || 'Offer', 60);
+      const bits = [`• ${oname}`];
+      if (off.audience) bits.push(`Audience: ${clipText(off.audience, 80)}`);
+      if (off.corePromise || off.promise || off.transformation) {
+        bits.push(`Promise: ${clipText(off.corePromise || off.promise || off.transformation, 130)}`);
+      }
+      if (off.mechanism) bits.push(`Mechanism: ${clipText(off.mechanism, 100)}`);
+      if (Array.isArray(off.productIds) && off.productIds.length) {
+        const resolved = off.productIds.slice(0, 6).map((pid) => productNameById.get(String(pid)) || String(pid));
+        bits.push(`Bundled: ${resolved.join(', ')}`);
+      }
+      if (off.offerPrice || off.price) bits.push(`Price: ${clipText(off.offerPrice || off.price, 30)}`);
+      if (off.totalPerceivedValue) bits.push(`Total Value: ${clipText(off.totalPerceivedValue, 35)}`);
+      if (off.guarantee) bits.push(`Guarantee: ${clipText(off.guarantee, 100)}`);
+      if (off.urgency) bits.push(`Urgency: ${clipText(off.urgency, 75)}`);
+      if (off.cta) bits.push(`CTA: ${clipText(off.cta, 85)}`);
+      ofLines.push(bits.join(' | '));
+    }
+    if (ofLines.length > 1) sections.push(clipBlock(ofLines.join('\n'), 740));
+  }
+
+  // 5b. Value Ladder Tiers
+  if (valueLadder.length) {
+    const vlLines = ['=== VALUE LADDER ==='];
+    for (const tier of valueLadder.slice(0, 5)) {
+      if (!tier || typeof tier !== 'object') continue;
+      const tname = clipText(tier.name || tier.tier || 'Tier', 50);
+      const tprice = clipText(tier.price || '', 25);
+      const tdesc = clipText(tier.description || tier.goal || '', 110);
+      vlLines.push(`• ${tname}${tprice ? ` (${tprice})` : ''}${tdesc ? `: ${tdesc}` : ''}`);
+    }
+    if (vlLines.length > 1) sections.push(clipBlock(vlLines.join('\n'), 420));
+  }
+
+  // 6. Brain Memories (~650 chars)
+  if (memories.length) {
+    const mLines = ['=== BRAIN MEMORIES ==='];
+    for (const mem of memories.slice(0, 12)) {
+      if (typeof mem === 'string' && mem.trim()) {
+        mLines.push(`• ${clipText(mem, 140)}`);
+      } else if (mem && typeof mem === 'object') {
+        const cat = clipText(mem.category || 'Note', 24);
+        const title = clipText(mem.title || '', 55);
+        const content = clipText(mem.content || mem.text || '', 140);
+        if (title || content) {
+          mLines.push(title ? `• [${cat}] ${title}: ${content}` : `• [${cat}] ${content}`);
+        }
+      }
+    }
+    if (mLines.length > 1) sections.push(clipBlock(mLines.join('\n'), 680));
+  }
+
+  // 7. Attached Assets (~650 chars)
+  if (attached.length) {
+    const atLines = ['=== ATTACHED ASSETS ==='];
+    for (const asset of attached.slice(0, 4)) {
+      if (!asset || typeof asset !== 'object') continue;
+      const atype = clipText(asset.type || 'Doc', 24);
+      const title = clipText(asset.title || 'Untitled Asset', 60);
+      const content = clipText(asset.content || '', 220);
+      atLines.push(content ? `• [${atype}] ${title}: ${content}` : `• [${atype}] ${title}`);
+    }
+    if (atLines.length > 1) sections.push(clipBlock(atLines.join('\n'), 680));
+  }
+
+  const combined = sections.filter(Boolean).join('\n\n');
+  if (combined.length > maxChars) {
+    return `${combined.slice(0, Math.max(0, maxChars - 16)).trimEnd()}\n[…truncated]`;
+  }
+  return combined;
 }

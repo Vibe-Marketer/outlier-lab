@@ -593,3 +593,224 @@ test('6. Regression: ZeroDrive listDrives handles 403 scope_denied gracefully & 
     assert.ok(Date.now() - t0 < 500, 'skipBridge must skip live bridges immediately without waiting');
   `);
 });
+
+test('7. A+ Output Quality Overhaul: rich Brand Brain injection, anti-slop/white-label guards, and specialist Chat/Script/Arsenal/Breakdown builders', async () => {
+  const { formatBrainContext, ANTI_SLOP_CRAFT_STANDARD, WHITE_LABEL_RULE } = await import('../ai-router.js');
+  const {
+    buildChiefOfStaffChatPrompt,
+    normalizeChatResponse,
+    buildScriptStepPrompt,
+    normalizeScriptStepResponse,
+    buildArsenalPrompt,
+    normalizeArsenalResponse,
+    buildDeepBreakdownPrompt,
+  } = await import('../server.js');
+
+  const richBrain = {
+    workspace: { id: 'aisimple', name: 'AI Simple', tagline: 'Simplicity Scales. Complexity Kills.' },
+    personas: [
+      {
+        id: 'p1',
+        name: 'Andrew Naegele',
+        archetype: 'The Reluctant Systems Architect',
+        superheroIdentity: 'Iron Operator',
+        mightyTheme: 'Simplicity Scales. Complexity Kills.',
+        identity: 'Builder who replaces bloated agency workflows with 3-step AI operating systems.',
+        standFor: 'Practical AI systems that print revenue or buy back 15 hrs/wk.',
+        standAgainst: '47-node hype demos that break on Monday morning.',
+        writingStyle: 'Direct, punchy, short spoken sentences, zero fluff.',
+        voices: [
+          {
+            name: 'Punchy Short-Form',
+            tone: 'Direct, contrarian, grounded',
+            cadence: 'Short 6-12 word punches',
+            sampleLine: 'Kill every AI workflow that takes longer to maintain than to run.',
+          },
+        ],
+        sevenElements: {
+          origin: 'Burned 14 hours fixing a brittle automation before rebuilding on 3 clean blocks.',
+          insiderLanguage: 'Prompt Slop, One-Click Ops, The AI Simple Stack',
+          dogma: 'If an AI workflow takes longer to maintain than to run, kill it.',
+          enemies: 'Hype AI gurus selling broken 47-node toys',
+          flaws: 'Impatient with theory when a 10-minute build proves the point.',
+        },
+        stories: [
+          {
+            title: 'The 47-Node Monday Crash',
+            falseBelief: 'More nodes means a smarter system',
+            summary: 'Client lost 3 days of leads before we stripped it to 3 reliable steps.',
+            lesson: 'Reliability beats complexity every single week.',
+          },
+        ],
+        accountHooks: [
+          { angle: 'Contrarian', hook: 'Stop building 47-node AI demos that break before lunch.' },
+        ],
+      },
+    ],
+    avatars: [
+      {
+        name: 'Overloaded Agency Founder',
+        occupation: 'B2B Agency Owner ($50K-$300K/mo)',
+        pain: 'Drowning in manual fulfillment and inconsistent content.',
+        desires: 'Reclaim 15 hrs/wk and ship 5 high-converting videos weekly.',
+        objections: ['AI sounds robotic and kills my brand voice.'],
+        verbatimLanguage: ['Every AI tool I try sounds like LinkedIn cringe.'],
+      },
+    ],
+    products: [
+      {
+        id: 'prod_1',
+        name: 'AI Simple Operating Stack',
+        price: '$4,800',
+        perceivedValue: '$24,000',
+        modalities: [{ tier: 'S-Tier', name: 'Done-With-You Installation Sprint', perceivedValue: '$15,000' }],
+      },
+    ],
+    offers: [
+      {
+        name: 'AI Simple Accelerator',
+        corePromise: 'Install 3 revenue-producing AI workflows in 30 days without hiring engineers.',
+        productIds: ['prod_1'],
+        offerPrice: '$4,800',
+        totalPerceivedValue: '$24,000',
+        guarantee: 'Save 10+ hrs/wk in 30 days or we keep building free.',
+        cta: 'Comment STACK for the blueprint.',
+      },
+    ],
+    memories: [{ category: 'Proof', title: 'Client Lead Lift', content: '3.4x qualified demos in 21 days.' }],
+    attachedAssets: [{ type: 'SOP', title: 'Hook Alignment Checklist', content: 'Match 0-3s visual motion with spoken tension.' }],
+  };
+
+  // 1. Rich formatBrainContext includes ALL Brand Brain pillars
+  const ctxText = formatBrainContext(richBrain);
+  for (const needle of [
+    'Andrew Naegele',
+    'Kill every AI workflow that takes longer to maintain than to run.',
+    'The 47-Node Monday Crash',
+    'Stop building 47-node AI demos that break before lunch.',
+    'Overloaded Agency Founder',
+    'Every AI tool I try sounds like LinkedIn cringe.',
+    'Done-With-You Installation Sprint',
+    'AI Simple Accelerator',
+    '3.4x qualified demos in 21 days.',
+    'Hook Alignment Checklist',
+  ]) {
+    assert.ok(ctxText.includes(needle), `formatBrainContext missing: ${needle}`);
+  }
+
+  // 2. Chief of Staff chat supports all modes + structured memories/title/saveableMarkdown
+  for (const mode of ['chief_of_staff', 'story_interviewer', 'offer_auditor', 'content_strategist', 'persona_coach', 'offer_architect', 'coaching_bot']) {
+    const built = buildChiefOfStaffChatPrompt({
+      messages: [{ role: 'user', content: 'Audit our flagship offer hook.' }],
+      brain: richBrain,
+      mode,
+    });
+    assert.equal(built.activeMode, mode);
+    assert.ok(built.system.includes(ANTI_SLOP_CRAFT_STANDARD.slice(0, 40)));
+    assert.ok(built.system.includes(WHITE_LABEL_RULE.slice(0, 40)));
+    assert.ok(built.system.includes('Andrew Naegele'));
+  }
+  const chatNorm = normalizeChatResponse(
+    JSON.stringify({
+      reply: 'Cut the 47-node pitch and lead with the 3.4x demo lift.',
+      suggestedMemories: [{ category: 'Proof', title: 'Demo Lift', content: '3.4x qualified demos in 21 days.' }],
+      suggestedTitle: 'Offer Hook Upgrade Brief',
+      saveableMarkdown: '# Offer Hook Upgrade Brief\n\nLead with 3.4x demos.',
+    }),
+    { mode: 'offer_auditor', engine: 'test' }
+  );
+  assert.equal(chatNorm.ok, true);
+  assert.equal(chatNorm.suggestedMemories.length, 1);
+  assert.equal(chatNorm.suggestedTitle, 'Offer Hook Upgrade Brief');
+  assert.match(chatNorm.saveableMarkdown, /3\.4x demos/);
+
+  // 3. Script Builder supports research, hooks, draft/script, and fix cleanly (zero third-party guru leaks!)
+  for (const step of ['research', 'hooks', 'script', 'draft', 'fix']) {
+    const built = buildScriptStepPrompt(step, { topic: 'Why 47-node AI workflows fail', draft: 'Hey guys today we talk about AI' }, richBrain);
+    assert.ok(built.system.includes(ANTI_SLOP_CRAFT_STANDARD.slice(0, 40)));
+    assert.ok(!/using Sandcastles|Dan Kennedy magnetic/i.test(built.system), 'Must be strictly white-labeled');
+  }
+  const scriptNorm = normalizeScriptStepResponse(
+    'draft',
+    JSON.stringify({
+      title: 'Kill Your 47-Node Workflow',
+      hookVariations: [
+        { label: 'Hook A', spokenHook: 'Delete your 47-node AI workflow today.', visualCue: 'Close bloated canvas tab', onScreenText: 'KILL 47-NODE DEMOS' },
+      ],
+      script: '[0:00–0:03 HOOK]\nDelete your 47-node AI workflow today.',
+      pacingNotes: ['Hard cut at 0:03 into live 3-step screen demo'],
+      caption: 'Simplicity scales.',
+      pinnedCommentCta: 'Comment STACK for the 3-step blueprint.',
+      magnetismElementsUsed: ['Enemies', 'Dogma'],
+    }),
+    'test'
+  );
+  assert.equal(scriptNorm.hookVariations.length, 1);
+  assert.equal(scriptNorm.pinnedCommentCta, 'Comment STACK for the 3-step blueprint.');
+  assert.match(scriptNorm.fullMarkdown, /3 Scroll-Stopping Hook Variations/);
+
+  // 4. Creative Arsenal specialist prompts & structured normalizers for EVERY major toolType
+  for (const tt of [
+    'presentation',
+    'vsl',
+    'email',
+    'email_sequence',
+    'social',
+    'ads',
+    'framework',
+    'generate_persona',
+    'generate_avatar',
+    'generate_hooks',
+    'story_extractor',
+    'offer_architect',
+    'script_remix',
+    'content_calendar',
+  ]) {
+    const built = buildArsenalPrompt(tt, { topic: 'AI Simple Stack', format: 'Soap Opera Sequence', subType: 'Hook Creation' }, richBrain);
+    assert.ok(built.system.includes(ANTI_SLOP_CRAFT_STANDARD.slice(0, 40)), `${tt} missing anti-slop standard`);
+    assert.ok(built.prompt.length > 150, `${tt} prompt should be rich and specialized`);
+  }
+  const emailNorm = normalizeArsenalResponse(
+    'email',
+    { format: 'Broadcast Promo' },
+    JSON.stringify({
+      title: 'The 47-Node Crash',
+      subjectLines: ['Your 47-node AI workflow will break Monday'],
+      previewText: 'Strip it down to 3 blocks.',
+      body: 'Last week a client lost 3 days of leads.',
+      psCta: 'Reply STACK and I will send the 3-step blueprint.',
+    }),
+    'test',
+    { avatarName: 'Overloaded Agency Founder', offerName: 'AI Simple Accelerator' }
+  );
+  assert.equal(emailNorm.ok, true);
+  assert.equal(emailNorm.subjectLines.length, 1);
+  assert.match(emailNorm.fullMarkdown, /Your 47-node AI workflow will break Monday/);
+
+  // 5. Deep Breakdown prompt includes forensic verbatim rigor + anti-slop + rich Brain + Short-Form Mastery Doctrine
+  const {
+    SHORT_FORM_MASTERY_DOCTRINE,
+    DIRECT_RESPONSE_DOCTRINE,
+    EDITING_VISUAL_RUBRIC,
+    ZERODRIVE_LIBRARY_PATHS,
+  } = await import('../ai-router.js');
+  const bdBuilt = buildDeepBreakdownPrompt(
+    { creator_username: 'testcreator', transcript: 'Stop building 47-node demos. Use 3 clean blocks.', ratio: 4.2, plays: 95000 },
+    richBrain
+  );
+  assert.ok(bdBuilt.system.includes('FORENSIC RIGOR RULES'));
+  assert.ok(bdBuilt.system.includes(ANTI_SLOP_CRAFT_STANDARD.slice(0, 40)));
+  assert.ok(bdBuilt.system.includes('TRIPLE-HOOK ALIGNMENT & SILENT TEST'));
+  assert.ok(bdBuilt.prompt.includes('AI Simple Accelerator'));
+
+  // 6. Verify 100% white-labeling on distilled _LIBRARY doctrines & canonical vault paths
+  for (const doc of [SHORT_FORM_MASTERY_DOCTRINE, DIRECT_RESPONSE_DOCTRINE, EDITING_VISUAL_RUBRIC]) {
+    assert.ok(!/\b(kallaway|klint|creedom|sandcastles|vidiq|dan kennedy|chase dimond)\b/i.test(doc), 'Distilled doctrine must be 100% white-labeled');
+  }
+  assert.ok(Array.isArray(ZERODRIVE_LIBRARY_PATHS.router) && ZERODRIVE_LIBRARY_PATHS.router.includes('_LIBRARY/ROUTER.md'));
+  assert.ok(Array.isArray(ZERODRIVE_LIBRARY_PATHS.shortForm) && ZERODRIVE_LIBRARY_PATHS.shortForm.length >= 4);
+  const emailBuilt = buildArsenalPrompt('email', { topic: 'AI Simple Stack' }, richBrain);
+  assert.ok(emailBuilt.system.includes('6-STEP STORY-TO-OFFER ARC'));
+  const socialBuilt = buildArsenalPrompt('social', { topic: 'AI Simple Stack' }, richBrain);
+  assert.ok(socialBuilt.system.includes('TRIPLE-HOOK ALIGNMENT & SILENT TEST'));
+});

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 
 import {
+  CURATED_CREATORS,
   analyzeKeyword,
   scoreVideoPackaging,
   generatePackagingKit,
@@ -734,4 +735,99 @@ test('extractBrainDocument extracts structured avatar, memories, voice, and asse
   const voice = await extractBrainDocument({ filename: 'voice.txt', content: 'Keep every hook under seven words. Cut the throat clearing immediately. Show the proof in frame one.', target: 'voice' });
   assert.equal(voice.ok, true);
   assert.ok(voice.extracted.sampleLines.length >= 2);
+});
+
+test('A+ output quality: distinct archetypes, concrete fixes, noise dedup, rich lookalike/audit rationale & zero third-party leaks', async () => {
+  const leakRe = /\b(klint|creedom|sandcastles|vidiq|dan kennedy|attractive character)\b/i;
+
+  // 1. Curated catalog has zero third-party leaks
+  assert.ok(!leakRe.test(JSON.stringify(CURATED_CREATORS)), 'CURATED_CREATORS must be strictly white-label');
+
+  // 2. scoreVideoPackaging cites exact input issues (weak opener, length, missing number) and produces sharper rewrites
+  const weakEval = await scoreVideoPackaging({
+    title: 'Quick update on my thoughts about short form video packaging strategies for growing accounts faster',
+    keyword: 'short form video',
+    platform: 'youtube',
+  });
+  assert.ok(weakEval.fixes.some((f) => /weak opener/i.test(f)), 'should diagnose weak opener');
+  assert.ok(weakEval.fixes.some((f) => /truncation|chars/i.test(f)), 'should diagnose mobile truncation');
+  assert.ok(weakEval.fixes.some((f) => /specificity|number/i.test(f)), 'should diagnose missing concrete number');
+  assert.ok(weakEval.rewriteCandidates.length >= 3);
+  assert.ok(weakEval.rewriteCandidates[0].score > weakEval.titleScore, 'top rewrite must score higher than weak title');
+  assert.ok(!leakRe.test(JSON.stringify(weakEval)));
+
+  // 3. generatePackagingKit produces 5 distinct archetypes & zero generic clichés
+  const kit = await generatePackagingKit(
+    { topic: 'B2B cold outreach scripts', keyword: 'cold outreach', platform: 'youtube' },
+    { fetchImpl: async () => makeResponse(['cold outreach', ['cold outreach scripts', 'cold outreach templates']]) }
+  );
+  const angles = new Set(kit.titles.map((t) => t.angle));
+  assert.ok(angles.size >= 5, 'titles should span 5 distinct hook archetypes');
+  for (const t of kit.titles) {
+    assert.ok(!/^why .+ matters$/i.test(t.title) && !/^everything about /i.test(t.title));
+    assert.ok(t.title.length <= 65, `title should stay crisp: ${t.title}`);
+  }
+  assert.ok(!leakRe.test(JSON.stringify(kit)));
+
+  // 4. mineBuyerConversations strips noisy fragments, deduplicates near-dupes, contrasts productA vs productB & mirrors quotes in hookIdeas
+  const noisyFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('reddit.com/search.json')) {
+      return makeResponse({
+        data: {
+          children: [
+            {
+              data: {
+                id: 'n1',
+                title: 'Klaviyo vs Mailchimp for DTC retention?',
+                selftext: 'Same here. https://example.com/spam Edit: I am frustrated that Mailchimp automation keeps breaking on post-purchase flows while Klaviyo feels overpriced for lists under 5k subscribers. I am frustrated that Mailchimp automation keeps breaking on post purchase flows.',
+                subreddit: 'ecommerce',
+                author: 'dtcowner',
+                score: 112,
+                num_comments: 4,
+                created_utc: 1770000000,
+                permalink: '/r/ecommerce/comments/n1/klaviyo_vs_mailchimp/',
+              },
+            },
+          ],
+        },
+      });
+    }
+    if (u.includes('reddit.com/comments/n1.json')) return makeResponse([{}, { data: { children: [] } }]);
+    return makeResponse({ hits: [] });
+  };
+
+  const conv = await mineBuyerConversations(
+    { topic: 'ecommerce email', productA: 'Klaviyo', productB: 'Mailchimp', limit: 6 },
+    { fetchImpl: noisyFetch }
+  );
+  assert.equal(conv.ok, true);
+  assert.ok(conv.pains.length + conv.objections.length >= 1);
+  assert.ok(!conv.verbatimPhrases.some((p) => /^same here|^https?:\/\/|^edit:/i.test(p)), 'noisy fragments must be filtered');
+  assert.ok(conv.comparisonInsights.some((c) => c.includes('Klaviyo vs Mailchimp')), 'must produce explicit A vs B contrast');
+  assert.ok(conv.hookIdeas.some((h) => h.includes('Klaviyo vs Mailchimp')), 'hookIdeas should mirror head-to-head comparison');
+  assert.ok(!leakRe.test(JSON.stringify(conv)));
+
+  // 5. findLookalikeCreators cites topics + format + cadence + breakout ratio in matchReason
+  const nowSec = Math.floor(Date.now() / 1000);
+  const lk = await findLookalikeCreators(
+    {
+      seed: '@seeduser',
+      platform: 'instagram',
+      limit: 5,
+      knownReels: [
+        { creator_username: 'seeduser', platform: 'instagram', caption: 'AI workflow automation teardown for agencies', plays: 60000, duration: 35, posted_ts: nowSec - 86400 * 6 },
+        { creator_username: 'peerpro', platform: 'instagram', caption: 'AI workflow automation blueprint for founders', plays: 90000, duration: 32, posted_ts: nowSec - 86400 * 6 },
+        { creator_username: 'peerpro', platform: 'instagram', caption: 'Stop manual workflow tasks with AI automation', plays: 240000, duration: 36, posted_ts: nowSec - 86400 * 3 },
+      ],
+    },
+    { fetchImpl: async () => makeResponse('<html></html>') }
+  );
+  const peer = lk.creators.find((c) => c.handle === '@peerpro');
+  assert.ok(peer);
+  assert.ok(peer.matchReason.includes('Topic overlap:'));
+  assert.ok(peer.matchReason.includes('Format:'));
+  assert.ok(peer.matchReason.includes('Cadence:'));
+  assert.ok(peer.matchReason.includes('breakout ceiling'));
+  assert.ok(!leakRe.test(JSON.stringify(lk)));
 });
