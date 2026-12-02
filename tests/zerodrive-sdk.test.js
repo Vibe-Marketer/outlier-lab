@@ -46,17 +46,41 @@ test('1. Official @7xsystems/zerodrive-sdk constants & _APPS/OutlierLab default 
   assert.throws(() => sanitizeZeroDrivePath('../escape.mp4'), ZeroDriveStorageError);
 });
 
-test('2. OAuth authorize URL generated via ZeroDrive.buildAuthorizationUrl with app_folder=_APPS/OutlierLab & PKCE S256', async () => {
-  const res = await createZeroDriveAuthorizeUrl({
+test('2. OAuth authorize URL supports full_vault (default) and app_folder (_APPS/OutlierLab) with PKCE S256', async () => {
+  // Default: full_vault (no app_folder jail)
+  const full = await createZeroDriveAuthorizeUrl({
     workspaceId: TEST_WS,
     caller: TEST_CALLER,
     origin: 'https://outlier.aisimple.co',
   });
+  assert.equal(full.ok, true);
+  assert.equal(full.accessMode, 'full_vault');
+  assert.equal(full.rootFolder, null);
+  assert.equal(full.appFolder, '_APPS/OutlierLab');
+  const uf = new URL(full.authorizeUrl);
+  assert.equal(uf.pathname, '/oauth/authorize');
+  assert.ok(!uf.searchParams.get('scope').includes('app_folder'));
+  assert.ok(uf.searchParams.get('scope').includes('vault:read'));
+  assert.ok(uf.searchParams.get('scope').includes('sql:write'));
+  assert.equal(uf.searchParams.get('app_folder'), null);
+  assert.equal(uf.searchParams.get('code_challenge_method'), 'S256');
+  assert.ok(uf.searchParams.get('code_challenge'));
+  assert.equal(uf.searchParams.get('state'), full.state);
+
+  // Explicit app_folder mode: strict _APPS/OutlierLab jail
+  const res = await createZeroDriveAuthorizeUrl({
+    workspaceId: TEST_WS,
+    caller: TEST_CALLER,
+    origin: 'https://outlier.aisimple.co',
+    accessMode: 'app_folder',
+  });
   assert.equal(res.ok, true);
+  assert.equal(res.accessMode, 'app_folder');
   assert.equal(res.rootFolder, '_APPS/OutlierLab');
   const u = new URL(res.authorizeUrl);
   assert.equal(u.pathname, '/oauth/authorize');
   assert.equal(u.searchParams.get('app_folder'), '_APPS/OutlierLab');
+  assert.ok(u.searchParams.get('scope').includes('app_folder'));
   assert.equal(u.searchParams.get('code_challenge_method'), 'S256');
   assert.ok(u.searchParams.get('code_challenge'));
   assert.equal(u.searchParams.get('state'), res.state);
@@ -275,4 +299,112 @@ test('Vercel cannot initialize workspace membership without durable storage', as
     await assert.rejects(ensureWorkspaceMember('clickable-impact',{userId:'owner',email:'andrew@aisimple.co',emailVerified:true,provider:'clerk'}),e=>e.status===503 && e.payload.code==='workspace_storage_unavailable');
   `], {cwd:process.cwd(),env:{PATH:process.env.PATH,VERCEL:'1'},encoding:'utf8',timeout:30000});
   assert.equal(result.status,0,`${result.stdout}\n${result.stderr}`);
+});
+
+test('5. Full-vault multi-drive listing, directories, same-drive copy/move, and cross-drive 501 fallback', async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  const fvWs = 'sdk_full_vault_test_ws';
+
+  await putZeroDriveConnection(fvWs, {
+    workspaceId: fvWs,
+    encryptedTokens: {
+      accessToken: encryptSecret('zda_full_vault_tok'),
+      refreshToken: encryptSecret('zdr_full_vault_ref'),
+    },
+    expiresAt: Date.now() + 3600_000,
+    accessMode: 'full_vault',
+    rootFolder: null,
+    appFolder: '_APPS/OutlierLab',
+    aiAccessEnabled: true,
+    status: 'connected',
+  });
+
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const u = new URL(String(url));
+      const method = String(init.method || 'GET').toUpperCase();
+      calls.push({ method, path: u.pathname, search: u.search, body: init.body });
+
+      if (u.pathname === '/v1/auth/edge-read-token') {
+        return new Response(JSON.stringify({ token: 'zde_fv_edge', expires_in: 180 }), { status: 200 });
+      }
+      if (method === 'GET' && u.pathname === '/v1/drives') {
+        return Response.json({
+          drives: [
+            { id: 'primary', name: 'Primary Drive', is_primary: true },
+            { id: 'drive_b', name: 'Client Media Drive', is_primary: false },
+          ],
+        });
+      }
+      if (method === 'GET' && u.pathname === '/v1/files') {
+        return Response.json({
+          directories: [{ name: 'ClientFootage', path: 'ClientFootage' }],
+          files: [{ name: 'raw_shoot.mp4', path: 'ClientFootage/raw_shoot.mp4', size: 9999, etag: 'r2' }],
+        });
+      }
+      if (method === 'POST' && u.pathname === '/v1/files/mkdir') {
+        return Response.json({ ok: true });
+      }
+      if (method === 'POST' && (u.pathname === '/v1/files/copy' || u.pathname === '/v1/files/move')) {
+        const body = JSON.parse(String(init.body || '{}'));
+        if (body.source_drive_id && body.destination_drive_id && body.source_drive_id !== body.destination_drive_id) {
+          return Response.json({ error: 'unsupported_cross_drive' }, { status: 400 });
+        }
+        return Response.json({ ok: true, path: body.destination, size: 9999, etag: 'r3' });
+      }
+      return Response.json({ error: 'unexpected' }, { status: 404 });
+    };
+
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: fvWs, caller: TEST_CALLER });
+    const drivesRes = await adapter.listDrives();
+    assert.equal(drivesRes.connected, true);
+    assert.equal(drivesRes.drives.length, 2);
+    assert.equal(drivesRes.drives[1].id, 'drive_b');
+
+    const listRes = await adapter.listFiles('', { driveId: 'drive_b', recursive: false });
+    assert.equal(listRes.accessMode, 'full_vault');
+    assert.equal(listRes.driveId, 'drive_b');
+    assert.equal(listRes.directories.length, 1);
+    assert.equal(listRes.directories[0].path, 'ClientFootage');
+    assert.equal(listRes.items[0].path, 'ClientFootage/raw_shoot.mp4');
+    assert.equal(listRes.items[0].drive_id, 'drive_b');
+
+    // Same-drive copy -> _APPS/OutlierLab/imported/raw_shoot.mp4
+    const copyRes = await adapter.transferFile({
+      action: 'copy',
+      sourceDriveId: 'primary',
+      sourcePath: 'ClientFootage/raw_shoot.mp4',
+      destinationDriveId: 'primary',
+    });
+    assert.equal(copyRes.ok, true);
+    assert.equal(copyRes.destinationPath, '_APPS/OutlierLab/imported/raw_shoot.mp4');
+    assert.equal(copyRes.ref.drive_id, 'primary');
+
+    // Same-drive move
+    const moveRes = await adapter.transferFile({
+      action: 'move',
+      sourceDriveId: 'primary',
+      sourcePath: 'ClientFootage/raw_shoot.mp4',
+      destinationDriveId: 'primary',
+      destinationPath: '_APPS/OutlierLab/drafts/raw_shoot.mp4',
+    });
+    assert.equal(moveRes.ok, true);
+    assert.equal(moveRes.destinationPath, '_APPS/OutlierLab/drafts/raw_shoot.mp4');
+
+    // Cross-drive copy when ZeroDrive hasn't enabled cross-drive yet -> clean 501 cross_drive_transfer_not_supported
+    await assert.rejects(
+      () =>
+        adapter.transferFile({
+          action: 'copy',
+          sourceDriveId: 'drive_b',
+          sourcePath: 'ClientFootage/raw_shoot.mp4',
+          destinationDriveId: 'primary',
+        }),
+      (err) => err instanceof ZeroDriveStorageError && err.status === 501 && err.payload.code === 'cross_drive_transfer_not_supported'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    await deleteZeroDriveConnection(fvWs).catch(() => {});
+  }
 });

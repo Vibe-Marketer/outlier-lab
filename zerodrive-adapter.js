@@ -52,7 +52,9 @@ const MIRROR_ROOT = path.join(__dirname, 'data', 'zerodrive_mirror');
 export { ZERODRIVE_SDK_VERSION };
 export const ZERODRIVE_API_BASE = (getEnvValue('ZERODRIVE_API_URL') || DEFAULT_BASE_URL).replace(/\/+$/, '');
 export const ZERODRIVE_BILLING_URL = 'https://app.zerodrive.dev/#billing';
-export const DEFAULT_OAUTH_SCOPES = getEnvValue('ZERODRIVE_OAUTH_SCOPES') || DEFAULT_OAUTH_SCOPE;
+export const FULL_VAULT_OAUTH_SCOPES = 'vault:read vault:write sql:read sql:write offline_access';
+export const APP_FOLDER_OAUTH_SCOPES = DEFAULT_OAUTH_SCOPE;
+export const DEFAULT_OAUTH_SCOPES = getEnvValue('ZERODRIVE_OAUTH_SCOPES') || FULL_VAULT_OAUTH_SCOPES;
 export const DEFAULT_ROOT_FOLDER = '_APPS/OutlierLab';
 export const SINGLE_PUT_THRESHOLD_BYTES = DEFAULT_UPLOAD_CHUNK_SIZE; // 45 MB -> single PUT; >45 MB -> multipart
 export const MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024; // 16 MB per part (supports multi-GB videos)
@@ -167,22 +169,22 @@ export function safeWorkspaceId(raw) {
   );
 }
 
-export function sanitizeZeroDrivePath(rawPath, rootFolder = DEFAULT_ROOT_FOLDER) {
-  const cleanRoot =
-    String(rootFolder || DEFAULT_ROOT_FOLDER)
-      .replace(/\\/g, '/')
-      .replace(/^\/+|\/+$/g, '') || DEFAULT_ROOT_FOLDER;
+export function sanitizeVaultPath(rawPath, { rootFolder = null, allowEmpty = false } = {}) {
+  const cleanRoot = rootFolder
+    ? String(rootFolder).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    : '';
 
-  let text = String(rawPath || '').trim().replace(/\\/g, '/');
-  if (!text || text.includes('\0')) {
+  let text = String(rawPath ?? '').trim().replace(/\\/g, '/');
+  if (text.includes('\0')) {
     throw new ZeroDriveStorageError(400, { code: 'invalid_path', message: 'Provide a valid ZeroDrive path.' });
   }
   for (const prefix of ['vault:', 'zd://']) {
     if (text.startsWith(prefix)) text = text.slice(prefix.length);
   }
-  text = text.replace(/^\/+/, '');
+  text = text.replace(/^\/+|\/+$/g, '');
   const segments = text.split('/').filter(Boolean);
   if (!segments.length) {
+    if (allowEmpty) return cleanRoot || '';
     throw new ZeroDriveStorageError(400, { code: 'invalid_path', message: 'Empty ZeroDrive path.' });
   }
   for (const seg of segments) {
@@ -191,10 +193,42 @@ export function sanitizeZeroDrivePath(rawPath, rootFolder = DEFAULT_ROOT_FOLDER)
     }
   }
   const normalized = segments.join('/');
+  if (!cleanRoot) return normalized;
   if (normalized === cleanRoot || normalized.startsWith(`${cleanRoot}/`)) {
     return normalized;
   }
   return `${cleanRoot}/${normalized}`;
+}
+
+export function sanitizeZeroDrivePath(rawPath, rootFolder = DEFAULT_ROOT_FOLDER) {
+  const effectiveRoot = rootFolder === null || rootFolder === ''
+    ? null
+    : String(rootFolder || DEFAULT_ROOT_FOLDER);
+  return sanitizeVaultPath(rawPath, { rootFolder: effectiveRoot, allowEmpty: false });
+}
+
+function resolveConnectionScope(conn) {
+  if (!conn) {
+    return { accessMode: 'full_vault', rootFolder: null, appFolder: DEFAULT_ROOT_FOLDER };
+  }
+  if (conn.accessMode === 'full_vault' || conn.rootFolder === null) {
+    return {
+      accessMode: 'full_vault',
+      rootFolder: null,
+      appFolder: String(conn.appFolder || DEFAULT_ROOT_FOLDER).replace(/^\/+|\/+$/g, '') || DEFAULT_ROOT_FOLDER,
+    };
+  }
+  const rf = String(conn.rootFolder || DEFAULT_ROOT_FOLDER).replace(/^\/+|\/+$/g, '') || DEFAULT_ROOT_FOLDER;
+  return { accessMode: 'app_folder', rootFolder: rf, appFolder: rf };
+}
+
+function sanitizeDriveId(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (!/^[a-zA-Z0-9._-]{1,80}$/.test(s)) {
+    throw new ZeroDriveStorageError(400, { code: 'invalid_drive_id', message: 'Provide a valid ZeroDrive driveId.' });
+  }
+  return s;
 }
 
 export function isVideoFilename(nameOrPath) {
@@ -207,39 +241,43 @@ export function guessMimeType(nameOrPath) {
   return MIME_BY_EXT[ext] || 'application/octet-stream';
 }
 
-export function normalizeMediaRef(raw = {}, fallbackPath = '') {
+export function normalizeMediaRef(raw = {}, fallbackPath = '', fallbackDriveId = 'primary') {
   const p = String(raw.path || fallbackPath || '').trim();
+  const driveId = String(raw.drive_id || raw.driveId || fallbackDriveId || 'primary').trim() || 'primary';
   return {
     storage: 'zerodrive',
+    drive_id: driveId,
     path: p,
     item_id: String(
       raw.item_id ||
         raw.itemId ||
         raw.id ||
-        `zd_${crypto.createHash('sha1').update(p || String(Date.now())).digest('hex').slice(0, 12)}`
+        `zd_${crypto.createHash('sha1').update(`${driveId}:${p || Date.now()}`).digest('hex').slice(0, 12)}`
     ),
     revision: String(raw.revision || raw.etag || raw.rev || '1'),
     size: Number(raw.size || raw.fileSize || raw.size_bytes || 0) || 0,
   };
 }
 
-function normalizeListedItem(raw, rootFolder = DEFAULT_ROOT_FOLDER) {
+function normalizeListedItem(raw, rootFolder = DEFAULT_ROOT_FOLDER, driveId = 'primary') {
   const rawPath = String(raw.path || raw.key || raw.name || '').trim().replace(/^\/+/, '');
   const fullPath =
-    rawPath.startsWith(`${rootFolder}/`) || rawPath === rootFolder
+    !rootFolder || rawPath.startsWith(`${rootFolder}/`) || rawPath === rootFolder
       ? rawPath
       : `${rootFolder}/${rawPath}`;
   const name = String(raw.name || path.basename(fullPath) || '').trim();
   const isVideo = isVideoFilename(name || fullPath);
+  const resolvedDrive = String(raw.drive_id || raw.driveId || driveId || 'primary').trim() || 'primary';
   return {
     storage: 'zerodrive',
+    drive_id: resolvedDrive,
     path: fullPath,
     name,
     item_id: String(
       raw.item_id ||
         raw.itemId ||
         raw.id ||
-        `zd_${crypto.createHash('sha1').update(fullPath).digest('hex').slice(0, 12)}`
+        `zd_${crypto.createHash('sha1').update(`${resolvedDrive}:${fullPath}`).digest('hex').slice(0, 12)}`
     ),
     revision: String(raw.revision || raw.etag || raw.rev || '1'),
     size: Number(raw.size || raw.size_bytes || 0) || 0,
@@ -467,10 +505,19 @@ function sanitizeReturnTo(raw) {
   return s;
 }
 
-export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin, returnTo = '/#/settings' }) {
+export async function createZeroDriveAuthorizeUrl({
+  workspaceId,
+  caller,
+  origin,
+  accessMode = 'full_vault',
+  returnTo = '/#/settings',
+}) {
   const membership = await ensureWorkspaceMember(workspaceId, caller);
   const safeOrigin = String(origin || 'https://outlier.aisimple.co').replace(/\/+$/, '');
   const redirectUri = getEnvValue('ZERODRIVE_REDIRECT_URI') || `${safeOrigin}/api/zerodrive/callback`;
+  const mode = String(accessMode || 'full_vault').trim().toLowerCase() === 'app_folder' ? 'app_folder' : 'full_vault';
+  const scope = mode === 'app_folder' ? APP_FOLDER_OAUTH_SCOPES : FULL_VAULT_OAUTH_SCOPES;
+
   const { clientId, source: clientSource } = await resolveZeroDriveOAuthClient(redirectUri, { allowRegister: true });
   if (!clientId) {
     throw new ZeroDriveStorageError(502, {
@@ -482,8 +529,8 @@ export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin,
   const { url, state, codeVerifier } = await ZeroDrive.buildAuthorizationUrl({
     clientId,
     redirectUri,
-    scope: DEFAULT_OAUTH_SCOPES,
-    appFolder: DEFAULT_ROOT_FOLDER,
+    scope,
+    ...(mode === 'app_folder' ? { appFolder: DEFAULT_ROOT_FOLDER } : {}),
     appName: 'OutlierLab',
     baseUrl: ZERODRIVE_API_BASE,
   });
@@ -498,6 +545,7 @@ export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin,
     redirectUri,
     clientId,
     clientSource,
+    accessMode: mode,
     returnTo: sanitizeReturnTo(returnTo),
     createdAt: now,
     expiresAt: now + OAUTH_STATE_TTL_MS,
@@ -509,8 +557,10 @@ export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin,
     authorizeUrl: url,
     state,
     redirectUri,
-    scope: DEFAULT_OAUTH_SCOPES,
-    rootFolder: DEFAULT_ROOT_FOLDER,
+    scope,
+    accessMode: mode,
+    rootFolder: mode === 'app_folder' ? DEFAULT_ROOT_FOLDER : null,
+    appFolder: DEFAULT_ROOT_FOLDER,
     clientSource,
     sdkVersion: ZERODRIVE_SDK_VERSION,
   };
@@ -562,8 +612,8 @@ export async function completeZeroDriveOAuthCallback({ code, state }) {
   const expiresAt = Number(tokens.expiresAt) || Date.now() + 3600_000;
 
   let accountEmail = saved.email || '';
-  let rootFolder =
-    String(tokens.rootFolder || DEFAULT_ROOT_FOLDER).replace(/^\/+|\/+$/g, '') || DEFAULT_ROOT_FOLDER;
+  const requestedMode = saved.accessMode === 'app_folder' ? 'app_folder' : 'full_vault';
+  let grantedRoot = tokens.rootFolder ? String(tokens.rootFolder).replace(/^\/+|\/+$/g, '') : '';
   let aiAccessEnabled =
     tokens.aiAccessEnabled !== null && tokens.aiAccessEnabled !== undefined ? Boolean(tokens.aiAccessEnabled) : true;
 
@@ -576,13 +626,16 @@ export async function completeZeroDriveOAuthCallback({ code, state }) {
       const info = await uiRes.json().catch(() => ({}));
       if (info.email) accountEmail = String(info.email).trim();
       if (info.root_folder || info.app_folder) {
-        rootFolder = String(info.root_folder || info.app_folder).replace(/^\/+|\/+$/g, '') || rootFolder;
+        grantedRoot = String(info.root_folder || info.app_folder).replace(/^\/+|\/+$/g, '') || grantedRoot;
       }
       if (info.ai_access_enabled !== undefined) {
         aiAccessEnabled = Boolean(info.ai_access_enabled);
       }
     }
   } catch {}
+
+  const effectiveMode = requestedMode === 'app_folder' || grantedRoot ? 'app_folder' : 'full_vault';
+  const rootFolder = effectiveMode === 'app_folder' ? grantedRoot || DEFAULT_ROOT_FOLDER : null;
 
   const connDoc = {
     workspaceId: saved.workspaceId,
@@ -593,7 +646,9 @@ export async function completeZeroDriveOAuthCallback({ code, state }) {
     oauthClientId: clientId,
     oauthRedirectUri: saved.redirectUri || '',
     expiresAt,
+    accessMode: effectiveMode,
     rootFolder,
+    appFolder: DEFAULT_ROOT_FOLDER,
     aiAccessEnabled,
     changesCursor: '',
     accountEmail,
@@ -611,7 +666,9 @@ export async function completeZeroDriveOAuthCallback({ code, state }) {
     workspaceId: saved.workspaceId,
     returnTo: saved.returnTo || '/#/settings',
     accountEmail,
+    accessMode: effectiveMode,
     rootFolder,
+    appFolder: DEFAULT_ROOT_FOLDER,
     aiAccessEnabled,
   };
 }
@@ -866,6 +923,7 @@ export class ZeroDriveStorageAdapter {
     ]);
     const oauthConfigured = isZeroDriveOAuthConfigured();
     const connected = Boolean(conn && conn.encryptedTokens?.accessToken && conn.status !== 'disconnected');
+    const scopeInfo = resolveConnectionScope(connected ? conn : null);
     return {
       ok: true,
       workspaceId: this.workspaceId,
@@ -873,7 +931,9 @@ export class ZeroDriveStorageAdapter {
       configured: oauthConfigured || connected,
       mode: connected ? 'zerodrive_oauth' : 'disconnected',
       status: connected ? conn.status || 'connected' : 'disconnected',
-      rootFolder: conn?.rootFolder || DEFAULT_ROOT_FOLDER,
+      accessMode: scopeInfo.accessMode,
+      rootFolder: scopeInfo.rootFolder,
+      appFolder: scopeInfo.appFolder,
       aiAccessEnabled: conn ? Boolean(conn.aiAccessEnabled !== false) : true,
       changesCursor: conn?.changesCursor || '',
       accountEmail: conn?.accountEmail || '',
@@ -888,6 +948,56 @@ export class ZeroDriveStorageAdapter {
       multipartPartSizeBytes: MULTIPART_PART_SIZE_BYTES,
       billingUrl: ZERODRIVE_BILLING_URL,
     };
+  }
+
+  async listDrives() {
+    await this._requireMember();
+    const conn = await getZeroDriveConnection(this.workspaceId);
+    const defaultDrives = [{ id: 'primary', name: 'Primary Drive', isPrimary: true }];
+    if (!conn || !conn.encryptedTokens?.accessToken) {
+      return {
+        ok: true,
+        connected: false,
+        accessMode: 'full_vault',
+        drives: defaultDrives,
+      };
+    }
+    const scopeInfo = resolveConnectionScope(conn);
+    try {
+      const { data } = await this._withSdk((client) => client.drives.list());
+      const rawDrives = Array.isArray(data?.drives || data?.items || data)
+        ? data?.drives || data?.items || data
+        : [];
+      const drives = rawDrives
+        .filter((d) => d && (d.id || d.drive_id))
+        .map((d, idx) => {
+          const id = String(d.id || d.drive_id || 'primary').trim();
+          const stats = d.stats && typeof d.stats === 'object' ? d.stats : {};
+          return {
+            id,
+            name: String(d.name || d.label || (id === 'primary' ? 'Primary Drive' : id)).trim(),
+            isPrimary: Boolean(d.is_primary ?? d.isPrimary ?? d.is_default ?? (id === 'primary' || idx === 0)),
+            usedBytes: typeof d.used_bytes === 'number' ? d.used_bytes : typeof stats.used_bytes === 'number' ? stats.used_bytes : undefined,
+            quotaBytes: typeof d.quota_bytes === 'number' ? d.quota_bytes : undefined,
+          };
+        });
+      return {
+        ok: true,
+        connected: true,
+        accessMode: scopeInfo.accessMode,
+        drives: drives.length ? drives : defaultDrives,
+      };
+    } catch (err) {
+      if (err instanceof ZeroDriveStorageError && (err.status === 404 || err.status === 501)) {
+        return {
+          ok: true,
+          connected: true,
+          accessMode: scopeInfo.accessMode,
+          drives: defaultDrives,
+        };
+      }
+      throw err;
+    }
   }
 
   // ── Upload lifecycle (<= 45 MB single PUT via /v1/files/upload-urls, > 45 MB multipart) ──
@@ -1104,17 +1214,21 @@ export class ZeroDriveStorageAdapter {
     return normalizeMediaRef({ ...(data || {}), size: data?.size || buf.length }, targetPath);
   }
 
-  // ── Streaming, Listing, Changes Sync & Deletion via @7xsystems/zerodrive-sdk ──
+  // ── Streaming, Listing, Changes Sync, Deletion & Copy/Move via @7xsystems/zerodrive-sdk ──
 
-  async getStreamUrl(relPath) {
+  async getStreamUrl(relPath, { driveId = '' } = {}) {
     await this._requireMember();
     const conn = await this._requireConnection();
-    const safePath = sanitizeZeroDrivePath(relPath, conn.rootFolder || DEFAULT_ROOT_FOLDER);
+    const scopeInfo = resolveConnectionScope(conn);
+    const cleanDriveId = sanitizeDriveId(driveId);
+    const safePath = sanitizeVaultPath(relPath, { rootFolder: scopeInfo.rootFolder });
+    const dlOpts = { ttlSeconds: 900, ...(cleanDriveId ? { driveId: cleanDriveId } : {}) };
 
     try {
-      const { data } = await this._withSdk((client) => client.files.downloadUrl(safePath, { ttlSeconds: 900 }));
+      const { data } = await this._withSdk((client) => client.files.downloadUrl(safePath, dlOpts));
       return {
         ok: true,
+        driveId: cleanDriveId || 'primary',
         path: safePath,
         url: data.url || data.download_url || data.downloadUrl,
         expiresAt: data.expires_at || data.expiresAt || Date.now() + 15 * 60_000,
@@ -1123,10 +1237,13 @@ export class ZeroDriveStorageAdapter {
     } catch (err) {
       // Fallback to edge read token fast path if download-url is unavailable
       if (err instanceof ZeroDriveStorageError && (err.status === 404 || err.status === 501)) {
-        const { data: token } = await this._withSdk((client) => client.getEdgeReadToken({ ttlSeconds: 180 }));
-        const edgeUrl = `${ZERODRIVE_API_BASE}/v1/files/content?path=${encodeURIComponent(safePath)}&token=${encodeURIComponent(String(token || ''))}`;
+        const { data: token } = await this._withSdk((client) =>
+          client.getEdgeReadToken({ ttlSeconds: 180, ...(cleanDriveId ? { driveId: cleanDriveId } : {}) })
+        );
+        const edgeUrl = `${ZERODRIVE_API_BASE}/v1/files/content?path=${encodeURIComponent(safePath)}${cleanDriveId ? `&drive_id=${encodeURIComponent(cleanDriveId)}` : ''}&token=${encodeURIComponent(String(token || ''))}`;
         return {
           ok: true,
+          driveId: cleanDriveId || 'primary',
           path: safePath,
           url: edgeUrl,
           expiresAt: Date.now() + 180_000,
@@ -1137,14 +1254,17 @@ export class ZeroDriveStorageAdapter {
     }
   }
 
-  async syncChanges(cursorOverride = null) {
+  async syncChanges(cursorOverride = null, { driveId = '' } = {}) {
     await this._requireMember();
     const conn = await this._requireConnection();
+    const scopeInfo = resolveConnectionScope(conn);
+    const cleanDriveId = sanitizeDriveId(driveId);
     const cursor = cursorOverride !== null ? String(cursorOverride) : String(conn.changesCursor || '');
     const { data } = await this._withSdk((client) =>
       client.changes(cursor || undefined, {
         limit: 100,
-        prefix: conn.rootFolder || DEFAULT_ROOT_FOLDER,
+        ...(scopeInfo.rootFolder ? { prefix: scopeInfo.rootFolder } : {}),
+        ...(cleanDriveId ? { driveId: cleanDriveId } : {}),
       })
     );
     const nextCursor = String(data.next_cursor || data.nextCursor || data.cursor || cursor);
@@ -1194,7 +1314,8 @@ export class ZeroDriveStorageAdapter {
               size: stat?.size || 0,
               modifiedAt: stat ? stat.mtime.toISOString() : new Date().toISOString(),
             },
-            DEFAULT_ROOT_FOLDER
+            DEFAULT_ROOT_FOLDER,
+            'primary'
           );
           if (kind !== 'video' || item.isVideo) items.push(item);
         }
@@ -1204,26 +1325,33 @@ export class ZeroDriveStorageAdapter {
     return items;
   }
 
-  async listFiles(prefix = '', { kind = 'all', sync = false } = {}) {
+  async listFiles(prefix = '', { kind = 'all', sync = false, driveId = '', recursive = true } = {}) {
     await this._requireMember();
     const conn = await getZeroDriveConnection(this.workspaceId);
+    const cleanDriveId = sanitizeDriveId(driveId);
+    const effectiveDriveId = cleanDriveId || 'primary';
     if (!conn || !conn.encryptedTokens?.accessToken) {
       const localItems = await this._listLocalMirrorFallback(kind);
       return {
         ok: true,
         connected: false,
-        rootFolder: DEFAULT_ROOT_FOLDER,
+        accessMode: 'full_vault',
+        driveId: effectiveDriveId,
+        prefix: '',
+        rootFolder: null,
+        appFolder: DEFAULT_ROOT_FOLDER,
         changesCursor: '',
+        directories: [],
         items: localItems,
         files: localItems,
       };
     }
 
-    const rootFolder = conn.rootFolder || DEFAULT_ROOT_FOLDER;
+    const scopeInfo = resolveConnectionScope(conn);
     let changesCursor = conn.changesCursor || '';
     if (sync) {
       try {
-        const synced = await this.syncChanges(changesCursor);
+        const synced = await this.syncChanges(changesCursor, { driveId: cleanDriveId });
         changesCursor = synced.cursor || changesCursor;
       } catch (err) {
         if (err instanceof ZeroDriveStorageError && err.status !== 404 && err.status !== 501) {
@@ -1232,15 +1360,42 @@ export class ZeroDriveStorageAdapter {
       }
     }
 
-    const queryPrefix = prefix ? sanitizeZeroDrivePath(prefix, rootFolder) : rootFolder;
-    const { data } = await this._withSdk((client) => client.files.list(queryPrefix, { recursive: true }));
+    const cleanPrefix = sanitizeVaultPath(prefix, { rootFolder: scopeInfo.rootFolder, allowEmpty: true });
+    const listTarget = cleanPrefix || (scopeInfo.rootFolder ? scopeInfo.rootFolder : '/');
+    const listOpts = {
+      recursive: Boolean(recursive),
+      ...(cleanDriveId ? { driveId: cleanDriveId } : {}),
+    };
+    const { data } = await this._withSdk((client) => client.files.list(listTarget, listOpts));
 
+    const rawDirs = Array.isArray(data.directories) ? data.directories : [];
     const rawItems = Array.isArray(data.files || data.items || data.entries)
       ? data.files || data.items || data.entries
       : [];
+
+    const dirItemsFromMixed = rawItems
+      .filter((it) => it && (it.isDir || it.type === 'folder' || it.type === 'directory'))
+      .map((d) => ({
+        name: String(d.name || path.basename(String(d.path || ''))).trim(),
+        path: String(d.path || d.name || '').trim().replace(/^\/+|\/+$/g, ''),
+        drive_id: effectiveDriveId,
+        isDirectory: true,
+      }));
+    const directories = [
+      ...rawDirs
+        .filter((d) => d && (d.path || d.name))
+        .map((d) => ({
+          name: String(d.name || path.basename(String(d.path || ''))).trim(),
+          path: String(d.path || d.name || '').trim().replace(/^\/+|\/+$/g, ''),
+          drive_id: effectiveDriveId,
+          isDirectory: true,
+        })),
+      ...dirItemsFromMixed,
+    ];
+
     let items = rawItems
       .filter((it) => it && !it.isDir && it.type !== 'folder' && it.type !== 'directory')
-      .map((it) => normalizeListedItem(it, rootFolder));
+      .map((it) => normalizeListedItem(it, scopeInfo.rootFolder, effectiveDriveId));
 
     if (kind === 'video') {
       items = items.filter((it) => it.isVideo);
@@ -1249,19 +1404,140 @@ export class ZeroDriveStorageAdapter {
     return {
       ok: true,
       connected: true,
-      rootFolder,
+      accessMode: scopeInfo.accessMode,
+      driveId: effectiveDriveId,
+      prefix: cleanPrefix,
+      rootFolder: scopeInfo.rootFolder,
+      appFolder: scopeInfo.appFolder,
       changesCursor,
+      directories,
       items,
       files: items,
     };
   }
 
-  async deleteFile(relPath) {
+  async deleteFile(relPath, { driveId = '' } = {}) {
     await this._requireMember();
     const conn = await this._requireConnection();
-    const safePath = sanitizeZeroDrivePath(relPath, conn.rootFolder || DEFAULT_ROOT_FOLDER);
-    await this._withSdk((client) => client.files.delete(safePath));
-    return { ok: true, deleted: true, path: safePath };
+    const scopeInfo = resolveConnectionScope(conn);
+    const cleanDriveId = sanitizeDriveId(driveId);
+    const safePath = sanitizeVaultPath(relPath, { rootFolder: scopeInfo.rootFolder });
+    await this._withSdk((client) =>
+      client.files.delete(safePath, cleanDriveId ? { driveId: cleanDriveId } : {})
+    );
+    return { ok: true, deleted: true, driveId: cleanDriveId || 'primary', path: safePath };
+  }
+
+  async transferFile({
+    action = 'copy',
+    sourceDriveId = 'primary',
+    sourcePath = '',
+    destinationDriveId = 'primary',
+    destinationPath = '',
+    destinationFolder = 'imported',
+  } = {}) {
+    await this._requireMember();
+    const conn = await this._requireConnection();
+    const scopeInfo = resolveConnectionScope(conn);
+    const cleanAction = String(action || 'copy').trim().toLowerCase();
+    if (cleanAction !== 'copy' && cleanAction !== 'move') {
+      throw new ZeroDriveStorageError(400, { code: 'invalid_action', message: 'Transfer action must be "copy" or "move".' });
+    }
+
+    const srcDrive = sanitizeDriveId(sourceDriveId) || 'primary';
+    const dstDrive = sanitizeDriveId(destinationDriveId) || 'primary';
+    const safeSrc = sanitizeVaultPath(sourcePath, { rootFolder: scopeInfo.rootFolder });
+
+    const cleanDestFolder =
+      String(destinationFolder || 'imported')
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\.\./g, '') || 'imported';
+    const rawDst = String(destinationPath || '').trim()
+      ? destinationPath
+      : `${scopeInfo.appFolder}/${cleanDestFolder}/${path.basename(safeSrc)}`;
+    const safeDst = sanitizeVaultPath(rawDst, { rootFolder: scopeInfo.rootFolder });
+
+    if (srcDrive === dstDrive && safeSrc === safeDst) {
+      return {
+        ok: true,
+        action: cleanAction,
+        noop: true,
+        sourceDriveId: srcDrive,
+        sourcePath: safeSrc,
+        destinationDriveId: dstDrive,
+        destinationPath: safeDst,
+        ref: normalizeMediaRef({ path: safeDst, drive_id: dstDrive }, safeDst, dstDrive),
+      };
+    }
+
+    // Best-effort ensure destination parent folders (e.g. _APPS/OutlierLab/imported) exist
+    const dstDir = path.posix.dirname(safeDst);
+    if (dstDir && dstDir !== '.') {
+      const parts = dstDir.split('/').filter(Boolean);
+      let acc = '';
+      for (const seg of parts) {
+        acc = acc ? `${acc}/${seg}` : seg;
+        await this._withSdk((client) =>
+          client._request('POST', '/v1/files/mkdir', {
+            body: { path: acc, ...(dstDrive && dstDrive !== 'primary' ? { drive_id: dstDrive } : {}) },
+          })
+        ).catch(() => {});
+      }
+    }
+
+    const isCrossDrive = srcDrive !== dstDrive;
+
+    try {
+      const { data } = await this._withSdk((client) => {
+        if (!isCrossDrive) {
+          if (cleanAction === 'move') {
+            return client.files.move(safeSrc, safeDst, srcDrive !== 'primary' ? { driveId: srcDrive } : {});
+          }
+          return client._request('POST', '/v1/files/copy', {
+            body: {
+              source: safeSrc,
+              destination: safeDst,
+              ...(srcDrive !== 'primary' ? { drive_id: srcDrive } : {}),
+            },
+          });
+        }
+        // Cross-drive: forward source_drive_id & destination_drive_id for zero-egress R2 copy once supported
+        return client._request('POST', cleanAction === 'move' ? '/v1/files/move' : '/v1/files/copy', {
+          body: {
+            source: safeSrc,
+            destination: safeDst,
+            source_drive_id: srcDrive,
+            destination_drive_id: dstDrive,
+          },
+        });
+      });
+
+      return {
+        ok: true,
+        action: cleanAction,
+        sourceDriveId: srcDrive,
+        sourcePath: safeSrc,
+        destinationDriveId: dstDrive,
+        destinationPath: safeDst,
+        ref: normalizeMediaRef({ ...(data || {}), path: safeDst, drive_id: dstDrive }, safeDst, dstDrive),
+      };
+    } catch (err) {
+      if (
+        isCrossDrive &&
+        err instanceof ZeroDriveStorageError &&
+        [400, 404, 405, 422, 501].includes(err.status)
+      ) {
+        throw new ZeroDriveStorageError(501, {
+          code: 'cross_drive_transfer_not_supported',
+          sourceDriveId: srcDrive,
+          destinationDriveId: dstDrive,
+          message:
+            "Cross-drive move/copy is pending ZeroDrive server support — use 'Select in Place (Zero Copy)' to analyze directly from this drive right now!",
+        });
+      }
+      throw err;
+    }
   }
 
   async registerWebhook(callbackUrl, events = ['write', 'move', 'copy', 'delete', 'mkdir']) {
