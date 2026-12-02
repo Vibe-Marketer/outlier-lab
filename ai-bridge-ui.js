@@ -1297,6 +1297,8 @@
     savingConfig: false,
     savingKeyField: null,
     testingId: null, // 'auto' or provider id
+    testingVideoProvider: null,
+    videoProviderTests: {}, // { tokscript: { ok, latencyMs, message }, ... }
     editingCustomModelId: null,
     testResult: null,
     pollTimer: null,
@@ -1590,16 +1592,22 @@
           ? '<span class="olb-pill olb-pill--ok">Bridge Online</span>'
           : '<span class="olb-pill olb-pill--warn">Awaiting Local Bridge</span>';
       } else if (p.keySource === 'user_saved') {
-        statusPill = '<span class="olb-pill olb-pill--ok">Personal Saved</span>';
+        statusPill = '<span class="olb-pill olb-pill--ok">Personal UI Key (Overrides Cloud Env)</span>';
       } else if (p.keySource === 'workspace_saved') {
-        statusPill = '<span class="olb-pill olb-pill--blue">Workspace Shared</span>';
+        statusPill = '<span class="olb-pill olb-pill--blue">Workspace UI Key (Overrides Cloud Env)</span>';
       } else if (p.keySource === 'saved') {
-        statusPill = `<span class="olb-pill ${activeScope === 'workspace' ? 'olb-pill--blue' : 'olb-pill--ok'}">${activeScope === 'workspace' ? 'Workspace Shared' : 'Personal Saved'}</span>`;
+        statusPill = `<span class="olb-pill ${activeScope === 'workspace' ? 'olb-pill--blue' : 'olb-pill--ok'}">UI Saved (Overrides Cloud Env)</span>`;
       } else if (p.keySource === 'env' || p.configured || p.ready) {
-        statusPill = '<span class="olb-pill olb-pill--ok">Server Env</span>';
+        statusPill = '<span class="olb-pill olb-pill--warn">Cloud Env Fallback</span>';
       } else {
         statusPill = '<span class="olb-pill">Not Set</span>';
       }
+
+      const authMethodPill = isBridge
+        ? '<span class="olb-pill olb-pill--ok">Local Subscription</span>'
+        : keyField === 'openrouter'
+          ? '<span class="olb-pill olb-pill--blue">OAuth · 1-Click PKCE</span>'
+          : '<span class="olb-pill">UI-Managed Key</span>';
 
       const canClearThisKey = typeof p.ownConfigured === 'boolean'
         ? p.ownConfigured
@@ -1621,6 +1629,7 @@
                 <div class="olb-row-start">
                   <span class="cos-mono olb-muted">#${esc(rankNum)}</span>
                   <strong style="font-size:14px;">${esc(p.label)}</strong>
+                  ${authMethodPill}
                   ${statusPill}
                   ${renderModalityBadges(p.modalities)}
                   ${!isBridge && p.maskedKey ? `<span class="olb-pill cos-mono" style="font-size:11px;" title="Masked saved API key">${esc(p.maskedKey)}</span>` : ''}
@@ -1646,6 +1655,11 @@
 
           ${!isBridge && keyField ? `
             <div class="olb-key-bar">
+              ${keyField === 'openrouter' ? `
+                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-openrouter-oauth-btn" ${keyInputDisabled ? `disabled title="${esc(writeDisabledReason)}"` : ''}>
+                  ⚡ Connect OpenRouter (1-Click OAuth)
+                </button>
+              ` : ''}
               <input
                 type="password"
                 autocomplete="off"
@@ -1656,9 +1670,9 @@
                 placeholder="${!canWriteKeys ? esc(writeDisabledReason) : (p.configured ? `Replace ${p.label} key (${p.maskedKey || 'saved'})` : `Enter ${p.label} key for ${activeScope === 'workspace' ? activeWsName : 'your personal account'} (${keyPlaceholder(keyField)})`)}"
                 aria-label="${esc(p.label)} API Key"
                 ${keyInputDisabled ? `disabled title="${esc(writeDisabledReason)}"` : ''}
-                style="flex:1;min-width:220px;"
+                style="flex:1;min-width:200px;"
               />
-              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-save-api-key="${esc(keyField)}" ${keyInputDisabled ? `disabled title="${esc(writeDisabledReason)}"` : ''}>
+              <button type="button" class="cos-btn ${keyField === 'openrouter' ? '' : 'cos-btn--primary '}cos-btn--sm" data-save-api-key="${esc(keyField)}" ${keyInputDisabled ? `disabled title="${esc(writeDisabledReason)}"` : ''}>
                 ${keyBusy ? 'Saving…' : (canClearThisKey ? 'Update Key' : 'Save Key')}
               </button>
               ${canClearThisKey ? `
@@ -1705,11 +1719,6 @@
         : Boolean(chosenProvider && chosenProvider.ready);
       return { eligible, selectedProviderId, chosenProvider, selectedModel, modelOptions, laneReady };
     };
-
-    const fb = window.OL_FIREBASE && typeof window.OL_FIREBASE.getState === 'function' ? window.OL_FIREBASE.getState() : null;
-    const fbUser = fb ? fb.user : null;
-    const fbAssets = fb && Array.isArray(fb.assets) ? fb.assets : [];
-    const fbWorkspaces = fb && Array.isArray(fb.workspaces) ? fb.workspaces : [];
 
     const zdSt = latestZeroDriveStatus || null;
     const zdRootFolder = (zdSt && zdSt.rootFolder) || DEFAULT_ZD_ROOT;
@@ -2019,25 +2028,71 @@
         </div>
 
         <div class="olb-card" id="ol-video-providers" style="margin-bottom:16px;">
-          <h4 class="olb-title">Video extraction credentials</h4>
-          <p class="olb-sub">Shared only by the aisimple team, not personal AI keys. Approved team members can manage them. In managed mode, saved keys take precedence over server environment keys; clearing a saved key reveals any environment fallback. Other workspaces use the existing server environment credentials only.</p>
-          ${!latestVideoProviders ? '<p class="olb-muted">Unavailable for this workspace or account.</p>' : `
-            <p class="olb-muted">${esc(latestVideoProviders.storage.durable ? 'Encrypted durable storage ready.' : latestVideoProviders.storage.reason)}</p>
-            ${['tokscript', 'apify'].map(id => { const info = latestVideoProviders.providers[id]; return `
-              <div style="margin:12px 0;"><strong>${id === 'tokscript' ? 'TokScript API key' : 'Apify token'}</strong>
-                <span class="olb-muted">${esc(info.source === 'error' ? info.error : (info.configured ? info.masked + ' (' + info.source + ')' : 'Not configured'))}</span>
-                <div class="olb-row-start"><input type="password" autocomplete="off" data-video-key="${id}" placeholder="Enter replacement credential" ${latestVideoProviders.storage.durable ? '' : 'disabled'}>
-                <button type="button" class="cos-btn cos-btn--sm" data-video-action="save" data-video-provider="${id}" ${latestVideoProviders.storage.durable ? '' : 'disabled'}>Save</button>
-                <button type="button" class="cos-btn cos-btn--sm" data-video-action="clear" data-video-provider="${id}" ${latestVideoProviders.storage.durable && (info.source === 'saved' || info.source === 'error') ? '' : 'disabled'}>Clear saved</button></div>
-              </div>`; }).join('')}`}
+          <div class="olb-row" style="margin-bottom:10px;align-items:flex-start;">
+            <div>
+              <div class="olb-row-start" style="margin-bottom:4px;">
+                <h4 class="olb-title" style="margin:0;">Video Extraction &amp; Integrations Credentials</h4>
+                <span class="olb-pill">UI-Managed Keys · Override Cloud Env</span>
+              </div>
+              <p class="olb-sub">Shared by the <code>aisimple</code> team. UI-saved keys are encrypted in Firestore and always override Vercel environment variables; clearing a saved key reveals any Cloud Env fallback.</p>
+            </div>
+          </div>
+          ${!latestVideoProviders ? '<p class="olb-muted">Available to approved aisimple workspace members.</p>' : `
+            <div class="olb-row-start" style="margin-bottom:12px;">
+              <span class="olb-pill ${latestVideoProviders.storage && latestVideoProviders.storage.durable ? 'olb-pill--ok' : 'olb-pill--warn'}">
+                ${esc(latestVideoProviders.storage && latestVideoProviders.storage.durable ? '✓ Encrypted Durable Storage Ready' : ((latestVideoProviders.storage && latestVideoProviders.storage.reason) || 'Storage unavailable'))}
+              </span>
+            </div>
+            ${[
+              { id: 'tokscript', label: 'TokScript API Key', badge: 'Transcripts & Metadata', placeholder: 'ts_live_…' },
+              { id: 'apify', label: 'Apify API Token', badge: 'Instagram / TikTok Scraper', placeholder: 'apify_api_…' },
+              { id: 'composio', label: 'Composio API Key', badge: 'OAuth Socials & Toolkits', placeholder: 'ak_…' },
+            ].map((spec) => {
+              const info = (latestVideoProviders.providers && latestVideoProviders.providers[spec.id]) || { configured: false, masked: '', source: 'none' };
+              const testRes = uiState.videoProviderTests[spec.id] || null;
+              const isTesting = uiState.testingVideoProvider === spec.id;
+              const srcPill = info.source === 'error'
+                ? `<span class="olb-pill olb-pill--err">${esc(info.error || 'Error')}</span>`
+                : info.source === 'saved'
+                  ? '<span class="olb-pill olb-pill--ok">UI Saved (Overrides Cloud Env)</span>'
+                  : info.source === 'env'
+                    ? '<span class="olb-pill olb-pill--warn">Cloud Env Fallback</span>'
+                    : '<span class="olb-pill">Not Set</span>';
+              const durableOk = Boolean(latestVideoProviders.storage && latestVideoProviders.storage.durable);
+              return `
+                <div class="olb-provider-card" data-video-provider-card="${esc(spec.id)}">
+                  <div class="olb-row" style="margin-bottom:8px;">
+                    <div class="olb-row-start">
+                      <strong style="font-size:13.5px;">${esc(spec.label)}</strong>
+                      <span class="olb-pill ${spec.id === 'composio' ? 'olb-pill--blue' : ''}">${esc(spec.badge)}</span>
+                      ${srcPill}
+                      ${info.masked ? `<span class="olb-pill cos-mono" style="font-size:11px;">${esc(info.masked)}</span>` : ''}
+                    </div>
+                    <button type="button" class="cos-btn cos-btn--sm" data-video-action="test" data-video-provider="${esc(spec.id)}" ${isTesting || !info.configured ? 'disabled' : ''}>
+                      ${isTesting ? 'Testing…' : 'Test Connection'}
+                    </button>
+                  </div>
+                  <div class="olb-row-start">
+                    <input type="password" autocomplete="off" spellcheck="false" class="olb-input" data-video-key="${esc(spec.id)}" placeholder="${info.configured ? `Replace ${spec.label} (${info.masked || 'saved'})` : `Enter ${spec.label} (${spec.placeholder})`}" style="flex:1;min-width:210px;" ${durableOk ? '' : 'disabled'}>
+                    <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-video-action="save" data-video-provider="${esc(spec.id)}" ${durableOk ? '' : 'disabled'}>${info.source === 'saved' ? 'Update Key' : 'Save Key'}</button>
+                    <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-video-action="clear" data-video-provider="${esc(spec.id)}" ${durableOk && (info.source === 'saved' || info.source === 'error') ? '' : 'disabled'}>Clear Saved</button>
+                  </div>
+                  ${testRes ? `
+                    <div class="olb-row-start" style="margin-top:8px;">
+                      <span class="olb-pill ${testRes.ok ? 'olb-pill--ok' : 'olb-pill--err'}">${testRes.ok ? 'PASSED' : 'FAILED'}${testRes.latencyMs != null ? ` · ${esc(testRes.latencyMs)}ms` : ''}</span>
+                      <span class="olb-muted">${esc(extractMsg(testRes.message, testRes.ok ? 'Connection verified' : 'Test failed'))}</span>
+                    </div>
+                  ` : ''}
+                </div>`;
+            }).join('')}`}
         </div>
 
-        <!-- 4. ZeroDrive Primary App Storage & Firebase Realtime Sync -->
+        <!-- 4. ZeroDrive Primary App Storage -->
         <div class="olb-card" id="ol-zerodrive-storage-card">
           <div class="olb-row" style="margin-bottom:14px;">
             <div>
-              <h4 class="olb-title">4. ZeroDrive Primary App Storage &amp; Firebase Cloud Sync</h4>
-              <p class="olb-sub">Hybrid Small-Team Architecture (up to 20 teammates/workspace): <strong>ZeroDrive (<code>${esc(zdRootFolder)}</code> + Workspace SQL)</strong> owns all heavy media at $0 egress, while <strong>Firebase Firestore</strong> syncs workspace metadata, AI routing, and reference-only pointers.</p>
+              <h4 class="olb-title">4. ZeroDrive Primary App Storage (<code>${esc(zdRootFolder)}</code>)</h4>
+              <p class="olb-sub">Small-Team Primary Storage (up to 20 teammates/workspace): <strong>ZeroDrive (<code>${esc(zdRootFolder)}</code> + Workspace SQL)</strong> owns all videos, drafts, and media at $0 egress, with instant picking of files dropped via Finder, Explorer, or ZeroDrive web.</p>
             </div>
             <button type="button" class="cos-btn cos-btn--sm" id="ol-open-reel-analyzer">Open Reel Analyzer →</button>
           </div>
@@ -2056,19 +2111,22 @@
             </div>
           ` : ''}
 
-          <div class="olb-grid-2" style="margin-bottom:14px;">
-            <!-- ZeroDrive Primary Storage Tile -->
-            <div class="olb-card olb-card--soft" style="padding:14px;">
-              <div class="olb-row-start" style="margin-bottom:8px;">
-                <span class="olb-pill ${zdIsBillingBlocked ? 'olb-pill--err' : (zdConnected || (storage && storage.zerodriveConnected) ? 'olb-pill--ok' : 'olb-pill--blue')}">${esc(storageModeLabel)}</span>
-                <span class="olb-pill">Max ${esc(maxUploadLabel)}</span>
-                ${zdSt && zdSt.memberCount != null ? `<span class="olb-pill">Team ${esc(zdSt.memberCount)}/${esc(zdSt.maxMembers || 20)}</span>` : ''}
-              </div>
-              <strong style="font-size:14px;display:block;margin-bottom:4px;">ZeroDrive Primary Storage &amp; Small-Team SQL</strong>
-              <div class="olb-muted" style="margin-bottom:10px;">
-                ${zdConnected
-                  ? `Connected as <strong>${esc(zdSt.accountEmail || 'ZeroDrive Account')}</strong> · Root: <code>${esc(zdRootFolder)}</code> · AI/MCP Access: <strong>${zdSt.aiAccessEnabled !== false ? 'On' : 'Off'}</strong>${zdSt.changesCursor ? ` · Cursor: <code>${esc(String(zdSt.changesCursor).slice(0, 14))}</code>` : ''}.`
-                  : `Connect ZeroDrive (OAuth 2.0 + PKCE) to store large videos (>45 MB multipart, zero 100 MB ceiling, $0 egress) inside <code>${esc(zdRootFolder)}</code> and pick videos dropped via Finder, Explorer, or ZeroDrive web with zero re-upload.`}
+          <!-- Full-Width ZeroDrive Primary Storage Tile -->
+          <div class="olb-card olb-card--soft" style="padding:16px;">
+            <div class="olb-row" style="align-items:flex-start;gap:14px;">
+              <div style="flex:1;min-width:240px;">
+                <div class="olb-row-start" style="margin-bottom:8px;">
+                  <span class="olb-pill olb-pill--blue">OAuth · Auto-DCR</span>
+                  <span class="olb-pill ${zdIsBillingBlocked ? 'olb-pill--err' : (zdConnected || (storage && storage.zerodriveConnected) ? 'olb-pill--ok' : 'olb-pill--blue')}">${esc(storageModeLabel)}</span>
+                  <span class="olb-pill">Max ${esc(maxUploadLabel)}</span>
+                  ${zdSt && zdSt.memberCount != null ? `<span class="olb-pill">Team ${esc(zdSt.memberCount)}/${esc(zdSt.maxMembers || 20)}</span>` : ''}
+                </div>
+                <strong style="font-size:14.5px;display:block;margin-bottom:4px;">ZeroDrive App Folder &amp; Small-Team SQL</strong>
+                <div class="olb-muted">
+                  ${zdConnected
+                    ? `Connected as <strong>${esc(zdSt.accountEmail || 'ZeroDrive Account')}</strong> · Root: <code>${esc(zdRootFolder)}</code> · AI/MCP Access: <strong>${zdSt.aiAccessEnabled !== false ? 'On' : 'Off'}</strong>${zdSt.changesCursor ? ` · Cursor: <code>${esc(String(zdSt.changesCursor).slice(0, 14))}</code>` : ''}.`
+                    : `Connect ZeroDrive (1-click OAuth 2.0 + PKCE) to store large videos (>45 MB multipart, zero 100 MB ceiling, $0 egress) inside <code>${esc(zdRootFolder)}</code> and pick videos dropped via Finder, Explorer, or ZeroDrive web with zero re-upload.`}
+                </div>
               </div>
               <div class="olb-row-start">
                 ${zdConnected ? `
@@ -2081,89 +2139,7 @@
                 `}
               </div>
             </div>
-
-            <!-- Firebase Firestore Sync Tile -->
-            <div class="olb-card olb-card--soft" style="padding:14px;">
-              <div class="olb-row-start" style="margin-bottom:8px;">
-                <span class="olb-pill ${fb && fb.connected ? 'olb-pill--ok' : (fb && fb.configured ? 'olb-pill--blue' : 'olb-pill--warn')}">
-                  ${fb && fb.connected ? 'Firestore Connected' : (fb && fb.configured ? 'Firebase Ready' : 'Not Configured')}
-                </span>
-                ${fb && fb.projectId ? `<span class="cos-mono olb-muted">${esc(fb.projectId)}</span>` : ''}
-              </div>
-              <strong style="font-size:14px;display:block;margin-bottom:4px;">Firebase Realtime Cloud Sync</strong>
-              <div class="olb-muted" style="margin-bottom:10px;">
-                ${fbUser
-                  ? `Signed in as <strong>${esc(fbUser.email || fbUser.displayName)}</strong> · ${fbWorkspaces.length} workspace(s) · ${fbAssets.length} synced asset(s).`
-                  : `Optional Google sign-in syncs workspaces, AI routing preferences, and reference-only ZeroDrive pointers (<code>${esc(zdRootFolder)}</code>) across devices.`}
-              </div>
-              <div class="olb-row-start">
-                ${fb ? (fbUser ? `
-                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-fb-sync-ws">Sync Workspace &amp; Routing</button>
-                  <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-fb-signout">Sign Out</button>
-                ` : `
-                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-fb-signin">Sign in with Google</button>
-                `) : '<span class="olb-muted">Firebase client bundle not loaded.</span>'}
-              </div>
-            </div>
           </div>
-
-          ${fb && fb.lastError ? `
-            <div class="olb-card" style="padding:10px 12px;margin-bottom:12px;background:var(--red-soft,rgba(185,28,28,0.1));border-color:transparent;color:var(--red,#b91c1c);font-size:12px;">
-              ${esc(extractMsg(fb.lastError))}
-            </div>
-          ` : ''}
-
-          ${fb && fbUser ? `
-            <div class="olb-card olb-card--soft" style="padding:14px;margin-bottom:12px;">
-              <div style="font-size:12.5px;font-weight:700;margin-bottom:8px;">Save Asset or Cloudflare R2 / ZeroDrive Upload Pointer</div>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-bottom:8px;">
-                <input type="text" class="olb-input" id="ol-fb-asset-title" placeholder="Title (e.g. Hook Breakdown or Draft Cut URL)" maxlength="160">
-                <select class="olb-select" id="ol-fb-asset-type">
-                  <option value="upload_ref">Upload Pointer (ZeroDrive _APPS/OutlierLab)</option>
-                  <option value="script">Script</option>
-                  <option value="breakdown">Video Breakdown</option>
-                  <option value="framework">Framework</option>
-                  <option value="memory">Workspace Memory</option>
-                  <option value="hook">Viral Hook</option>
-                </select>
-                <select class="olb-select" id="ol-fb-asset-storage">
-                  <option value="zerodrive">ZeroDrive (_APPS/OutlierLab)</option>
-                  <option value="cloudflare_r2">Cloudflare R2 (Legacy)</option>
-                  <option value="firestore">Firestore Text</option>
-                  <option value="external_url">External URL</option>
-                </select>
-              </div>
-              <div style="display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:10px;">
-                <input type="url" class="olb-input" id="ol-fb-asset-url" placeholder="Optional ZeroDrive path or external URL (keep raw video binaries in ZeroDrive)" maxlength="1000">
-                <textarea class="olb-input" id="ol-fb-asset-content" rows="2" placeholder="Optional notes, script text, or metadata summary…" maxlength="20000" style="resize:vertical;"></textarea>
-              </div>
-              <div class="olb-row">
-                <span class="olb-muted">Synced Workspaces: <strong>${fbWorkspaces.length}</strong> · Workspace Assets: <strong>${fbAssets.length}</strong></span>
-                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-fb-save-asset">Save to Cloud</button>
-              </div>
-            </div>
-
-            ${fbAssets.length ? fbAssets.map((a) => `
-              <div class="olb-card olb-card--soft" style="padding:10px 12px;margin-bottom:6px;">
-                <div class="olb-row">
-                  <div style="min-width:200px;flex:1;">
-                    <div class="olb-row-start">
-                      <strong style="font-size:13px;">${esc(a.title)}</strong>
-                      <span class="olb-pill">${esc(a.assetType)}</span>
-                      <span class="olb-pill">${esc(a.storageProvider)}</span>
-                      <span class="olb-pill ${a.status === 'archived' ? 'olb-pill--warn' : 'olb-pill--ok'}">${esc(a.status)}</span>
-                    </div>
-                    ${a.externalUrl ? `<div class="cos-mono olb-muted" style="margin-top:3px;word-break:break-all;">${esc(a.externalUrl)}</div>` : ''}
-                    ${a.content ? `<div class="olb-muted" style="margin-top:3px;">${esc(String(a.content).slice(0, 180))}</div>` : ''}
-                  </div>
-                  <div class="olb-row-start">
-                    ${a.status !== 'archived' ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-fb-archive="${esc(a.assetId || a.id)}">Archive</button>` : ''}
-                    <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-fb-delete="${esc(a.assetId || a.id)}">Delete</button>
-                  </div>
-                </div>
-              </div>
-            `).join('') : '<div class="olb-muted">No cloud-synced assets in this workspace yet.</div>'}
-          ` : ''}
         </div>
       </div>
     `;
@@ -2172,20 +2148,82 @@
 
     panelEl.querySelectorAll('[data-video-action]').forEach(btn => {
       btn.addEventListener('click', async () => {
-        const provider = btn.dataset.videoProvider, action = btn.dataset.videoAction;
+        const provider = btn.dataset.videoProvider;
+        const action = btn.dataset.videoAction;
+        if (action === 'test') {
+          uiState.testingVideoProvider = provider;
+          renderBridgePanel(panelEl, latestAiStatus);
+          try {
+            const result = await apiJson('/api/video-providers', {
+              workspaceId: getActiveWorkspaceId(),
+              provider,
+              action: 'test',
+            });
+            uiState.videoProviderTests[provider] = result;
+            toast(
+              result.ok
+                ? `${provider.toUpperCase()} verified${result.latencyMs != null ? ` (${result.latencyMs}ms)` : ''}`
+                : extractMsg(result.message || result.error, `${provider} test failed`),
+              result.ok ? 'success' : 'error'
+            );
+          } catch (err) {
+            const msg = extractMsg(err, `${provider} test failed`);
+            uiState.videoProviderTests[provider] = { ok: false, message: msg };
+            toast(msg, 'error');
+          } finally {
+            uiState.testingVideoProvider = null;
+            renderBridgePanel(panelEl, latestAiStatus);
+          }
+          return;
+        }
         const input = panelEl.querySelector('[data-video-key="' + provider + '"]');
         const value = input ? input.value.trim() : '';
         if (action === 'save' && !value) { toast('Enter a credential first.', 'error'); return; }
         btn.disabled = true;
         try {
-          const result = await apiJson('/api/video-providers', { workspaceId: getActiveWorkspaceId(), provider, action, ...(action === 'save' ? { value } : {}) });
-          if (!result.ok) throw new Error(result.message || 'Could not update credential.');
+          const result = await apiJson('/api/video-providers', {
+            workspaceId: getActiveWorkspaceId(),
+            provider,
+            action,
+            ...(action === 'save' ? { value } : {}),
+          });
+          if (!result.ok) throw new Error(extractMsg(result.message || result.error, 'Could not update credential.'));
           if (input) input.value = '';
+          delete uiState.videoProviderTests[provider];
           await refreshAllStatus();
           renderBridgePanel(panelEl, latestAiStatus);
-          toast(action === 'save' ? 'Video credential saved.' : 'Saved video credential cleared.', 'success');
-        } catch (err) { btn.disabled = false; toast(err.message || 'Could not update credential.', 'error'); }
+          toast(action === 'save' ? `${provider.toUpperCase()} key saved (overrides cloud env).` : `${provider.toUpperCase()} saved override cleared.`, 'success');
+        } catch (err) {
+          btn.disabled = false;
+          toast(extractMsg(err, 'Could not update credential.'), 'error');
+        }
       });
+    });
+
+    panelEl.querySelector('#ol-openrouter-oauth-btn')?.addEventListener('click', async (e) => {
+      if (!canWriteKeys) {
+        toast(writeDisabledReason || 'OpenRouter OAuth save is currently disabled', 'error');
+        return;
+      }
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Connecting OpenRouter…';
+      try {
+        const res = await apiJson('/api/oauth/openrouter/authorize', {
+          scope: activeScope,
+          workspaceId: getActiveWorkspaceId(),
+          returnTo: `${window.location.pathname || '/'}#/settings`,
+        });
+        if (res && res.ok && res.authorizeUrl) {
+          window.location.assign(res.authorizeUrl);
+          return;
+        }
+        throw new Error(extractMsg(res && (res.message || res.error), 'Could not start OpenRouter OAuth flow'));
+      } catch (err) {
+        toast(extractMsg(err, 'OpenRouter OAuth failed'), 'error');
+        btn.disabled = false;
+        btn.textContent = '⚡ Connect OpenRouter (1-Click OAuth)';
+      }
     });
 
 
@@ -2614,104 +2652,6 @@
         }
       });
     });
-
-    // Firebase Auth & Firestore handlers
-    panelEl.querySelector('#ol-fb-signin')?.addEventListener('click', async () => {
-      if (!window.OL_FIREBASE) return;
-      try {
-        await window.OL_FIREBASE.signInWithGoogle();
-        toast('Signed in with Google (Firebase)', 'success');
-        renderBridgePanel(panelEl, latestAiStatus);
-      } catch (err) {
-        toast(`Firebase sign-in failed: ${extractMsg(err)}`, 'error');
-      }
-    });
-
-    panelEl.querySelector('#ol-fb-signout')?.addEventListener('click', async () => {
-      if (!window.OL_FIREBASE) return;
-      try {
-        await window.OL_FIREBASE.signOutUser();
-        toast('Signed out of Firebase', 'info');
-        renderBridgePanel(panelEl, latestAiStatus);
-      } catch (err) {
-        toast(`Sign-out failed: ${extractMsg(err)}`, 'error');
-      }
-    });
-
-    panelEl.querySelector('#ol-fb-sync-ws')?.addEventListener('click', async () => {
-      if (!window.OL_FIREBASE) return;
-      try {
-        const activeWs = window.OL && typeof window.OL.activeWorkspace === 'function' ? window.OL.activeWorkspace() : null;
-        await window.OL_FIREBASE.syncWorkspaceToCloud({
-          workspaceId: (activeWs && activeWs.id) || 'aisimple',
-          name: (activeWs && activeWs.name) || 'AI Simple',
-          tagline: (activeWs && activeWs.tagline) || '',
-          niche: (activeWs && activeWs.niche) || '',
-          routingMode: routing.mode || 'bridge_first',
-          fallbackOrder,
-        });
-        toast('Workspace & AI routing synced to Firestore', 'success');
-        renderBridgePanel(panelEl, latestAiStatus);
-      } catch (err) {
-        toast(`Sync failed: ${extractMsg(err)}`, 'error');
-      }
-    });
-
-    panelEl.querySelector('#ol-fb-save-asset')?.addEventListener('click', async () => {
-      if (!window.OL_FIREBASE) return;
-      const titleEl = panelEl.querySelector('#ol-fb-asset-title');
-      const typeEl = panelEl.querySelector('#ol-fb-asset-type');
-      const storageEl = panelEl.querySelector('#ol-fb-asset-storage');
-      const urlEl = panelEl.querySelector('#ol-fb-asset-url');
-      const contentEl = panelEl.querySelector('#ol-fb-asset-content');
-      const title = titleEl ? titleEl.value.trim() : '';
-      if (!title) {
-        toast('Enter an asset title first', 'error');
-        return;
-      }
-      try {
-        const fbState = window.OL_FIREBASE.getState();
-        await window.OL_FIREBASE.saveAssetToCloud(fbState.activeWorkspaceId || 'aisimple', {
-          title,
-          assetType: typeEl ? typeEl.value : 'upload_ref',
-          storageProvider: storageEl ? storageEl.value : 'cloudflare_r2',
-          externalUrl: urlEl ? urlEl.value.trim() : '',
-          content: contentEl ? contentEl.value.trim() : '',
-        });
-        toast('Saved to Firestore', 'success');
-        renderBridgePanel(panelEl, latestAiStatus);
-      } catch (err) {
-        toast(`Save failed: ${extractMsg(err)}`, 'error');
-      }
-    });
-
-    panelEl.querySelectorAll('[data-fb-archive]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        if (!window.OL_FIREBASE) return;
-        const assetId = btn.getAttribute('data-fb-archive');
-        try {
-          const fbState = window.OL_FIREBASE.getState();
-          await window.OL_FIREBASE.archiveAssetInCloud(fbState.activeWorkspaceId || 'aisimple', assetId);
-          toast('Asset archived', 'info');
-        } catch (err) {
-          toast(`Archive failed: ${extractMsg(err)}`, 'error');
-        }
-      });
-    });
-
-    panelEl.querySelectorAll('[data-fb-delete]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        if (!window.OL_FIREBASE) return;
-        const assetId = btn.getAttribute('data-fb-delete');
-        try {
-          const fbState = window.OL_FIREBASE.getState();
-          await window.OL_FIREBASE.deleteAssetFromCloud(fbState.activeWorkspaceId || 'aisimple', assetId);
-          toast('Asset deleted', 'info');
-        } catch (err) {
-          toast(`Delete failed: ${extractMsg(err)}`, 'error');
-        }
-      });
-    });
   }
 
   // ───────────────────────── Settings Tab Injection ─────────────────────────
@@ -2833,37 +2773,32 @@
       enhanceSettingsPageIfPresent();
       syncChatEngineControls();
     }
-    if (window.OL_FIREBASE && typeof window.OL_FIREBASE.subscribe === 'function') {
-      window.OL_FIREBASE.subscribe(() => {
-        const panel = document.getElementById('ol-ai-bridge-panel');
-        if (
-          panel &&
-          !panel.hidden &&
-          !uiState.testingId &&
-          !uiState.savingConfig &&
-          !uiState.savingKeyField &&
-          !uiState.editingCustomModelId
-        ) {
-          const activeTag = document.activeElement && document.activeElement.tagName;
-          const typingInPanel =
-            panel.contains(document.activeElement) &&
-            (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
-          if (!typingInPanel) renderBridgePanel(panel, latestAiStatus);
-        }
-      });
-    }
-    // Check ZeroDrive OAuth callback query params on boot
+    // Check ZeroDrive & OpenRouter OAuth callback query params on boot
     try {
       const sp = new URLSearchParams(window.location.search || '');
+      let cleaned = false;
       if (sp.get('zd_connected') === '1') {
         toast('ZeroDrive connected! Your workspace now stores media in _APPS/OutlierLab.', 'success');
         sp.delete('zd_connected');
         sp.delete('workspace');
-        const nextUrl = `${window.location.pathname}${sp.toString() ? `?${sp.toString()}` : ''}${window.location.hash || ''}`;
-        window.history.replaceState({}, '', nextUrl);
+        cleaned = true;
       } else if (sp.get('zd_error')) {
         toast(`ZeroDrive connection error: ${sp.get('zd_error')}`, 'error');
         sp.delete('zd_error');
+        cleaned = true;
+      }
+      if (sp.get('openrouter_connected') === '1') {
+        const sc = sp.get('scope') === 'workspace' ? 'workspace shared' : 'personal';
+        toast(`OpenRouter connected via 1-Click OAuth (${sc} key encrypted in Firestore)!`, 'success');
+        sp.delete('openrouter_connected');
+        sp.delete('scope');
+        cleaned = true;
+      } else if (sp.get('openrouter_error')) {
+        toast(`OpenRouter OAuth error: ${sp.get('openrouter_error')}`, 'error');
+        sp.delete('openrouter_error');
+        cleaned = true;
+      }
+      if (cleaned) {
         const nextUrl = `${window.location.pathname}${sp.toString() ? `?${sp.toString()}` : ''}${window.location.hash || ''}`;
         window.history.replaceState({}, '', nextUrl);
       }

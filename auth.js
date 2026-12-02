@@ -7,6 +7,37 @@ export const ALLOWED_EMAILS = new Set([
 
 const privateHeaders = { 'Cache-Control': 'private, no-store', 'Vary': 'Cookie, Authorization' };
 
+function hasFirestoreServiceAccountEnv(env = process.env) {
+  return Boolean(
+    env?.FIREBASE_SERVICE_ACCOUNT_JSON ||
+      (env?.FIREBASE_CLIENT_EMAIL && env?.FIREBASE_PRIVATE_KEY)
+  );
+}
+
+async function defaultGetDynamicAllowedEmails(env = process.env, nowFn = Date.now) {
+  if (!hasFirestoreServiceAccountEnv(env)) return new Set();
+  try {
+    const mod = await import('./bridge-store.js');
+    const set = await mod.getDynamicAllowedEmails(nowFn);
+    return set instanceof Set ? set : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+async function resolveDynamicAllowedEmails(getter, env, nowFn) {
+  try {
+    const res = typeof getter === 'function'
+      ? await getter(env, nowFn)
+      : await defaultGetDynamicAllowedEmails(env, nowFn);
+    if (res instanceof Set) return res;
+    if (Array.isArray(res)) return new Set(res.map(e => String(e || '').trim().toLowerCase()).filter(Boolean));
+    return new Set();
+  } catch {
+    return new Set();
+  }
+}
+
 function extractBridgeToken(request) {
   const xTok = request.headers.get('x-bridge-token');
   if (xTok && /^[a-f0-9]{64}$/i.test(xTok.trim())) return xTok.trim();
@@ -35,20 +66,32 @@ export function loginPage(publishableKey, destination = '/', denied = false) {
   <script>window.addEventListener('load',async()=>{try{const destination=${target};await Clerk.load({ui:{ClerkUI:window.__internal_ClerkUICtor},signInFallbackRedirectUrl:destination,signUpFallbackRedirectUrl:destination});if(Clerk.session){if(${denied}){const button=document.createElement('button');button.textContent='Sign out';button.onclick=()=>Clerk.signOut({redirectUrl:'/sign-in'});document.getElementById('sign-in').append(button);}else{location.replace(destination);}return;}Clerk.mountSignIn(document.getElementById('sign-in'),{routing:'hash',forceRedirectUrl:destination,fallbackRedirectUrl:destination});}catch{document.getElementById('error').textContent='Sign-in is temporarily unavailable. Please reload to try again.';}});</script></body></html>`;
 }
 
-export function createAuthGate({ getClient, proceed, env = process.env, now = Date.now }) {
+export function createAuthGate({ getClient, proceed, env = process.env, now = Date.now, getDynamicAllowedEmails } = {}) {
   // Coalesce concurrent image/video authorization lookups. JWT verification is
-  // still performed for every request; approved primary emails are cached 60s.
+  // still performed for every request; verified primary emails are cached 60s
+  // while dynamic allowlist membership refreshes every 30s (failing closed to ALLOWED_EMAILS).
   const users = new Map();
-  async function approved(client, id) {
+  async function getPrimaryEmailStatus(client, id) {
     const hit = users.get(id);
     if (hit && hit.expires > now()) return hit.promise;
     const promise = client.users.getUser(id).then(user => {
       const primary = user.emailAddresses.find(email => email.id === user.primaryEmailAddressId);
-      return primary?.verification?.status === 'verified' && ALLOWED_EMAILS.has(primary.emailAddress.toLowerCase());
+      if (primary?.verification?.status !== 'verified' || !primary.emailAddress) {
+        return { verified: false, email: '' };
+      }
+      return { verified: true, email: String(primary.emailAddress).trim().toLowerCase() };
     });
     if (users.size >= 256) users.delete(users.keys().next().value);
     users.set(id, { promise, expires: now() + 60_000 });
     try { return await promise; } catch (error) { users.delete(id); throw error; }
+  }
+
+  async function approved(client, id) {
+    const info = await getPrimaryEmailStatus(client, id);
+    if (!info.verified || !info.email) return false;
+    if (ALLOWED_EMAILS.has(info.email)) return true;
+    const dynamicAllowed = await resolveDynamicAllowedEmails(getDynamicAllowedEmails, env, now);
+    return dynamicAllowed.has(info.email);
   }
 
   return async function gate(request) {
@@ -89,9 +132,12 @@ export function createAuthGate({ getClient, proceed, env = process.env, now = Da
         return proceed({ headers: privateHeaders });
       }
     }
-    // Narrow ZeroDrive OAuth callback (single-use server PKCE state) & signed webhook routes.
-    // All other /api/zerodrive/* routes (/authorize, /status, /files, /upload/*, /sql, etc.) stay behind Clerk.
-    if (request.method === 'GET' && url.pathname === '/api/zerodrive/callback') {
+    // Narrow ZeroDrive & OpenRouter OAuth callbacks (single-use server PKCE state + code)
+    // and signed ZeroDrive webhook route. All other /api/* routes stay behind Clerk.
+    if (
+      request.method === 'GET' &&
+      (url.pathname === '/api/zerodrive/callback' || url.pathname === '/api/oauth/openrouter/callback')
+    ) {
       const code = (url.searchParams.get('code') || '').trim();
       const state = (url.searchParams.get('state') || '').trim();
       if (code && state) {
@@ -144,7 +190,7 @@ export function createAuthGate({ getClient, proceed, env = process.env, now = Da
 
 // The video-provider API verifies its own identity rather than trusting headers
 // forwarded by middleware or unrelated Firebase/bridge principals.
-export async function isApprovedVideoTeamRequest(client, request) {
+export async function isApprovedVideoTeamRequest(client, request, { env = process.env, getDynamicAllowedEmails } = {}) {
   try {
     const state = await client.authenticateRequest(request, {
       authorizedParties: [CANONICAL_ORIGIN, 'https://life.aisimple.co'],
@@ -155,6 +201,10 @@ export async function isApprovedVideoTeamRequest(client, request) {
     if (!uid) return false;
     const user = await client.users.getUser(uid);
     const primary = user.emailAddresses.find(email => email.id === user.primaryEmailAddressId);
-    return primary?.verification?.status === 'verified' && ALLOWED_EMAILS.has(String(primary.emailAddress).toLowerCase());
+    if (primary?.verification?.status !== 'verified' || !primary.emailAddress) return false;
+    const lower = String(primary.emailAddress).trim().toLowerCase();
+    if (ALLOWED_EMAILS.has(lower)) return true;
+    const dynamicAllowed = await resolveDynamicAllowedEmails(getDynamicAllowedEmails, env, Date.now);
+    return dynamicAllowed.has(lower);
   } catch { return false; }
 }

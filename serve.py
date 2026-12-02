@@ -13,6 +13,7 @@ where you can:
 Pure stdlib — no pip install needed. Localhost-only binding.
 """
 
+import base64
 import hashlib
 import hmac
 import io
@@ -56,6 +57,8 @@ AI_CONFIG_FILE = ROOT / ".cache" / "ai-config.json"
 USER_AI_CONFIG_FILE = ROOT / ".cache" / "user-ai-configs.json"
 WORKSPACE_AI_CONFIG_FILE = ROOT / ".cache" / "workspace-ai-configs.json"
 VIDEO_KEYS_FILE = ROOT / ".cache" / "video-provider-keys.json"
+ACCESS_ALLOWLIST_FILE = ROOT / ".cache" / "access-allowlist.json"
+OPENROUTER_OAUTH_STATES_FILE = ROOT / ".cache" / "openrouter-oauth-states.json"
 
 PORT = 4747
 HOST = "127.0.0.1"
@@ -617,7 +620,9 @@ def _save_ai_config_payload(body, scope=None, ws_id=None, user_id="local_owner")
         return routing, _build_ai_keys_summary(new_doc, scope=norm_scope, ws_id=safe_ws, user_id=user_id)
 
 
-_VIDEO_KEY_SPECS = {"tokscript": "TOKSCRIPT_API_KEY", "apify": "APIFY_TOKEN"}
+_VIDEO_KEY_SPECS = {"tokscript": "TOKSCRIPT_API_KEY", "apify": "APIFY_TOKEN", "composio": "COMPOSIO_API_KEY"}
+_BOOTSTRAP_ADMINS = ("andrew@aisimple.co", "andrew@vibeos.com", "naegele412@gmail.com")
+_VALID_TEAM_ROLES = {"admin", "owner", "editor", "viewer"}
 
 
 def _video_key_storage_status():
@@ -632,14 +637,21 @@ def _video_key_storage_status():
     }
 
 
-def _video_provider_info(provider):
+def _video_provider_resolve_key(provider):
     env_var = _VIDEO_KEY_SPECS[provider]
     store = _read_json_map(VIDEO_KEYS_FILE)
     entry = store.get(provider) if isinstance(store.get(provider), dict) else None
     if entry and str(entry.get("value") or "").strip():
-        return {"masked": "••••••••", "source": "saved", "configured": True}
+        return str(entry["value"]).strip(), "saved"
     env_val = _env_get(env_var)
-    return {"masked": "••••••••" if env_val else "", "source": "env" if env_val else "none", "configured": bool(env_val)}
+    if env_val:
+        return env_val, "env"
+    return "", "none"
+
+
+def _video_provider_info(provider):
+    key, source = _video_provider_resolve_key(provider)
+    return {"masked": "••••••••" if key else "", "source": source, "configured": bool(key)}
 
 
 def _update_video_provider(provider, action, value=""):
@@ -651,6 +663,176 @@ def _update_video_provider(provider, action, value=""):
             store.pop(provider, None)
         _atomic_write_private_json(VIDEO_KEYS_FILE, store)
     return _video_provider_info(provider)
+
+
+def _test_video_provider_local(provider):
+    key, source = _video_provider_resolve_key(provider)
+    if not key:
+        return 400, {"ok": False, "provider": provider, "source": source, "latencyMs": 0, "message": f"No {provider} API key configured yet."}
+    t0 = time.time()
+    try:
+        if provider == "apify":
+            req = urllib.request.Request(
+                "https://api.apify.com/v2/users/me",
+                headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=12) as r:
+                body = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+            ms = int((time.time() - t0) * 1000)
+            uname = (body.get("data") or {}).get("username") or (body.get("data") or {}).get("email") or "verified"
+            return 200, {"ok": True, "provider": provider, "source": source, "latencyMs": ms, "message": f"Apify connected ({uname})."}
+        if provider == "tokscript":
+            payload = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "outlier-lab-test", "version": "1.0.0"}},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.tokscript.com/mcp",
+                data=payload,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as r:
+                _ = r.read(256)
+            ms = int((time.time() - t0) * 1000)
+            return 200, {"ok": True, "provider": provider, "source": source, "latencyMs": ms, "message": "TokScript MCP connection verified."}
+        if provider == "composio":
+            req = urllib.request.Request(
+                "https://backend.composio.dev/api/v3/toolkits?limit=1",
+                headers={"x-api-key": key, "Accept": "application/json"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=12) as r:
+                _ = r.read(256)
+            ms = int((time.time() - t0) * 1000)
+            return 200, {"ok": True, "provider": provider, "source": source, "latencyMs": ms, "message": "Composio API v3 connection verified."}
+        return 400, {"ok": False, "provider": provider, "source": source, "latencyMs": 0, "message": "Unknown provider."}
+    except urllib.error.HTTPError as exc:
+        ms = int((time.time() - t0) * 1000)
+        return 502, {"ok": False, "provider": provider, "source": source, "latencyMs": ms, "message": f"{provider} rejected credential (HTTP {exc.code})."}
+    except Exception as exc:
+        ms = int((time.time() - t0) * 1000)
+        return 502, {"ok": False, "provider": provider, "source": source, "latencyMs": ms, "message": f"Connection test failed: {str(exc)[:180]}"}
+
+
+def _merged_team_members():
+    doc = _read_json_map(ACCESS_ALLOWLIST_FILE)
+    entries = doc.get("entries") if isinstance(doc.get("entries"), list) else []
+    members = []
+    seen = set()
+    for em in _BOOTSTRAP_ADMINS:
+        seen.add(em)
+        members.append({
+            "email": em,
+            "role": "admin",
+            "workspaces": ["aisimple"],
+            "bootstrap": True,
+            "removable": False,
+            "status": "active",
+            "invitedBy": "system",
+            "addedAt": "",
+        })
+    for ent in entries:
+        if not isinstance(ent, dict):
+            continue
+        em = str(ent.get("email") or "").strip().lower()
+        if not em or em in seen or ent.get("status") == "revoked":
+            continue
+        seen.add(em)
+        role = str(ent.get("role") or "editor").strip().lower()
+        if role not in _VALID_TEAM_ROLES:
+            role = "editor"
+        ws_list = ent.get("workspaces") if isinstance(ent.get("workspaces"), list) else ["aisimple"]
+        clean_ws = [_safe_workspace_id(w) for w in ws_list if str(w or "").strip()] or ["aisimple"]
+        members.append({
+            "email": em,
+            "role": role,
+            "workspaces": list(dict.fromkeys(clean_ws))[:10],
+            "bootstrap": False,
+            "removable": True,
+            "status": "invited" if ent.get("status") == "invited" else "active",
+            "invitedBy": str(ent.get("invitedBy") or "local_owner"),
+            "addedAt": str(ent.get("addedAt") or ""),
+        })
+    return members
+
+
+def _openrouter_b64url(raw_bytes):
+    return base64.urlsafe_b64encode(raw_bytes).rstrip(b"=").decode("ascii")
+
+
+def _openrouter_authorize_local(body, origin):
+    scope = "workspace" if str(body.get("scope") or "user").strip().lower() == "workspace" else "user"
+    ws_id = _safe_workspace_id(body.get("workspaceId") or body.get("workspace") or "aisimple")
+    ret = str(body.get("returnTo") or "/#/settings").strip()
+    if not ret.startswith("/") or ret.startswith("//") or "\r" in ret or "\n" in ret:
+        ret = "/#/settings"
+    verifier = _openrouter_b64url(secrets.token_bytes(48))
+    challenge = _openrouter_b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+    state = secrets.token_hex(24)
+    now_ms = int(time.time() * 1000)
+    with BRIDGE_LOCK:
+        states = _read_json_map(OPENROUTER_OAUTH_STATES_FILE)
+        states = {k: v for k, v in states.items() if isinstance(v, dict) and (not v.get("expiresAt") or v["expiresAt"] > now_ms)}
+        states[state] = {
+            "state": state,
+            "codeVerifier": verifier,
+            "scope": scope,
+            "workspaceId": ws_id,
+            "returnTo": ret,
+            "createdAt": now_ms,
+            "expiresAt": now_ms + 10 * 60_000,
+        }
+        _atomic_write_private_json(OPENROUTER_OAUTH_STATES_FILE, states)
+    cb_url = f"{origin.rstrip('/')}/api/oauth/openrouter/callback?state={urllib.parse.quote(state, safe='')}"
+    auth_url = (
+        "https://openrouter.ai/auth?"
+        + urllib.parse.urlencode({
+            "callback_url": cb_url,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        })
+    )
+    return {"ok": True, "authorizeUrl": auth_url, "state": state, "scope": scope, "workspaceId": ws_id}
+
+
+def _openrouter_callback_local(code, state):
+    now_ms = int(time.time() * 1000)
+    with BRIDGE_LOCK:
+        states = _read_json_map(OPENROUTER_OAUTH_STATES_FILE)
+        saved = states.pop(state, None)
+        states = {k: v for k, v in states.items() if isinstance(v, dict) and (not v.get("expiresAt") or v["expiresAt"] > now_ms)}
+        _atomic_write_private_json(OPENROUTER_OAUTH_STATES_FILE, states)
+    if not isinstance(saved, dict) or (saved.get("expiresAt") and saved["expiresAt"] <= now_ms):
+        return "/?openrouter_error=OpenRouter+OAuth+session+expired.+Try+again.#/settings"
+    payload = json.dumps({
+        "code": code,
+        "code_verifier": saved.get("codeVerifier") or "",
+        "code_challenge_method": "S256",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/auth/keys",
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+    except Exception as exc:
+        return f"/?openrouter_error={urllib.parse.quote(str(exc)[:180])}#/settings"
+    api_key = str(data.get("key") or "").strip()
+    if not api_key:
+        return "/?openrouter_error=OpenRouter+did+not+return+an+API+key.#/settings"
+    scope = saved.get("scope") or "user"
+    ws_id = saved.get("workspaceId") or "aisimple"
+    _save_ai_config_payload({"scope": scope, "workspaceId": ws_id, "apiKeys": {"openrouter": api_key}}, scope=scope, ws_id=ws_id)
+    ret = str(saved.get("returnTo") or "/#/settings")
+    ret_hash = ret[ret.index("#"):] if "#" in ret else "#/settings"
+    return f"/?openrouter_connected=1&scope={urllib.parse.quote(scope)}{ret_hash}"
 
 
 def _read_bridge_state():
@@ -1334,8 +1516,30 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "scope": "aisimple",
                 "storage": _video_key_storage_status(),
-                "providers": {pid: _video_provider_info(pid) for pid in ("tokscript", "apify")},
+                "providers": {pid: _video_provider_info(pid) for pid in ("tokscript", "apify", "composio")},
             })
+            return
+
+        if path == "/api/team/access":
+            self._json(200, {
+                "ok": True,
+                "canManage": True,
+                "clerkInvitesAvailable": bool(_env_get("CLERK_SECRET_KEY")),
+                "persistence": "local_file",
+                "bootstrapEmails": list(_BOOTSTRAP_ADMINS),
+                "currentUser": {"email": "local@outlier.lab", "role": "admin", "isBootstrap": True},
+                "members": _merged_team_members(),
+            })
+            return
+
+        if path == "/api/oauth/openrouter/callback":
+            code = str((query.get("code") or [""])[0]).strip()
+            state = str((query.get("state") or [""])[0]).strip()
+            dest = _openrouter_callback_local(code, state) if (code and state) else "/?openrouter_error=Missing+OAuth+code+or+state#/settings"
+            self.send_response(302)
+            self.send_header("Location", dest)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
 
         if path == "/api/bridge/script":
@@ -1435,7 +1639,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "accountEmail": (conn.get("accountEmail") or "") if isinstance(conn, dict) else "",
                 "connectedByUid": (conn.get("connectedByUid") or "") if isinstance(conn, dict) else "",
                 "connectedAt": (conn.get("connectedAt") or "") if isinstance(conn, dict) else "",
-                "oauthConfigured": oauth_cfg,
+                "oauthConfigured": True,
+                "oauthClientSource": "env" if oauth_cfg else "dcr_auto",
                 "memberCount": 1,
                 "maxMembers": 20,
                 "billingUrl": "https://app.zerodrive.dev/#billing",
@@ -1716,13 +1921,63 @@ class AdminHandler(BaseHTTPRequestHandler):
             provider = str(data.get("provider") or "").strip().lower()
             action = str(data.get("action") or "").strip().lower()
             value = data.get("value")
-            if provider not in _VIDEO_KEY_SPECS or action not in {"save", "clear"} or (
+            if provider not in _VIDEO_KEY_SPECS or action not in {"save", "clear", "test"} or (
                 action == "save" and (not isinstance(value, str) or not value.strip() or len(value) > 4096 or "\r" in value or "\n" in value)
             ):
                 self._json(400, {"ok": False, "message": "Invalid provider, action, or credential."})
                 return
+            if action == "test":
+                code, payload = _test_video_provider_local(provider)
+                self._json(code, payload)
+                return
             info = _update_video_provider(provider, action, value or "")
             self._json(200, {"ok": True, "provider": provider, "info": info})
+            return
+
+        if path == "/api/team/access":
+            data = self._body()
+            em = str(data.get("email") or "").strip().lower()
+            if not em or len(em) > 254 or not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", em):
+                self._json(400, {"ok": False, "code": "invalid_email", "message": "Provide a valid teammate email address."})
+                return
+            if em in _BOOTSTRAP_ADMINS:
+                self._json(400, {"ok": False, "code": "bootstrap_admin_protected", "message": f"{em} is a protected bootstrap super-admin."})
+                return
+            role = str(data.get("role") or "editor").strip().lower()
+            if role not in _VALID_TEAM_ROLES:
+                role = "editor"
+            ws_raw = data.get("workspaces") if isinstance(data.get("workspaces"), list) else ["aisimple"]
+            ws_list = list(dict.fromkeys(_safe_workspace_id(w) for w in ws_raw if str(w or "").strip())) or ["aisimple"]
+            with BRIDGE_LOCK:
+                doc = _read_json_map(ACCESS_ALLOWLIST_FILE)
+                entries = list(doc.get("entries") if isinstance(doc.get("entries"), list) else [])
+                entries = [e for e in entries if isinstance(e, dict) and str(e.get("email") or "").strip().lower() != em]
+                entry = {
+                    "email": em,
+                    "role": role,
+                    "workspaces": ws_list[:10],
+                    "invitedBy": "local@outlier.lab",
+                    "addedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "status": "active",
+                }
+                entries.append(entry)
+                _atomic_write_private_json(ACCESS_ALLOWLIST_FILE, {"entries": entries, "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            members = _merged_team_members()
+            member = next((m for m in members if m["email"] == em), entry)
+            self._json(200, {
+                "ok": True,
+                "member": member,
+                "members": members,
+                "clerkInvite": {"requested": bool(data.get("sendClerkInvite")), "sent": False, "reason": "Local dev server; Clerk invitations send on Vercel production."} if data.get("sendClerkInvite") else {"requested": False, "sent": False},
+                "workspaceSync": {w: {"ok": True} for w in ws_list[:10]},
+            })
+            return
+
+        if path == "/api/oauth/openrouter/authorize":
+            data = self._body()
+            host = self.headers.get("Host") or f"127.0.0.1:{PORT}"
+            origin = f"http://{host}"
+            self._json(200, _openrouter_authorize_local(data, origin))
             return
 
         if path == "/api/ai/test":
@@ -3242,6 +3497,39 @@ class AdminHandler(BaseHTTPRequestHandler):
 
         self._json(404, {"error": "not_found"})
 
+    def do_PATCH(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        m = re.match(r"^/api/team/access/(?P<email>[^/]+)$", path)
+        if m:
+            em = urllib.parse.unquote(m.group("email")).strip().lower()
+            if em in _BOOTSTRAP_ADMINS:
+                self._json(400, {"ok": False, "code": "bootstrap_admin_protected", "message": "Bootstrap super-admins cannot be modified."})
+                return
+            data = self._body()
+            with BRIDGE_LOCK:
+                doc = _read_json_map(ACCESS_ALLOWLIST_FILE)
+                entries = list(doc.get("entries") if isinstance(doc.get("entries"), list) else [])
+                target = next((e for e in entries if isinstance(e, dict) and str(e.get("email") or "").strip().lower() == em), None)
+                if not target:
+                    self._json(404, {"ok": False, "code": "member_not_found", "message": f'Teammate "{em}" not found.'})
+                    return
+                if data.get("role"):
+                    role = str(data.get("role")).strip().lower()
+                    if role not in _VALID_TEAM_ROLES:
+                        self._json(400, {"ok": False, "code": "invalid_role", "message": "Role must be admin, owner, editor, or viewer."})
+                        return
+                    target["role"] = role
+                if "workspaces" in data:
+                    ws_raw = data.get("workspaces") if isinstance(data.get("workspaces"), list) else ["aisimple"]
+                    target["workspaces"] = (list(dict.fromkeys(_safe_workspace_id(w) for w in ws_raw if str(w or "").strip())) or ["aisimple"])[:10]
+                _atomic_write_private_json(ACCESS_ALLOWLIST_FILE, {"entries": entries, "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            members = _merged_team_members()
+            member = next((x for x in members if x["email"] == em), target)
+            self._json(200, {"ok": True, "member": member, "members": members})
+            return
+        self._json(404, {"error": "not_found"})
+
     def do_DELETE(self):
         with CONFIG_LOCK:
             self._delete()
@@ -3249,6 +3537,20 @@ class AdminHandler(BaseHTTPRequestHandler):
     def _delete(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        m = re.match(r"^/api/team/access/(?P<email>[^/]+)$", path)
+        if m:
+            em = urllib.parse.unquote(m.group("email")).strip().lower()
+            if em in _BOOTSTRAP_ADMINS:
+                self._json(400, {"ok": False, "code": "bootstrap_admin_protected", "message": "Bootstrap super-admins cannot be removed."})
+                return
+            with BRIDGE_LOCK:
+                doc = _read_json_map(ACCESS_ALLOWLIST_FILE)
+                entries = list(doc.get("entries") if isinstance(doc.get("entries"), list) else [])
+                remaining = [e for e in entries if isinstance(e, dict) and str(e.get("email") or "").strip().lower() != em]
+                _atomic_write_private_json(ACCESS_ALLOWLIST_FILE, {"entries": remaining, "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            self._json(200, {"ok": True, "removed": em, "members": _merged_team_members()})
+            return
 
         m = re.match(r"^/api/bridge/devices/(?P<bid>[a-zA-Z0-9_-]+)$", path)
         if m:

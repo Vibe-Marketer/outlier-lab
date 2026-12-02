@@ -6364,7 +6364,6 @@
     const isR2Direct = Boolean(storageSt && storageSt.mode === "r2_presign" && storageSt.r2Configured);
     const isLiveStudio = Boolean(OL.aiStatus && (OL.aiStatus.online || OL.aiStatus.live));
     const isStaticCloudHost = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "") && !isLiveStudio && !isR2Direct && !isZeroDriveOAuth;
-    const fbState = window.OL_FIREBASE && typeof window.OL_FIREBASE.getState === "function" ? window.OL_FIREBASE.getState() : null;
     const storagePillText = isZeroDriveOAuth
       ? `ZeroDrive Primary (${zdRootFolder}) · $0 Egress · up to 2 GB`
       : storageSt && storageSt.zerodriveConnected
@@ -6379,12 +6378,6 @@
       : storageSt && storageSt.isServerless
         ? "vs-pill-amber"
         : "vs-pill-blue";
-    const fbSyncText = fbState && fbState.user
-      ? `Firebase Sync: ${fbState.user.email || fbState.user.displayName}`
-      : (storageSt && storageSt.firestoreConfigured) || (fbState && fbState.configured)
-        ? "Firebase Sync Ready"
-        : "Local Metadata";
-    const fbSyncCls = fbState && fbState.user ? "vs-pill-green" : "vs-pill-neutral";
     const selectedZdRef = analyzerState.selectedZeroDriveRef || null;
 
     const renderUploadCard = () => `
@@ -6401,7 +6394,6 @@
         <div class="vs-subcard vs-row-between vs-wrap" id="vs-az-storage-bar" style="gap:8px;">
           <div class="vs-row-gap-xs vs-wrap">
             <span class="vs-pill ${storagePillCls}">${esc(storagePillText)}</span>
-            <span class="vs-pill ${fbSyncCls}">${esc(fbSyncText)}</span>
           </div>
           <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" id="vs-az-open-settings">AI Engine &amp; Storage Settings →</button>
         </div>

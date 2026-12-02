@@ -4584,12 +4584,39 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       mcpSyncing: false,
       mcpConnecting: false,
       mcpSyncResult: null,
+      teamAccess: null,
+      teamLoading: false,
+      teamBusy: false,
+      teamError: '',
+      teamForm: {
+        email: '',
+        role: 'editor',
+        workspaces: [],
+        sendClerkInvite: true,
+      },
       mcpForm: {
         name: '',
         url: '',
         authType: 'oauth',
         apiKey: '',
       },
+    };
+
+    const loadTeamAccess = async () => {
+      state.teamLoading = true;
+      state.teamError = '';
+      try {
+        const res = await safeApi('/api/team/access');
+        state.teamAccess = res && res.ok !== false ? res : null;
+        const nbCur = normalizeBrain();
+        if (!state.teamForm.workspaces.length && nbCur && nbCur.ws && nbCur.ws.id) {
+          state.teamForm.workspaces = [nbCur.ws.id];
+        }
+      } catch (err) {
+        state.teamError = err && err.message ? err.message : 'Could not load team access list';
+      } finally {
+        state.teamLoading = false;
+      }
     };
 
     const loadMcpServers = async () => {
@@ -4619,6 +4646,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       state.zdStatus = zdSt;
       state.compStatus = compSt;
       state.serverState = srvSt;
+      if (state.tab === 'team') await loadTeamAccess();
       if (state.tab === 'mcp') await loadMcpServers();
       if (state.tab === 'zerodrive') await loadZdFiles();
       if (state.tab === 'composio') await loadComposioData();
@@ -4980,6 +5008,131 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             ${state.compExecOut ? `<pre class="cos-mono" style="margin-top:12px;background:#1b1b1e;color:#f3f3ef;padding:12px;border-radius:10px;overflow-x:auto;">${esc(JSON.stringify(state.compExecOut, null, 2))}</pre>` : ''}
           </div>
         `;
+      } else if (state.tab === 'team') {
+        const ta = state.teamAccess || {};
+        const members = Array.isArray(ta.members) ? ta.members : [];
+        const canManage = ta.canManage !== false;
+        const clerkInvites = Boolean(ta.clerkInvitesAvailable);
+        const wsList = Array.isArray(OL.workspaces) && OL.workspaces.length ? OL.workspaces : [nb.ws];
+        const selectedWs = state.teamForm.workspaces.length ? state.teamForm.workspaces : [nb.ws.id];
+        const persistLabel = ta.persistence === 'firestore' ? 'Firestore Live Allowlist' : 'Local Allowlist Store';
+        const roleLabels = { admin: 'Admin', owner: 'Owner', editor: 'Editor', viewer: 'Viewer' };
+
+        bodyHtml = `
+          <div id="cos-team-access-panel">
+            <div class="cos-card cos-card--hero" style="margin-bottom:18px;flex-wrap:wrap;gap:14px;">
+              <div style="flex:1;min-width:260px;">
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;">
+                  <span class="cos-pill cos-pill--dark">Team &amp; Access Control</span>
+                  <span class="cos-pill cos-pill--ok">${members.length} Approved Member${members.length === 1 ? '' : 's'}</span>
+                  <span class="cos-pill">${esc(persistLabel)}</span>
+                  ${clerkInvites ? '<span class="cos-pill cos-pill--ok">Clerk Invites Ready</span>' : '<span class="cos-pill">Local / Direct Allowlist</span>'}
+                </div>
+                <h3 style="font-family:'Sora',sans-serif;font-size:18px;margin:0 0 4px;">Manage Teammate Access &amp; Roles In-App</h3>
+                <p style="font-size:13px;color:var(--muted,#686469);margin:0;">Grant or revoke login access on <code>outlier.aisimple.co</code> immediately without touching Vercel or code. Bootstrap super-admins are protected against accidental removal.</p>
+              </div>
+              <div class="cos-actions">
+                <button type="button" class="cos-btn cos-btn--sm" id="team-refresh-btn" ${state.teamLoading ? 'disabled' : ''}>${state.teamLoading ? 'Refreshing…' : '↻ Refresh Access'}</button>
+              </div>
+            </div>
+
+            ${state.teamError ? `
+              <div class="cos-card" style="margin-bottom:16px;border-color:var(--red,#b91c1c);background:var(--red-soft,rgba(185,28,28,0.08));color:var(--red,#b91c1c);padding:12px 14px;font-size:13px;">
+                ${esc(state.teamError)}
+              </div>
+            ` : ''}
+
+            ${canManage ? `
+              <div class="cos-card" style="margin-bottom:18px;">
+                <h3 style="font-family:'Sora',sans-serif;font-size:15.5px;margin:0 0 4px;">Invite or Add Teammate</h3>
+                <p style="font-size:12.5px;color:var(--muted,#686469);margin:0 0 14px;">Approves their email in live Clerk auth middleware immediately and assigns their workspace membership (up to 20 teammates per workspace).</p>
+                <form id="team-invite-form">
+                  <div class="cos-grid-2" style="margin-bottom:12px;">
+                    <div class="cos-field" style="margin:0;">
+                      <label for="team-invite-email">Teammate Email</label>
+                      <input type="email" id="team-invite-email" class="cos-input" required value="${esc(state.teamForm.email)}" placeholder="teammate@company.com" ${state.teamBusy ? 'disabled' : ''} />
+                    </div>
+                    <div class="cos-field" style="margin:0;">
+                      <label for="team-invite-role">Role</label>
+                      <select id="team-invite-role" class="cos-select" ${state.teamBusy ? 'disabled' : ''}>
+                        <option value="editor" ${state.teamForm.role === 'editor' ? 'selected' : ''}>Editor — Use AI, create &amp; analyze</option>
+                        <option value="owner" ${state.teamForm.role === 'owner' ? 'selected' : ''}>Owner — Manage workspace keys &amp; team</option>
+                        <option value="admin" ${state.teamForm.role === 'admin' ? 'selected' : ''}>Admin — Full app &amp; access management</option>
+                        <option value="viewer" ${state.teamForm.role === 'viewer' ? 'selected' : ''}>Viewer — Read-only workspace access</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="cos-field" style="margin-bottom:12px;">
+                    <label>Workspace Assignment</label>
+                    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">
+                      ${wsList.map((w) => `
+                        <label style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:9px;border:1px solid var(--border,rgba(31,31,31,0.14));background:var(--surface-2,#f5f4ef);font-size:12.5px;font-weight:600;cursor:pointer;">
+                          <input type="checkbox" data-team-ws="${esc(w.id)}" ${selectedWs.includes(w.id) ? 'checked' : ''} ${state.teamBusy ? 'disabled' : ''} />
+                          <span>${esc(w.name || w.id)}</span>
+                        </label>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+                    <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;cursor:pointer;">
+                      <input type="checkbox" id="team-invite-clerk" ${state.teamForm.sendClerkInvite && clerkInvites ? 'checked' : ''} ${!clerkInvites || state.teamBusy ? 'disabled' : ''} />
+                      <span>Send Clerk sign-in invitation email${clerkInvites ? '' : ' (available on cloud when Clerk is configured)'}</span>
+                    </label>
+                    <button type="submit" class="cos-btn cos-btn--primary" id="team-invite-submit" ${state.teamBusy ? 'disabled' : ''}>
+                      ${state.teamBusy ? 'Saving…' : '+ Grant Access & Invite'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            ` : `
+              <div class="cos-card cos-card--soft" style="margin-bottom:18px;padding:14px 16px;">
+                <span class="cos-pill cos-pill--warn">Read-Only View</span>
+                <span style="font-size:13px;margin-left:8px;color:var(--muted,#686469);">Only workspace Admins or Owners can invite teammates, change roles, or revoke access.</span>
+              </div>
+            `}
+
+            <div class="cos-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+                <h3 style="font-family:'Sora',sans-serif;font-size:15.5px;margin:0;">Approved Members (${members.length})</h3>
+                <span style="font-size:12px;color:var(--muted,#686469);">Changes propagate immediately to live login checks.</span>
+              </div>
+              ${state.teamLoading && !members.length ? '<div style="font-size:13px;color:var(--muted,#686469);">Loading team access list…</div>' : `
+                <div class="cos-list" id="team-members-list">
+                  ${members.length ? members.map((m) => {
+                    const isBoot = Boolean(m.bootstrap || m.removable === false);
+                    const mWs = Array.isArray(m.workspaces) ? m.workspaces : [];
+                    const stPill = m.status === 'invited'
+                      ? '<span class="cos-pill cos-pill--warn">Invited</span>'
+                      : '<span class="cos-pill cos-pill--ok">Active</span>';
+                    return `
+                      <div class="cos-list-row" style="flex-wrap:wrap;" data-team-member="${esc(m.email)}">
+                        <div style="flex:1;min-width:220px;">
+                          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:7px;">
+                            <strong style="font-size:13.5px;">${esc(m.email)}</strong>
+                            ${stPill}
+                            ${isBoot ? '<span class="cos-pill cos-pill--dark">Bootstrap Super-Admin (Protected)</span>' : `<span class="cos-pill">${esc(roleLabels[m.role] || m.role || 'Editor')}</span>`}
+                          </div>
+                          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center;">
+                            ${mWs.length ? mWs.map((wid) => `<span class="cos-pill cos-mono" style="font-size:11px;">${esc(wid)}</span>`).join('') : '<span class="cos-pill cos-mono" style="font-size:11px;">all workspaces</span>'}
+                            ${m.invitedBy ? `<span style="font-size:11.5px;color:var(--muted,#686469);">Added by ${esc(m.invitedBy)}</span>` : ''}
+                          </div>
+                        </div>
+                        <div class="cos-actions">
+                          <select class="cos-select" data-team-role="${esc(m.email)}" aria-label="Role for ${esc(m.email)}" style="width:auto;min-width:120px;padding:6px 10px;font-size:12.5px;" ${isBoot || !canManage || state.teamBusy ? 'disabled' : ''}>
+                            ${['admin', 'owner', 'editor', 'viewer'].map((r) => `<option value="${r}" ${String(m.role || 'editor').toLowerCase() === r ? 'selected' : ''}>${roleLabels[r]}</option>`).join('')}
+                          </select>
+                          ${!isBoot && canManage ? `
+                            <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-team-revoke="${esc(m.email)}" ${state.teamBusy ? 'disabled' : ''}>Revoke Access</button>
+                          ` : '<span style="font-size:11.5px;color:var(--muted,#686469);padding:0 6px;">Protected</span>'}
+                        </div>
+                      </div>
+                    `;
+                  }).join('') : '<div class="cos-empty"><p>No team members loaded yet.</p></div>'}
+                </div>
+              `}
+            </div>
+          </div>
+        `;
       } else if (state.tab === 'workspaces') {
         const workspaces = Array.isArray(OL.workspaces) && OL.workspaces.length ? OL.workspaces : [nb.ws];
         const allCreators = (state.serverState && state.serverState.creators) || [];
@@ -5046,6 +5199,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             </div>
           </div>
           <div class="cos-tabs">
+            <button type="button" class="cos-tab ${state.tab === 'team' ? 'is-active' : ''}" data-stab="team">Team &amp; Access</button>
             <button type="button" class="cos-tab ${state.tab === 'health' ? 'is-active' : ''}" data-stab="health">System Health &amp; Live Tests</button>
             <button type="button" class="cos-tab ${state.tab === 'mcp' ? 'is-active' : ''}" data-stab="mcp">MCP Servers</button>
             <button type="button" class="cos-tab ${state.tab === 'zerodrive' ? 'is-active' : ''}" data-stab="zerodrive">ZeroDrive</button>
@@ -5062,6 +5216,10 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           if (targetTab === 'ai-bridge') return;
           state.tab = targetTab;
           _lastSettingsTab = state.tab;
+          if (state.tab === 'team') {
+            draw();
+            await loadTeamAccess();
+          }
           if (state.tab === 'mcp') {
             draw();
             await loadMcpServers();
@@ -5069,6 +5227,107 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           if (state.tab === 'zerodrive') await loadZdFiles();
           if (state.tab === 'composio') await loadComposioData();
           draw();
+        });
+      });
+
+      // Team & Access handlers
+      const teamRefreshBtn = container.querySelector('#team-refresh-btn');
+      if (teamRefreshBtn) {
+        teamRefreshBtn.addEventListener('click', async () => {
+          await loadTeamAccess();
+          draw();
+        });
+      }
+      const teamEmailInp = container.querySelector('#team-invite-email');
+      if (teamEmailInp) teamEmailInp.addEventListener('input', () => { state.teamForm.email = teamEmailInp.value; });
+      const teamRoleSel = container.querySelector('#team-invite-role');
+      if (teamRoleSel) teamRoleSel.addEventListener('change', () => { state.teamForm.role = teamRoleSel.value; });
+      const teamClerkChk = container.querySelector('#team-invite-clerk');
+      if (teamClerkChk) teamClerkChk.addEventListener('change', () => { state.teamForm.sendClerkInvite = teamClerkChk.checked; });
+      container.querySelectorAll('[data-team-ws]').forEach((chk) => {
+        chk.addEventListener('change', () => {
+          const checked = Array.from(container.querySelectorAll('[data-team-ws]:checked')).map((c) => c.getAttribute('data-team-ws'));
+          state.teamForm.workspaces = checked.length ? checked : [nb.ws.id];
+        });
+      });
+      const teamForm = container.querySelector('#team-invite-form');
+      if (teamForm) {
+        teamForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const email = (state.teamForm.email || '').trim().toLowerCase();
+          if (!email) { OL.toast('Enter a teammate email first', 'error'); return; }
+          state.teamBusy = true;
+          state.teamError = '';
+          draw();
+          try {
+            const wsPicked = state.teamForm.workspaces.length ? state.teamForm.workspaces : [nb.ws.id];
+            const res = await safeApi('/api/team/access', {
+              email,
+              role: state.teamForm.role || 'editor',
+              workspaces: wsPicked,
+              sendClerkInvite: Boolean(state.teamForm.sendClerkInvite),
+            });
+            state.teamForm.email = '';
+            const sentInvite = Boolean(res && ((res.clerkInvite && res.clerkInvite.sent) || res.clerkInvited));
+            OL.toast(sentInvite ? `Invited ${email} & sent Clerk sign-in email` : `Access granted to ${email}`, 'success');
+            await loadTeamAccess();
+          } catch (err) {
+            state.teamError = err && err.message ? err.message : 'Could not add teammate';
+            OL.toast(state.teamError, 'error');
+          } finally {
+            state.teamBusy = false;
+            draw();
+          }
+        });
+      }
+      container.querySelectorAll('[data-team-role]').forEach((sel) => {
+        sel.addEventListener('change', async () => {
+          const email = sel.getAttribute('data-team-role');
+          const nextRole = sel.value;
+          state.teamBusy = true;
+          draw();
+          try {
+            const resp = await fetch(`/api/team/access/${encodeURIComponent(email)}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ role: nextRole }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || data.ok === false) {
+              throw new Error(OL.extractMessage(data.message || data.error, `HTTP ${resp.status}`));
+            }
+            OL.toast(`Updated ${email} role to ${nextRole}`, 'success');
+            await loadTeamAccess();
+          } catch (err) {
+            OL.toast(`Role update failed: ${OL.extractMessage(err, 'Request failed')}`, 'error');
+          } finally {
+            state.teamBusy = false;
+            draw();
+          }
+        });
+      });
+      container.querySelectorAll('[data-team-revoke]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const email = btn.getAttribute('data-team-revoke');
+          state.teamBusy = true;
+          draw();
+          try {
+            const resp = await fetch(`/api/team/access/${encodeURIComponent(email)}`, {
+              method: 'DELETE',
+              headers: { Accept: 'application/json' },
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || data.ok === false) {
+              throw new Error(OL.extractMessage(data.message || data.error, `HTTP ${resp.status}`));
+            }
+            OL.toast(`Revoked access for ${email}`, 'info');
+            await loadTeamAccess();
+          } catch (err) {
+            OL.toast(`Revoke failed: ${OL.extractMessage(err, 'Request failed')}`, 'error');
+          } finally {
+            state.teamBusy = false;
+            draw();
+          }
         });
       });
 

@@ -21,6 +21,9 @@ const WORKSPACE_AI_CONFIGS_FILE = path.join(CACHE_DIR, 'workspace-ai-configs.jso
 const APP_DOCS_FILE = path.join(CACHE_DIR, 'app-docs.json');
 const ZERODRIVE_CONNS_FILE = path.join(CACHE_DIR, 'zerodrive-connections.json');
 const ZERODRIVE_STATES_FILE = path.join(CACHE_DIR, 'zerodrive-oauth-states.json');
+const ZERODRIVE_OAUTH_CLIENT_FILE = path.join(CACHE_DIR, 'zerodrive-oauth-client.json');
+const OPENROUTER_OAUTH_STATES_FILE = path.join(CACHE_DIR, 'openrouter-oauth-states.json');
+const ACCESS_ALLOWLIST_FILE = path.join(CACHE_DIR, 'access-allowlist.json');
 const WORKSPACE_MEMBERS_FILE = path.join(CACHE_DIR, 'workspace-members.json');
 const ENV_FILE = path.join(__dirname, '.env');
 
@@ -1253,6 +1256,137 @@ export async function putWorkspaceMembersDoc(workspaceId, doc) {
   return clean;
 }
 
+// ───────────────────────── Dynamic Team Access Allowlist (`_app_config/access_allowlist`) ─────────────────────────
+
+const DYNAMIC_ALLOWLIST_TTL_MS = 30_000;
+let _dynamicAllowlistCache = { expires: 0, emails: new Set() };
+
+export function clearDynamicAllowlistCache() {
+  _dynamicAllowlistCache = { expires: 0, emails: new Set() };
+}
+
+export async function getAccessAllowlistDoc({ throwOnError = false } = {}) {
+  if (isFirestoreConfigured()) {
+    try {
+      return await fsGetDoc('_app_config', 'access_allowlist', { requireFields: true });
+    } catch (err) {
+      if (throwOnError) throw err;
+      return null;
+    }
+  }
+  if (IS_VERCEL) return null;
+  const doc = await readJsonFile(ACCESS_ALLOWLIST_FILE, null);
+  return doc && typeof doc === 'object' ? doc : null;
+}
+
+export async function putAccessAllowlistDoc(doc) {
+  const clean = {
+    entries: Array.isArray(doc?.entries) ? doc.entries : [],
+    updatedAt: new Date().toISOString(),
+  };
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_app_config', 'access_allowlist', clean);
+  } else if (!IS_VERCEL) {
+    await serializeFileOp(() => writeJsonFileAtomic(ACCESS_ALLOWLIST_FILE, clean));
+  } else {
+    throw new Error('Durable Firestore storage is required to persist team access on Vercel.');
+  }
+  clearDynamicAllowlistCache();
+  return clean;
+}
+
+export async function getDynamicAllowedEmails(nowFn = Date.now) {
+  const ts = typeof nowFn === 'function' ? nowFn() : Date.now();
+  if (_dynamicAllowlistCache.expires > ts) {
+    return _dynamicAllowlistCache.emails;
+  }
+  try {
+    const doc = await getAccessAllowlistDoc();
+    const emails = new Set();
+    if (doc && Array.isArray(doc.entries)) {
+      for (const entry of doc.entries) {
+        const email = String(entry?.email || '').trim().toLowerCase();
+        if (email && entry?.status !== 'revoked') {
+          emails.add(email);
+        }
+      }
+    }
+    _dynamicAllowlistCache = { expires: ts + DYNAMIC_ALLOWLIST_TTL_MS, emails };
+    return emails;
+  } catch {
+    // Fail closed to empty set (bootstrap ALLOWED_EMAILS remain active in auth.js)
+    return new Set();
+  }
+}
+
+// ───────────────────────── ZeroDrive DCR Client & OpenRouter PKCE States ─────────────────────────
+
+export async function getZeroDriveOAuthClientDoc() {
+  if (isFirestoreConfigured()) {
+    return fsGetDoc('_app_config', 'zerodrive_oauth_client').catch(() => null);
+  }
+  if (IS_VERCEL) return null;
+  const doc = await readJsonFile(ZERODRIVE_OAUTH_CLIENT_FILE, null);
+  return doc && typeof doc === 'object' ? doc : null;
+}
+
+export async function putZeroDriveOAuthClientDoc(doc) {
+  const clean = {
+    clientsByRedirect: doc?.clientsByRedirect && typeof doc.clientsByRedirect === 'object' ? doc.clientsByRedirect : {},
+    updatedAt: new Date().toISOString(),
+  };
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_app_config', 'zerodrive_oauth_client', clean);
+    return clean;
+  }
+  if (!IS_VERCEL) {
+    await serializeFileOp(() => writeJsonFileAtomic(ZERODRIVE_OAUTH_CLIENT_FILE, clean));
+  }
+  return clean;
+}
+
+export async function putOpenRouterOAuthState(entry) {
+  const state = String(entry?.state || '').trim();
+  if (!state) throw new Error('Missing OpenRouter OAuth state.');
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_oauth_states', `openrouter_${state}`, entry);
+    return entry;
+  }
+  await serializeFileOp(async () => {
+    const now = Date.now();
+    const all = await readJsonFile(OPENROUTER_OAUTH_STATES_FILE, {});
+    for (const [k, v] of Object.entries(all)) {
+      if (v?.expiresAt && v.expiresAt <= now) delete all[k];
+    }
+    all[state] = entry;
+    await writeJsonFileAtomic(OPENROUTER_OAUTH_STATES_FILE, all);
+  });
+  return entry;
+}
+
+export async function consumeOpenRouterOAuthState(state) {
+  const key = String(state || '').trim();
+  if (!key) return null;
+  if (isFirestoreConfigured()) {
+    const docId = `openrouter_${key}`;
+    const entry = await fsGetDoc('_oauth_states', docId).catch(() => null);
+    if (!entry) return null;
+    await fsDeleteDoc('_oauth_states', docId).catch(() => {});
+    return entry;
+  }
+  return serializeFileOp(async () => {
+    const now = Date.now();
+    const all = await readJsonFile(OPENROUTER_OAUTH_STATES_FILE, {});
+    const entry = all[key] || null;
+    if (entry) delete all[key];
+    for (const [k, v] of Object.entries(all)) {
+      if (v?.expiresAt && v.expiresAt <= now) delete all[k];
+    }
+    await writeJsonFileAtomic(OPENROUTER_OAUTH_STATES_FILE, all);
+    return entry;
+  });
+}
+
 // ───────────────────────── Cloudflare R2 SigV4 Presign & Storage Status ─────────────────────────
 
 const MAX_CHUNKED_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
@@ -1429,7 +1563,7 @@ export function createR2PresignedPut({ workspaceId = 'aisimple', filename = 'dra
 // Video providers are shared only by the fixed single-team "aisimple" scope.
 // Keep each provider in its own document so concurrent changes do not overwrite
 // one another or the separately managed AI configuration.
-const VIDEO_KEY_SPECS = Object.freeze({ tokscript: 'TOKSCRIPT_API_KEY', apify: 'APIFY_TOKEN' });
+const VIDEO_KEY_SPECS = Object.freeze({ tokscript: 'TOKSCRIPT_API_KEY', apify: 'APIFY_TOKEN', composio: 'COMPOSIO_API_KEY' });
 const VIDEO_KEY_DIR = path.join(CACHE_DIR, 'video-provider-keys');
 export function videoCredentialsMode() {
   const raw = getEnvValue('VIDEO_CREDENTIALS_MODE');

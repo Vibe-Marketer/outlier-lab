@@ -37,9 +37,11 @@ import {
   isFirestoreConfigured,
   getWorkspaceMembersDoc,
   getZeroDriveConnection,
+  getZeroDriveOAuthClientDoc,
   listZeroDriveConnections,
   updateWorkspaceMembersDoc,
   putZeroDriveConnection,
+  putZeroDriveOAuthClientDoc,
   putZeroDriveOAuthState,
 } from './bridge-store.js';
 
@@ -370,10 +372,91 @@ export async function removeWorkspaceMember(workspaceId, caller, target) {
   });
 }
 
-// ───────────────────────── OAuth 2.0 + PKCE (S256) via @7xsystems/zerodrive-sdk ─────────────────────────
+// ───────────────────────── OAuth 2.0 + PKCE (S256) + RFC 7591 Auto-DCR via @7xsystems/zerodrive-sdk ─────────────────────────
 
 export function isZeroDriveOAuthConfigured() {
-  return Boolean(getEnvValue('ZERODRIVE_CLIENT_ID'));
+  // Always ready: uses ZERODRIVE_CLIENT_ID when set, or auto-registers via POST /oauth/register (RFC 7591 DCR).
+  return true;
+}
+
+export async function getZeroDriveOAuthClientSource() {
+  if (getEnvValue('ZERODRIVE_CLIENT_ID')) return 'env';
+  const doc = await getZeroDriveOAuthClientDoc().catch(() => null);
+  if (doc?.clientsByRedirect && Object.keys(doc.clientsByRedirect).length > 0) return 'dcr_cached';
+  return 'dcr_auto';
+}
+
+export async function resolveZeroDriveOAuthClient(redirectUri, { allowRegister = true } = {}) {
+  const envClientId = getEnvValue('ZERODRIVE_CLIENT_ID');
+  if (envClientId) {
+    return {
+      clientId: envClientId,
+      clientSecret: getEnvValue('ZERODRIVE_CLIENT_SECRET') || undefined,
+      source: 'env',
+    };
+  }
+
+  const cleanRedirect = String(redirectUri || '').trim();
+  const doc = (await getZeroDriveOAuthClientDoc().catch(() => null)) || { clientsByRedirect: {} };
+  const map = doc.clientsByRedirect && typeof doc.clientsByRedirect === 'object' ? doc.clientsByRedirect : {};
+  const cached = cleanRedirect ? map[cleanRedirect] : Object.values(map)[0];
+  if (cached?.clientId) {
+    return {
+      clientId: String(cached.clientId).trim(),
+      clientSecret: cached.clientSecretEnc ? decryptSecret(cached.clientSecretEnc) || undefined : undefined,
+      source: 'dcr_cached',
+    };
+  }
+
+  if (!allowRegister || !cleanRedirect) {
+    return { clientId: '', clientSecret: undefined, source: 'dcr_auto' };
+  }
+
+  // RFC 7591 Dynamic Client Registration on api.zerodrive.dev/oauth/register
+  let res;
+  try {
+    res = await fetch(`${ZERODRIVE_API_BASE}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Outlier Lab',
+        redirect_uris: [cleanRedirect],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+        scope: DEFAULT_OAUTH_SCOPES,
+      }),
+    });
+  } catch (err) {
+    throw new ZeroDriveStorageError(502, {
+      code: 'dcr_network_error',
+      message: `ZeroDrive Dynamic Client Registration failed: ${err?.message || 'network error'}`,
+    });
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.client_id) {
+    throw classifyZeroDriveHttpError(res.status || 502, {
+      code: data?.error || 'dcr_failed',
+      message: data?.error_description || data?.message || 'ZeroDrive Dynamic Client Registration failed.',
+    });
+  }
+
+  const clientId = String(data.client_id).trim();
+  const clientSecret = data.client_secret ? String(data.client_secret).trim() : undefined;
+  const nextDoc = {
+    clientsByRedirect: {
+      ...map,
+      [cleanRedirect]: {
+        clientId,
+        clientSecretEnc: clientSecret ? encryptSecret(clientSecret) : null,
+        redirectUri: cleanRedirect,
+        registeredAt: new Date().toISOString(),
+      },
+    },
+  };
+  await putZeroDriveOAuthClientDoc(nextDoc).catch(() => {});
+  return { clientId, clientSecret, source: 'dcr' };
 }
 
 function sanitizeReturnTo(raw) {
@@ -386,18 +469,15 @@ function sanitizeReturnTo(raw) {
 
 export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin, returnTo = '/#/settings' }) {
   const membership = await ensureWorkspaceMember(workspaceId, caller);
-  const clientId = getEnvValue('ZERODRIVE_CLIENT_ID');
-  if (!clientId) {
-    throw new ZeroDriveStorageError(400, {
-      code: 'oauth_not_configured',
-      oauthConfigured: false,
-      message:
-        'ZeroDrive OAuth client is not configured on this server yet. Set ZERODRIVE_CLIENT_ID (and optional ZERODRIVE_CLIENT_SECRET) in environment variables.',
-    });
-  }
-
   const safeOrigin = String(origin || 'https://outlier.aisimple.co').replace(/\/+$/, '');
   const redirectUri = getEnvValue('ZERODRIVE_REDIRECT_URI') || `${safeOrigin}/api/zerodrive/callback`;
+  const { clientId, source: clientSource } = await resolveZeroDriveOAuthClient(redirectUri, { allowRegister: true });
+  if (!clientId) {
+    throw new ZeroDriveStorageError(502, {
+      code: 'oauth_client_unavailable',
+      message: 'Could not register or resolve a ZeroDrive OAuth client.',
+    });
+  }
 
   const { url, state, codeVerifier } = await ZeroDrive.buildAuthorizationUrl({
     clientId,
@@ -416,6 +496,8 @@ export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin,
     email: caller.email || '',
     codeVerifier,
     redirectUri,
+    clientId,
+    clientSource,
     returnTo: sanitizeReturnTo(returnTo),
     createdAt: now,
     expiresAt: now + OAUTH_STATE_TTL_MS,
@@ -429,6 +511,7 @@ export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin,
     redirectUri,
     scope: DEFAULT_OAUTH_SCOPES,
     rootFolder: DEFAULT_ROOT_FOLDER,
+    clientSource,
     sdkVersion: ZERODRIVE_SDK_VERSION,
   };
 }
@@ -448,8 +531,9 @@ export async function completeZeroDriveOAuthCallback({ code, state }) {
     });
   }
 
-  const clientId = getEnvValue('ZERODRIVE_CLIENT_ID');
-  const clientSecret = getEnvValue('ZERODRIVE_CLIENT_SECRET') || undefined;
+  const resolved = await resolveZeroDriveOAuthClient(saved.redirectUri, { allowRegister: false });
+  const clientId = String(saved.clientId || resolved.clientId || getEnvValue('ZERODRIVE_CLIENT_ID') || '').trim();
+  const clientSecret = resolved.clientSecret || getEnvValue('ZERODRIVE_CLIENT_SECRET') || undefined;
 
   let zdClient;
   try {
@@ -506,6 +590,8 @@ export async function completeZeroDriveOAuthCallback({ code, state }) {
       accessToken: encryptSecret(accessToken),
       refreshToken: refreshToken ? encryptSecret(refreshToken) : null,
     },
+    oauthClientId: clientId,
+    oauthRedirectUri: saved.redirectUri || '',
     expiresAt,
     rootFolder,
     aiAccessEnabled,
@@ -535,10 +621,11 @@ export async function disconnectZeroDriveWorkspace(workspaceId, caller) {
   const conn = await getZeroDriveConnection(membership.workspaceId);
   if (conn?.encryptedTokens) {
     const tok = decryptSecret(conn.encryptedTokens.refreshToken) || decryptSecret(conn.encryptedTokens.accessToken);
-    const clientId = getEnvValue('ZERODRIVE_CLIENT_ID');
+    const resolved = await resolveZeroDriveOAuthClient(conn.oauthRedirectUri || '', { allowRegister: false });
+    const clientId = String(conn.oauthClientId || resolved.clientId || getEnvValue('ZERODRIVE_CLIENT_ID') || '').trim();
     if (tok && clientId) {
       const form = new URLSearchParams({ token: tok, client_id: clientId });
-      const clientSecret = getEnvValue('ZERODRIVE_CLIENT_SECRET');
+      const clientSecret = resolved.clientSecret || getEnvValue('ZERODRIVE_CLIENT_SECRET');
       if (clientSecret) form.set('client_secret', clientSecret);
       await fetch(`${ZERODRIVE_API_BASE}/oauth/revoke`, {
         method: 'POST',
@@ -684,12 +771,13 @@ export class ZeroDriveStorageAdapter {
     }
 
     const wsId = this.workspaceId;
+    const resolvedClient = await resolveZeroDriveOAuthClient(conn.oauthRedirectUri || '', { allowRegister: false });
     const client = new ZeroDrive({
       accessToken,
       refreshToken: refreshToken || undefined,
       expiresAt: conn.expiresAt || undefined,
-      clientId: getEnvValue('ZERODRIVE_CLIENT_ID') || undefined,
-      clientSecret: getEnvValue('ZERODRIVE_CLIENT_SECRET') || undefined,
+      clientId: conn.oauthClientId || resolvedClient.clientId || getEnvValue('ZERODRIVE_CLIENT_ID') || undefined,
+      clientSecret: resolvedClient.clientSecret || getEnvValue('ZERODRIVE_CLIENT_SECRET') || undefined,
       rootFolder: conn.rootFolder || DEFAULT_ROOT_FOLDER,
       baseUrl: ZERODRIVE_API_BASE,
       useEdgeReadTokens: true,
@@ -772,7 +860,10 @@ export class ZeroDriveStorageAdapter {
 
   async getStatus() {
     const membership = await this._requireMember();
-    const conn = await getZeroDriveConnection(this.workspaceId);
+    const [conn, oauthClientSource] = await Promise.all([
+      getZeroDriveConnection(this.workspaceId),
+      getZeroDriveOAuthClientSource(),
+    ]);
     const oauthConfigured = isZeroDriveOAuthConfigured();
     const connected = Boolean(conn && conn.encryptedTokens?.accessToken && conn.status !== 'disconnected');
     return {
@@ -789,6 +880,7 @@ export class ZeroDriveStorageAdapter {
       connectedByUid: conn?.connectedByUid || '',
       connectedAt: conn?.connectedAt || '',
       oauthConfigured,
+      oauthClientSource,
       sdkVersion: ZERODRIVE_SDK_VERSION,
       memberCount: membership.memberCount,
       maxMembers: MAX_WORKSPACE_MEMBERS,

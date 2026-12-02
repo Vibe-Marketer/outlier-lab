@@ -5,7 +5,7 @@ import { createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CANONICAL_ORIGIN, CLERK_FRONTEND, isApprovedVideoTeamRequest } from './auth.js';
+import { ALLOWED_EMAILS, CANONICAL_ORIGIN, CLERK_FRONTEND, isApprovedVideoTeamRequest } from './auth.js';
 import {
   AiConfigError,
   authenticateBridgeToken,
@@ -29,10 +29,16 @@ import {
 import {
   IS_VERCEL,
   videoProviderInfo, videoKeyStorageStatus, updateVideoProvider,
+  consumeOpenRouterOAuthState,
   createR2PresignedPut,
+  getAccessAllowlistDoc,
+  getCloudKeyPersistenceStatus,
   getEnvValue,
+  getPersistenceMode,
   getStorageStatus,
   loadAppDoc,
+  putAccessAllowlistDoc,
+  putOpenRouterOAuthState,
   saveAppDoc,
 } from './bridge-store.js';
 import { generateBridgeScript } from './bridge-script.js';
@@ -499,9 +505,77 @@ async function authorizeVideoTeam(req, res) {
   if (!access.ok) res.status(access.status).json({ ok: false, message: access.message });
   return access.ok;
 }
+const VIDEO_PROVIDER_IDS = ['tokscript', 'apify', 'composio'];
+
+async function testVideoProviderConnection(provider, key) {
+  const t0 = Date.now();
+  if (!key) {
+    return { ok: false, latencyMs: 0, message: `${provider} key is not configured yet.` };
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 12_000);
+  try {
+    if (provider === 'apify') {
+      const r = await fetch('https://api.apify.com/v2/users/me', {
+        headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
+        signal: ac.signal,
+      });
+      const data = await r.json().catch(() => ({}));
+      const latencyMs = Date.now() - t0;
+      if (!r.ok) {
+        return { ok: false, latencyMs, message: `Apify rejected token (HTTP ${r.status}).` };
+      }
+      const uname = data?.data?.username || data?.data?.email || 'verified';
+      return { ok: true, latencyMs, message: `Apify connected (${uname}).` };
+    }
+    if (provider === 'tokscript') {
+      const r = await fetch('https://api.tokscript.com/mcp', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'outlier-lab-test', version: '1.0.0' },
+          },
+        }),
+        signal: ac.signal,
+      });
+      const latencyMs = Date.now() - t0;
+      if (!r.ok) {
+        return { ok: false, latencyMs, message: `TokScript rejected key (HTTP ${r.status}).` };
+      }
+      return { ok: true, latencyMs, message: 'TokScript MCP connection verified.' };
+    }
+    if (provider === 'composio') {
+      const r = await fetch('https://backend.composio.dev/api/v3/toolkits?limit=1', {
+        headers: { 'x-api-key': key, Accept: 'application/json' },
+        signal: ac.signal,
+      });
+      const latencyMs = Date.now() - t0;
+      if (!r.ok) {
+        return { ok: false, latencyMs, message: `Composio rejected API key (HTTP ${r.status}).` };
+      }
+      return { ok: true, latencyMs, message: 'Composio API v3 connection verified.' };
+    }
+    return { ok: false, latencyMs: 0, message: 'Unknown provider.' };
+  } catch (err) {
+    return { ok: false, latencyMs: Date.now() - t0, message: `Connection test failed: ${err?.message || 'network error'}` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 app.get('/api/video-providers', async (req, res) => {
   if (!await authorizeVideoTeam(req, res)) return;
-  const entries = await Promise.all(['tokscript', 'apify'].map(async id => {
+  const entries = await Promise.all(VIDEO_PROVIDER_IDS.map(async id => {
     try { const { key, ...info } = await videoProviderInfo(id); return [id, info]; }
     catch { return [id, { configured: false, masked: '', source: 'error', error: 'Credential unavailable. Restore the encryption key, or replace or clear the saved credential.' }]; }
   }));
@@ -510,8 +584,24 @@ app.get('/api/video-providers', async (req, res) => {
 app.post('/api/video-providers', async (req, res) => {
   if (!await authorizeVideoTeam(req, res)) return;
   const { provider, action, value } = req.body || {};
-  if (!['tokscript', 'apify'].includes(provider) || !['save', 'clear'].includes(action) || (action === 'save' && (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\r\n]/.test(value)))) {
+  if (
+    !VIDEO_PROVIDER_IDS.includes(provider) ||
+    !['save', 'clear', 'test'].includes(action) ||
+    (action === 'save' && (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\r\n]/.test(value)))
+  ) {
     return res.status(400).json({ ok: false, message: 'Invalid provider, action, or credential.' });
+  }
+  if (action === 'test') {
+    try {
+      const resolved = await videoProviderInfo(provider);
+      if (!resolved.key) {
+        return res.status(400).json({ ok: false, provider, source: resolved.source, latencyMs: 0, message: `No ${provider} API key configured yet.` });
+      }
+      const result = await testVideoProviderConnection(provider, resolved.key);
+      return res.status(result.ok ? 200 : 502).json({ ...result, provider, source: resolved.source });
+    } catch {
+      return res.status(503).json({ ok: false, provider, message: 'Video credential storage is unavailable.' });
+    }
   }
   if (!videoKeyStorageStatus().durable) return res.status(503).json({ ok: false, message: videoKeyStorageStatus().reason });
   try { const info = await updateVideoProvider(provider, action, value); res.json({ ok: true, provider, info }); }
@@ -1974,8 +2064,427 @@ app.delete('/api/zerodrive/members/:target', async (req, res) => {
   }
 });
 
-app.get('/api/composio/status', (_req, res) => {
-  res.json({ ok: true, configured: false, connected: false });
+// ───────────────────────── OpenRouter 1-Click OAuth PKCE & In-App Team Access ─────────────────────────
+
+const OPENROUTER_OAUTH_TTL_MS = 10 * 60_000;
+const VALID_TEAM_ROLES = new Set(['admin', 'owner', 'editor', 'viewer']);
+
+function base64UrlBuf(buf) {
+  return Buffer.from(buf).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function sanitizeSafeReturnHash(raw) {
+  const s = String(raw || '').trim();
+  if (!s || !s.startsWith('/') || s.startsWith('//') || /[\\\r\n]/.test(s)) return '/#/settings';
+  return s;
+}
+
+app.post('/api/oauth/openrouter/authorize', async (req, res) => {
+  try {
+    const scope = String(req.body?.scope || 'user').trim().toLowerCase() === 'workspace' ? 'workspace' : 'user';
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const ctx = await resolveAiRequestContext(req, wsId);
+    if (!ctx.caller?.userId) {
+      return res.status(401).json({ ok: false, code: 'unauthenticated', message: 'Sign in required to connect OpenRouter.' });
+    }
+    if (scope === 'workspace' && !ctx.isWorkspaceOwner) {
+      return res.status(403).json({
+        ok: false,
+        code: 'workspace_owner_required',
+        message: 'Only workspace owners can connect a shared workspace OpenRouter key.',
+      });
+    }
+    const persistenceStatus = getCloudKeyPersistenceStatus();
+    if (!persistenceStatus.durable) {
+      return res.status(503).json({
+        ok: false,
+        code: 'cloud_key_storage_not_configured',
+        message: persistenceStatus.reason,
+        keyStorage: persistenceStatus,
+      });
+    }
+
+    const origin = resolveRequestOrigin(req);
+    const codeVerifier = base64UrlBuf(crypto.randomBytes(48));
+    const codeChallenge = base64UrlBuf(crypto.createHash('sha256').update(codeVerifier).digest());
+    const state = crypto.randomBytes(24).toString('hex');
+    const now = Date.now();
+    await putOpenRouterOAuthState({
+      state,
+      codeVerifier,
+      scope,
+      scopeId: scope === 'workspace' ? wsId : ctx.caller.userId,
+      workspaceId: wsId,
+      userId: ctx.caller.userId,
+      email: ctx.caller.email || '',
+      isWorkspaceOwner: Boolean(ctx.isWorkspaceOwner),
+      returnTo: sanitizeSafeReturnHash(req.body?.returnTo || '/#/settings'),
+      createdAt: now,
+      expiresAt: now + OPENROUTER_OAUTH_TTL_MS,
+    });
+
+    const callbackUrl = `${origin}/api/oauth/openrouter/callback?state=${encodeURIComponent(state)}`;
+    const authUrl = new URL('https://openrouter.ai/auth');
+    authUrl.searchParams.set('callback_url', callbackUrl);
+    authUrl.searchParams.set('code_challenge', codeChallenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      authorizeUrl: authUrl.toString(),
+      state,
+      scope,
+      workspaceId: wsId,
+    });
+  } catch (err) {
+    sendAiError(res, err, 'Failed starting OpenRouter OAuth');
+  }
+});
+
+app.get('/api/oauth/openrouter/callback', async (req, res) => {
+  const code = String(req.query.code || '').trim();
+  const state = String(req.query.state || '').trim();
+  if (!code || !state) {
+    return res.redirect(302, '/?openrouter_error=Missing+OAuth+code+or+state#/settings');
+  }
+  try {
+    const saved = await consumeOpenRouterOAuthState(state);
+    if (!saved || (saved.expiresAt && saved.expiresAt <= Date.now())) {
+      return res.redirect(302, '/?openrouter_error=OpenRouter+OAuth+session+expired.+Try+connecting+again.#/settings');
+    }
+    const exchangeRes = await fetch('https://openrouter.ai/api/v1/auth/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        code,
+        code_verifier: saved.codeVerifier,
+        code_challenge_method: 'S256',
+      }),
+    });
+    const exchangeData = await exchangeRes.json().catch(() => ({}));
+    const apiKey = String(exchangeData?.key || '').trim();
+    if (!exchangeRes.ok || !apiKey) {
+      const msg = String(exchangeData?.error?.message || exchangeData?.message || `OpenRouter exchange failed (${exchangeRes.status})`).slice(0, 180);
+      return res.redirect(302, `/?openrouter_error=${encodeURIComponent(msg)}#/settings`);
+    }
+
+    const config = await loadConfig();
+    await saveAiConfig(
+      {
+        scope: saved.scope,
+        workspaceId: saved.workspaceId,
+        apiKeys: { openrouter: apiKey },
+      },
+      config.aiRouting,
+      {
+        caller: { userId: saved.userId, email: saved.email || '', provider: 'oauth_callback' },
+        workspaceId: saved.workspaceId,
+        isWorkspaceOwner: Boolean(saved.isWorkspaceOwner),
+      }
+    );
+
+    const returnHash = saved.returnTo && saved.returnTo.includes('#')
+      ? saved.returnTo.slice(saved.returnTo.indexOf('#'))
+      : '#/settings';
+    return res.redirect(
+      302,
+      `/?openrouter_connected=1&scope=${encodeURIComponent(saved.scope || 'user')}${returnHash}`
+    );
+  } catch (err) {
+    const msg = String(err?.message || 'OpenRouter connection failed').slice(0, 180);
+    return res.redirect(302, `/?openrouter_error=${encodeURIComponent(msg)}#/settings`);
+  }
+});
+
+// ── In-App Team & Access Management (`_app_config/access_allowlist`) ──
+
+function normalizeEmail(raw) {
+  return String(raw || '').trim().toLowerCase();
+}
+
+function isValidEmail(email) {
+  return Boolean(email && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+}
+
+function normalizeWorkspacesList(raw) {
+  const arr = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : ['aisimple'];
+  const clean = [...new Set(arr.map((w) => safeWorkspaceId(w)).filter(Boolean))];
+  return clean.length ? clean.slice(0, 10) : ['aisimple'];
+}
+
+function buildMergedTeamMembers(doc) {
+  const entries = Array.isArray(doc?.entries) ? doc.entries : [];
+  const members = [];
+  const seen = new Set();
+
+  for (const email of ALLOWED_EMAILS) {
+    const lower = email.toLowerCase();
+    seen.add(lower);
+    members.push({
+      email: lower,
+      role: 'admin',
+      workspaces: ['aisimple'],
+      bootstrap: true,
+      removable: false,
+      status: 'active',
+      invitedBy: 'system',
+      addedAt: '',
+    });
+  }
+
+  for (const entry of entries) {
+    const lower = normalizeEmail(entry?.email);
+    if (!lower || seen.has(lower) || entry?.status === 'revoked') continue;
+    seen.add(lower);
+    const role = VALID_TEAM_ROLES.has(entry.role) ? entry.role : 'editor';
+    members.push({
+      email: lower,
+      role,
+      workspaces: normalizeWorkspacesList(entry.workspaces),
+      bootstrap: false,
+      removable: true,
+      status: entry.status === 'invited' ? 'invited' : 'active',
+      invitedBy: String(entry.invitedBy || ''),
+      clerkInvitationId: entry.clerkInvitationId ? String(entry.clerkInvitationId) : undefined,
+      addedAt: String(entry.addedAt || ''),
+    });
+  }
+  return members;
+}
+
+async function resolveTeamAccessCaller(req, { strictRead = false } = {}) {
+  const caller = await resolveAuthenticatedCaller(req);
+  const doc = (await getAccessAllowlistDoc({ throwOnError: strictRead })) || { entries: [] };
+  const members = buildMergedTeamMembers(doc);
+  const isLocalOwner = !IS_VERCEL && caller?.provider === 'local';
+  const email = caller?.emailVerified === true || isLocalOwner ? normalizeEmail(caller?.email) : '';
+  const isBootstrap = Boolean(caller?.emailVerified === true && email && ALLOWED_EMAILS.has(email));
+  const match = email ? members.find((m) => m.email === email) : null;
+  const role = isBootstrap || isLocalOwner ? 'admin' : match?.role || 'viewer';
+  const canManage = isBootstrap || isLocalOwner || role === 'admin' || role === 'owner';
+  return { caller, doc, members, email, role, isBootstrap, canManage };
+}
+
+app.get('/api/team/access', async (req, res) => {
+  try {
+    const info = await resolveTeamAccessCaller(req);
+    if (!info.caller?.userId) {
+      return res.status(401).json({ ok: false, code: 'unauthenticated', message: 'Sign in required.' });
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      canManage: info.canManage,
+      clerkInvitesAvailable: Boolean(getEnvValue('CLERK_SECRET_KEY')),
+      persistence: getPersistenceMode(),
+      bootstrapEmails: [...ALLOWED_EMAILS],
+      currentUser: {
+        email: info.email || (info.caller.provider === 'local' ? 'local@outlier.lab' : ''),
+        role: info.role,
+        isBootstrap: info.isBootstrap,
+      },
+      members: info.members,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading team access') });
+  }
+});
+
+app.post('/api/team/access', async (req, res) => {
+  try {
+    const info = await resolveTeamAccessCaller(req, { strictRead: true });
+    if (!info.caller?.userId) {
+      return res.status(401).json({ ok: false, code: 'unauthenticated', message: 'Sign in required.' });
+    }
+    if (!info.canManage) {
+      return res.status(403).json({
+        ok: false,
+        code: 'admin_required',
+        message: 'Only workspace admins or owners can add teammates.',
+      });
+    }
+
+    const email = normalizeEmail(req.body?.email);
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ ok: false, code: 'invalid_email', message: 'Provide a valid teammate email address.' });
+    }
+    if (ALLOWED_EMAILS.has(email)) {
+      return res.status(400).json({
+        ok: false,
+        code: 'bootstrap_admin_protected',
+        message: `${email} is a protected bootstrap super-admin and already has full access.`,
+      });
+    }
+
+    const rawRole = String(req.body?.role || 'editor').trim().toLowerCase();
+    const role = VALID_TEAM_ROLES.has(rawRole) ? rawRole : 'editor';
+    const workspaces = normalizeWorkspacesList(req.body?.workspaces);
+    const sendClerkInvite = Boolean(req.body?.sendClerkInvite);
+
+    let clerkInvite = { requested: sendClerkInvite, sent: false };
+    let clerkInvitationId = '';
+    if (sendClerkInvite) {
+      const clerk = getClerkBackendClient();
+      if (!clerk) {
+        clerkInvite = { requested: true, sent: false, reason: 'Clerk secret key is not configured on this instance.' };
+      } else {
+        try {
+          const inv = await clerk.invitations.createInvitation({
+            emailAddress: email,
+            redirectUrl: `${CANONICAL_ORIGIN}/sign-in`,
+            ignoreExisting: true,
+          });
+          clerkInvitationId = String(inv?.id || '');
+          clerkInvite = { requested: true, sent: true, invitationId: clerkInvitationId };
+        } catch (err) {
+          clerkInvite = {
+            requested: true,
+            sent: false,
+            reason: String(err?.errors?.[0]?.message || err?.message || 'Clerk invite could not be sent (user may already exist).'),
+          };
+        }
+      }
+    }
+
+    const existingEntries = Array.isArray(info.doc?.entries) ? [...info.doc.entries] : [];
+    const idx = existingEntries.findIndex((e) => normalizeEmail(e?.email) === email);
+    const entry = {
+      email,
+      role,
+      workspaces,
+      invitedBy: info.email || info.caller.userId,
+      ...(clerkInvitationId ? { clerkInvitationId } : {}),
+      addedAt: idx >= 0 && existingEntries[idx]?.addedAt ? existingEntries[idx].addedAt : new Date().toISOString(),
+      status: clerkInvite.sent ? 'invited' : 'active',
+    };
+    if (idx >= 0) existingEntries[idx] = entry;
+    else existingEntries.push(entry);
+
+    const savedDoc = await putAccessAllowlistDoc({ entries: existingEntries });
+
+    // Best-effort sync to ZeroDrive small-team _workspace_members (respecting <= 20 cap)
+    const workspaceSync = {};
+    const zdRole = role === 'admin' || role === 'owner' ? 'owner' : role === 'viewer' ? 'viewer' : 'editor';
+    for (const wsId of workspaces) {
+      try {
+        await addWorkspaceMember(wsId, info.caller, { email, role: zdRole });
+        workspaceSync[wsId] = { ok: true };
+      } catch (err) {
+        workspaceSync[wsId] = { ok: false, reason: String(err?.payload?.message || err?.message || 'skipped') };
+      }
+    }
+
+    const members = buildMergedTeamMembers(savedDoc);
+    const member = members.find((m) => m.email === email) || entry;
+    res.set('Cache-Control', 'no-store');
+    res.json({ ok: true, member, members, clerkInvite, workspaceSync });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed adding teammate') });
+  }
+});
+
+app.patch('/api/team/access/:email', async (req, res) => {
+  try {
+    const info = await resolveTeamAccessCaller(req, { strictRead: true });
+    if (!info.caller?.userId) {
+      return res.status(401).json({ ok: false, code: 'unauthenticated', message: 'Sign in required.' });
+    }
+    if (!info.canManage) {
+      return res.status(403).json({ ok: false, code: 'admin_required', message: 'Only workspace admins or owners can update roles.' });
+    }
+
+    const targetEmail = normalizeEmail(decodeURIComponent(req.params.email || ''));
+    if (ALLOWED_EMAILS.has(targetEmail)) {
+      return res.status(400).json({
+        ok: false,
+        code: 'bootstrap_admin_protected',
+        message: 'Bootstrap super-admins cannot be modified or downgraded.',
+      });
+    }
+
+    const existingEntries = Array.isArray(info.doc?.entries) ? [...info.doc.entries] : [];
+    const idx = existingEntries.findIndex((e) => normalizeEmail(e?.email) === targetEmail);
+    if (idx < 0) {
+      return res.status(404).json({ ok: false, code: 'member_not_found', message: `Teammate "${targetEmail}" not found.` });
+    }
+
+    const current = existingEntries[idx];
+    const nextRole = req.body?.role ? String(req.body.role).trim().toLowerCase() : current.role;
+    if (!VALID_TEAM_ROLES.has(nextRole)) {
+      return res.status(400).json({ ok: false, code: 'invalid_role', message: 'Role must be admin, owner, editor, or viewer.' });
+    }
+    const nextWorkspaces = req.body?.workspaces !== undefined
+      ? normalizeWorkspacesList(req.body.workspaces)
+      : normalizeWorkspacesList(current.workspaces);
+
+    existingEntries[idx] = { ...current, role: nextRole, workspaces: nextWorkspaces };
+    const savedDoc = await putAccessAllowlistDoc({ entries: existingEntries });
+
+    const zdRole = nextRole === 'admin' || nextRole === 'owner' ? 'owner' : nextRole === 'viewer' ? 'viewer' : 'editor';
+    for (const wsId of nextWorkspaces) {
+      await addWorkspaceMember(wsId, info.caller, { email: targetEmail, role: zdRole }).catch(() => {});
+    }
+
+    const members = buildMergedTeamMembers(savedDoc);
+    const member = members.find((m) => m.email === targetEmail);
+    res.set('Cache-Control', 'no-store');
+    res.json({ ok: true, member, members });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed updating teammate') });
+  }
+});
+
+app.delete('/api/team/access/:email', async (req, res) => {
+  try {
+    const info = await resolveTeamAccessCaller(req, { strictRead: true });
+    if (!info.caller?.userId) {
+      return res.status(401).json({ ok: false, code: 'unauthenticated', message: 'Sign in required.' });
+    }
+    if (!info.canManage) {
+      return res.status(403).json({ ok: false, code: 'admin_required', message: 'Only workspace admins or owners can revoke access.' });
+    }
+
+    const targetEmail = normalizeEmail(decodeURIComponent(req.params.email || ''));
+    if (ALLOWED_EMAILS.has(targetEmail)) {
+      return res.status(400).json({
+        ok: false,
+        code: 'bootstrap_admin_protected',
+        message: 'Bootstrap super-admins cannot be removed.',
+      });
+    }
+    if (info.email && targetEmail === info.email) {
+      return res.status(400).json({
+        ok: false,
+        code: 'cannot_remove_self',
+        message: 'You cannot revoke your own access.',
+      });
+    }
+
+    const existingEntries = Array.isArray(info.doc?.entries) ? [...info.doc.entries] : [];
+    const targetEntry = existingEntries.find((e) => normalizeEmail(e?.email) === targetEmail);
+    const remaining = existingEntries.filter((e) => normalizeEmail(e?.email) !== targetEmail);
+    const savedDoc = await putAccessAllowlistDoc({ entries: remaining });
+
+    for (const wsId of normalizeWorkspacesList(targetEntry?.workspaces)) {
+      await removeWorkspaceMember(wsId, info.caller, targetEmail).catch(() => {});
+    }
+
+    const members = buildMergedTeamMembers(savedDoc);
+    res.set('Cache-Control', 'no-store');
+    res.json({ ok: true, removed: targetEmail, members });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed revoking teammate') });
+  }
+});
+
+app.get('/api/composio/status', async (_req, res) => {
+  try {
+    const { key: _k, ...info } = await videoProviderInfo('composio');
+    res.json({ ok: true, configured: Boolean(info.configured), connected: Boolean(info.configured), source: info.source, masked: info.masked });
+  } catch {
+    res.json({ ok: true, configured: false, connected: false, source: 'none', masked: '' });
+  }
 });
 
 app.get('/api/composio/toolkits', (_req, res) => {
