@@ -313,6 +313,7 @@ _CLOUD_ENV_VARS = {
     "fal": "FAL_KEY",
 }
 _BRIDGE_TTL_MS = 65_000
+_BRIDGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 _PAIR_TTL_MS = 10 * 60_000
 _BRIDGE_SCRIPT_CACHE = {"mtime": 0.0, "text": ""}
 
@@ -881,7 +882,7 @@ def _prune_bridge_state(state):
     }
     state["devices"] = {
         k: v for k, v in state["devices"].items()
-        if isinstance(v, dict) and (not v.get("lastSeenAt") or now_ms - v["lastSeenAt"] <= _BRIDGE_TTL_MS)
+        if isinstance(v, dict) and (not v.get("lastSeenAt") or now_ms - v["lastSeenAt"] <= _BRIDGE_RETENTION_MS)
     }
     state["jobs"] = {
         k: v for k, v in state["jobs"].items()
@@ -911,7 +912,7 @@ def _bridge_auth_device(headers):
         for dev in state["devices"].values():
             if not isinstance(dev, dict):
                 continue
-            if dev.get("lastSeenAt") and now_ms - dev["lastSeenAt"] > _BRIDGE_TTL_MS * 2:
+            if dev.get("lastSeenAt") and now_ms - dev["lastSeenAt"] > _BRIDGE_RETENTION_MS:
                 continue
             expected = str(dev.get("tokenHashHex") or "")
             if expected and hmac.compare_digest(cand_hex, expected):
@@ -926,6 +927,8 @@ def _bridge_list_devices():
         _prune_bridge_state(state)
         out = []
         for dev in state["devices"].values():
+            if dev.get("lastSeenAt") and now_ms - dev["lastSeenAt"] > _BRIDGE_TTL_MS:
+                continue
             out.append({
                 "bridgeId": dev.get("bridgeId", ""),
                 "deviceName": dev.get("deviceName", "Local Machine"),
@@ -1122,8 +1125,10 @@ def _bridge_pair(device_label="", origin="http://127.0.0.1:4747"):
     return {
         "ok": True,
         **entry,
-        "commandMac": f'curl -fsSL "{safe_origin}/api/bridge/script" -o outlier-bridge.mjs && node outlier-bridge.mjs --server "{safe_origin}" --pair "{code}"',
-        "commandWin": f'curl.exe -fsSL "{safe_origin}/api/bridge/script" -o outlier-bridge.mjs; node outlier-bridge.mjs --server "{safe_origin}" --pair "{code}"',
+        "commandMac": f'mkdir -p ~/.outlier-lab && curl -fsSL "{safe_origin}/api/bridge/script" -o ~/.outlier-lab/outlier-bridge.mjs && node ~/.outlier-lab/outlier-bridge.mjs --server "{safe_origin}" --pair "{code}" --install',
+        "commandMacForeground": f'mkdir -p ~/.outlier-lab && curl -fsSL "{safe_origin}/api/bridge/script" -o ~/.outlier-lab/outlier-bridge.mjs && node ~/.outlier-lab/outlier-bridge.mjs --server "{safe_origin}" --pair "{code}"',
+        "commandWin": f'New-Item -ItemType Directory -Force "$env:USERPROFILE\\.outlier-lab" | Out-Null; curl.exe -fsSL "{safe_origin}/api/bridge/script" -o "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs"; node "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs" --server "{safe_origin}" --pair "{code}" --install',
+        "commandUninstall": "node ~/.outlier-lab/outlier-bridge.mjs --uninstall",
     }
 
 
@@ -1745,7 +1750,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "connected": bool(oauth_connected or zd_st.get("connected")),
                 "mode": mode,
                 "status": (conn.get("status") or "connected") if oauth_connected else ("connected" if zd_st.get("connected") else "disconnected"),
-                "rootFolder": (conn.get("rootFolder") if isinstance(conn, dict) and conn.get("rootFolder") else "_APPS/OutlierLab"),
+                "accessMode": (conn.get("accessMode") if isinstance(conn, dict) and conn.get("accessMode") else "full_vault"),
+                "rootFolder": (None if (isinstance(conn, dict) and conn.get("accessMode") == "full_vault") else (conn.get("rootFolder") if isinstance(conn, dict) and conn.get("rootFolder") else "_APPS/OutlierLab")),
+                "appFolder": "_APPS/OutlierLab",
                 "aiAccessEnabled": bool(conn.get("aiAccessEnabled", True)) if isinstance(conn, dict) else True,
                 "changesCursor": (conn.get("changesCursor") or "") if isinstance(conn, dict) else "",
                 "accountEmail": (conn.get("accountEmail") or "") if isinstance(conn, dict) else "",
@@ -1759,9 +1766,22 @@ class AdminHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/zerodrive/drives":
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            zd_st = zerodrive_bridge.status()
+            self._json(200, {
+                "ok": True,
+                "connected": bool(zd_st.get("connected")),
+                "accessMode": "full_vault",
+                "drives": [{"id": "primary", "name": "Primary Drive", "isPrimary": True}],
+            })
+            return
+
         if path == "/api/zerodrive/files":
             ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
             kind = ((query.get("kind") or ["all"])[0] or "all").strip().lower()
+            drive_id = ((query.get("driveId") or query.get("drive_id") or ["primary"])[0] or "primary").strip()
+            prefix = ((query.get("prefix") or [""])[0] or "").strip().strip("/")
             raw_list = zerodrive_bridge.list_files(ws_id)
             video_exts = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
             items = []
@@ -1774,6 +1794,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     continue
                 items.append({
                     "storage": "zerodrive",
+                    "drive_id": drive_id,
                     "path": rel if rel.startswith("_APPS/OutlierLab") else f"_APPS/OutlierLab/{rel.lstrip('/')}",
                     "name": name,
                     "item_id": f"zd_{hashlib.sha1(rel.encode('utf-8')).hexdigest()[:12]}",
@@ -1800,6 +1821,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     st = p.stat()
                     items.append({
                         "storage": "zerodrive",
+                        "drive_id": drive_id,
                         "path": rel_p,
                         "name": p.name,
                         "item_id": f"zd_{hashlib.sha1(rel_p.encode('utf-8')).hexdigest()[:12]}",
@@ -1811,10 +1833,15 @@ class AdminHandler(BaseHTTPRequestHandler):
                     })
             self._json(200, {
                 "ok": True,
-                "rootFolder": "_APPS/OutlierLab",
+                "accessMode": "full_vault",
+                "driveId": drive_id,
+                "prefix": prefix,
+                "rootFolder": None,
+                "appFolder": "_APPS/OutlierLab",
                 "changesCursor": "",
+                "directories": [],
                 "items": items,
-                "files": raw_list.get("files") or [],
+                "files": items,
             })
             return
 
@@ -1908,11 +1935,23 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._json(200 if job else 404, {"job": job} if job else {"message": "Lookup not found. Your saved creators are unchanged."})
             return
 
+        if path in {"/favicon.svg", "/favicon.ico"}:
+            fav = ROOT / "favicon.svg"
+            if fav.is_file():
+                body = fav.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
         # serve any other static file in the project root (so admin.html can <link> styles/images if added later)
         relative = urllib.parse.unquote(path).lstrip("/") or "index.html"
         parts = Path(relative).parts
         if any(part.startswith(".") for part in parts) or not (
-            relative in {"index.html", "admin.html", "refresh.log", "ai-bridge-ui.js", "dist/firebase-client.bundle.js"}
+            relative in {"index.html", "admin.html", "refresh.log", "ai-bridge-ui.js", "dist/firebase-client.bundle.js", "favicon.svg"}
             or (parts and parts[0] in {"data", "thumbs", "clips"})
         ):
             self._json(404, {"error": "not_found"})
@@ -2153,6 +2192,29 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "ok": False,
                 "code": "use_node_runtime",
                 "message": "Run `npm start` (Node Express server) or outlier.aisimple.co for full ZeroDrive OAuth PKCE callback handling.",
+            })
+            return
+
+        if path == "/api/zerodrive/transfer":
+            data = self._body()
+            action = str(data.get("action") or "copy").strip().lower()
+            src_drive = str(data.get("sourceDriveId") or data.get("source_drive_id") or data.get("driveId") or "primary").strip() or "primary"
+            dst_drive = str(data.get("destinationDriveId") or data.get("destination_drive_id") or "primary").strip() or "primary"
+            src_path = str(data.get("sourcePath") or data.get("source_path") or data.get("path") or "").strip().lstrip("/")
+            if action not in {"copy", "move"} or not src_path or ".." in src_path.split("/"):
+                self._json(400, {"ok": False, "message": "Provide a valid transfer action (copy|move) and sourcePath."})
+                return
+            if src_drive != dst_drive:
+                self._json(501, {
+                    "ok": False,
+                    "code": "cross_drive_transfer_not_supported",
+                    "message": "Cross-drive move/copy is pending ZeroDrive server support — use 'Select in Place (Zero Copy)' to analyze directly from this drive right now!",
+                })
+                return
+            self._json(409, {
+                "ok": False,
+                "code": "zerodrive_not_connected",
+                "message": "Connect ZeroDrive OAuth (or run via outlier.aisimple.co / Node server) to copy or move remote ZeroDrive files.",
             })
             return
 

@@ -305,6 +305,7 @@ const PROVIDER_ALIASES = {
 
 const ALLOWED_MODES = new Set(['bridge_first', 'bridge_only', 'cloud_first']);
 const BRIDGE_TTL_MS = 65_000;
+const BRIDGE_DEVICE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30d credential retention so sleep/reboot never requires re-pairing
 const PAIR_TTL_MS = 10 * 60_000;
 const JOB_TIMEOUT_MS = IS_VERCEL ? 50_000 : 120_000;
 const POLL_WAIT_MS = IS_VERCEL ? 4_000 : 20_000;
@@ -686,7 +687,7 @@ export function extractBridgeTokenFromHeaders(headers = {}) {
 }
 
 export async function createPairingCode(deviceLabel = '', origin = '', { ownerUid = '', workspaceId = 'aisimple' } = {}) {
-  await pruneExpiredRecords(BRIDGE_TTL_MS).catch(() => {});
+  await pruneExpiredRecords(BRIDGE_DEVICE_RETENTION_MS).catch(() => {});
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const bytes = crypto.randomBytes(8);
   let part1 = '';
@@ -708,18 +709,22 @@ export async function createPairingCode(deviceLabel = '', origin = '', { ownerUi
   await putPairing(entry);
 
   const safeOrigin = String(origin || 'https://outlier.aisimple.co').replace(/\/+$/, '');
-  const commandMac = `curl -fsSL "${safeOrigin}/api/bridge/script" -o outlier-bridge.mjs && node outlier-bridge.mjs --server "${safeOrigin}" --pair "${code}"`;
-  const commandWin = `curl.exe -fsSL "${safeOrigin}/api/bridge/script" -o outlier-bridge.mjs; node outlier-bridge.mjs --server "${safeOrigin}" --pair "${code}"`;
+  const commandMac = `mkdir -p ~/.outlier-lab && curl -fsSL "${safeOrigin}/api/bridge/script" -o ~/.outlier-lab/outlier-bridge.mjs && node ~/.outlier-lab/outlier-bridge.mjs --server "${safeOrigin}" --pair "${code}" --install`;
+  const commandMacForeground = `mkdir -p ~/.outlier-lab && curl -fsSL "${safeOrigin}/api/bridge/script" -o ~/.outlier-lab/outlier-bridge.mjs && node ~/.outlier-lab/outlier-bridge.mjs --server "${safeOrigin}" --pair "${code}"`;
+  const commandWin = `New-Item -ItemType Directory -Force "$env:USERPROFILE\\.outlier-lab" | Out-Null; curl.exe -fsSL "${safeOrigin}/api/bridge/script" -o "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs"; node "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs" --server "${safeOrigin}" --pair "${code}" --install`;
+  const commandUninstall = `node ~/.outlier-lab/outlier-bridge.mjs --uninstall`;
 
   return {
     ...entry,
     commandMac,
+    commandMacForeground,
     commandWin,
+    commandUninstall,
   };
 }
 
 export async function registerBridge({ pairCode, deviceName, capabilities }) {
-  await pruneExpiredRecords(BRIDGE_TTL_MS).catch(() => {});
+  await pruneExpiredRecords(BRIDGE_DEVICE_RETENTION_MS).catch(() => {});
   const normalizedCode = String(pairCode || '').trim().toUpperCase();
   const pairing = await consumePairing(normalizedCode);
   if (!pairing || (pairing.expiresAt && pairing.expiresAt <= Date.now())) {
@@ -763,7 +768,7 @@ export async function authenticateBridgeToken(authHeaderOrHeaders) {
   const devices = await listDevices();
   const now = Date.now();
   for (const d of devices) {
-    if (d.lastSeenAt && now - d.lastSeenAt > BRIDGE_TTL_MS * 2) continue;
+    if (d.lastSeenAt && now - d.lastSeenAt > BRIDGE_DEVICE_RETENTION_MS) continue;
     if (timingSafeHexMatch(token, d.tokenHashHex)) {
       return d;
     }
@@ -918,7 +923,7 @@ export async function getBridgeDevice(bridgeId) {
 }
 
 export async function listConnectedBridges(accessCtx = null) {
-  await pruneExpiredRecords(BRIDGE_TTL_MS).catch(() => {});
+  await pruneExpiredRecords(BRIDGE_DEVICE_RETENTION_MS).catch(() => {});
   const devices = await listDevices();
   const now = Date.now();
   return devices

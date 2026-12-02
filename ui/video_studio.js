@@ -361,7 +361,7 @@
   function normalizeRow(raw, overrides) {
     const sc = raw.shortCode || raw.id || "vid_" + Math.random().toString(36).slice(2, 9);
     const bdOverride = overrides && overrides[sc];
-    const bd = bdOverride || raw.breakdown || buildFallbackBreakdown(raw);
+    const bd = normalizeBreakdownData(bdOverride || raw.breakdown, raw);
     const plays = Number(raw.plays || 0);
     const likes = Number(raw.likes || 0);
     const comments = Number(raw.comments || 0);
@@ -416,6 +416,153 @@
     return { label: "No Transcript Yet", tone: "vs-pill-amber" };
   }
 
+  function splitTranscriptBeats(rawText) {
+    const clean = String(rawText || "").replace(/\r\n?/g, "\n").trim();
+    if (!clean) return [];
+
+    const breakRunOn = (chunk) => {
+      const words = chunk.trim().split(/\s+/).filter(Boolean);
+      if (words.length <= 28) return words.length ? [words.join(" ")] : [];
+      const out = [];
+      let buf = [];
+      const pauseRe = /[,;:—–-]$/;
+      const conjRe = /^(and|but|so|because|while|when|where|which|that|then|now|if|though|however)$/i;
+      for (let i = 0; i < words.length; i += 1) {
+        const w = words[i];
+        if (buf.length >= 16 && buf.length <= 24 && conjRe.test(w)) {
+          out.push(buf.join(" "));
+          buf = [w];
+          continue;
+        }
+        buf.push(w);
+        if (buf.length >= 14 && pauseRe.test(w)) {
+          out.push(buf.join(" "));
+          buf = [];
+        } else if (buf.length >= 22) {
+          out.push(buf.join(" "));
+          buf = [];
+        }
+      }
+      if (buf.length) {
+        if (buf.length <= 5 && out.length) {
+          out[out.length - 1] = `${out[out.length - 1]} ${buf.join(" ")}`;
+        } else {
+          out.push(buf.join(" "));
+        }
+      }
+      return out;
+    };
+
+    const rawLines = clean.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    const pieces = [];
+    if (rawLines.length >= 2) {
+      rawLines.forEach((line) => {
+        if (line.split(/\s+/).length > 28) {
+          const sents = line.split(/(?<=[.!?…])\s+/).map((s) => s.trim()).filter(Boolean);
+          sents.forEach((s) => pieces.push(...breakRunOn(s)));
+        } else {
+          pieces.push(line);
+        }
+      });
+    } else {
+      const sents = clean.split(/(?<=[.!?…])\s+/).map((s) => s.trim()).filter(Boolean);
+      sents.forEach((s) => pieces.push(...breakRunOn(s)));
+    }
+    return pieces.filter(Boolean);
+  }
+
+  function buildTranscriptBeatCards(reel, bd) {
+    const tr = String((reel && reel.transcript) || "").trim();
+    const rawBeats = Array.isArray(bd && bd.beats) ? bd.beats.filter((b) => b && String(b.text || "").trim()) : [];
+    const lines = splitTranscriptBeats(tr);
+
+    // Use real AI/extracted beats only when there are >= 2 meaningful beats
+    if (rawBeats.length >= 2) {
+      return rawBeats.map((b, i) => ({
+        label: sanitizeLabel(b.label || (i === 0 ? "Hook" : (i === rawBeats.length - 1 ? "Payoff & CTA" : `Beat ${i + 1}`))),
+        time: b.timeRange || b.time || "",
+        text: String(b.text || "").trim(),
+        isHook: i === 0,
+      }));
+    }
+
+    if (!lines.length) return [];
+
+    // Group 1-2 lines per beat card (keep Hook as line 1 solo so the opener stands out!)
+    const grouped = [];
+    grouped.push([lines[0]]);
+    for (let i = 1; i < lines.length; i += 2) {
+      if (i + 1 < lines.length) {
+        const pairWords = lines[i].split(/\s+/).length + lines[i + 1].split(/\s+/).length;
+        if (pairWords <= 36) {
+          grouped.push([lines[i], lines[i + 1]]);
+        } else {
+          grouped.push([lines[i]]);
+          grouped.push([lines[i + 1]]);
+        }
+      } else {
+        grouped.push([lines[i]]);
+      }
+    }
+
+    const totalWords = Math.max(1, grouped.reduce((acc, g) => acc + g.join(" ").split(/\s+/).filter(Boolean).length, 0));
+    const estDuration = Math.max(
+      12,
+      Number((reel && reel.duration) || 0) || Math.round(totalWords / 2.6)
+    );
+    const fmtSec = (s) => {
+      const n = Math.max(0, Math.round(s));
+      const m = Math.floor(n / 60);
+      const rem = n % 60;
+      return `${m}:${String(rem).padStart(2, "0")}`;
+    };
+
+    let cursor = 0;
+    return grouped.map((g, idx) => {
+      const txt = g.join(" ");
+      const wc = Math.max(1, txt.split(/\s+/).filter(Boolean).length);
+      const startSec = cursor;
+      const share = (wc / totalWords) * estDuration;
+      const endSec = idx === grouped.length - 1 ? estDuration : Math.min(estDuration, startSec + Math.max(2, share));
+      cursor = endSec;
+      const label = idx === 0
+        ? "Hook"
+        : (idx === grouped.length - 1 && grouped.length >= 3 ? "Close / CTA" : `Beat ${idx + 1}`);
+      return {
+        label,
+        time: `${fmtSec(startSec)} – ${fmtSec(endSec)}`,
+        startTime: fmtSec(startSec),
+        text: txt,
+        isHook: idx === 0,
+      };
+    });
+  }
+
+  function buildTranscriptParagraphs(rawText) {
+    const lines = splitTranscriptBeats(rawText);
+    if (!lines.length) return [];
+    if (lines.length <= 2) return lines;
+    const paras = [];
+    // Keep the opening hook crisp on its own if it's punchy, then group 2-3 sentences per paragraph
+    let i = 0;
+    if (lines[0].split(/\s+/).length <= 26) {
+      paras.push(lines[0]);
+      i = 1;
+    }
+    while (i < lines.length) {
+      const bucket = [lines[i]];
+      let wc = lines[i].split(/\s+/).length;
+      i += 1;
+      while (i < lines.length && bucket.length < 3 && wc + lines[i].split(/\s+/).length <= 58) {
+        bucket.push(lines[i]);
+        wc += lines[i].split(/\s+/).length;
+        i += 1;
+      }
+      paras.push(bucket.join(" "));
+    }
+    return paras;
+  }
+
   function buildFallbackBreakdown(row) {
     const text = (row.transcript || row.caption || row.title || "").trim();
     const hook = (row.hook || text.split(/(?<=[.!?])\s+/)[0] || "").trim();
@@ -456,7 +603,156 @@
         subCategory: "Direct to Camera",
         visualHook: "Move In Frame",
         pacingNote: "Refresh visual energy every 2.5–4 seconds with punch-in cuts or graphic callouts.",
+        textCues: [],
       },
+    };
+  }
+
+  function toCleanStringArray(val) {
+    if (Array.isArray(val)) {
+      return val.map((x) => readableText(x, "").trim()).filter(Boolean);
+    }
+    if (typeof val === "string" && val.trim()) {
+      return val.split(/\n+|;\s*/).map((s) => s.replace(/^[-*•\d.)\s]+/, "").trim()).filter(Boolean);
+    }
+    return [];
+  }
+
+  function firstNonEmpty(...vals) {
+    for (let i = 0; i < vals.length; i += 1) {
+      const s = readableText(vals[i], "").trim();
+      if (s) return s;
+    }
+    return "";
+  }
+
+  function normalizeBreakdownData(rawBd, row) {
+    const safeRow = row && typeof row === "object" ? row : {};
+    const fb = buildFallbackBreakdown(safeRow);
+    const raw = rawBd && typeof rawBd === "object" ? rawBd : {};
+    const rawIdea = raw.idea && typeof raw.idea === "object" ? raw.idea : {};
+    const rawHook = raw.hook && typeof raw.hook === "object" ? raw.hook : {};
+    const rawFmt = (raw.format && typeof raw.format === "object" ? raw.format : null)
+      || (raw.storytelling && typeof raw.storytelling === "object" ? raw.storytelling : {});
+    const rawVis = raw.visual && typeof raw.visual === "object" ? raw.visual : {};
+    const rawStory = (raw.storyAudit && typeof raw.storyAudit === "object" ? raw.storyAudit : null)
+      || (raw.kennedyAudit && typeof raw.kennedyAudit === "object" ? raw.kennedyAudit : null);
+
+    const supportingEvidence = toCleanStringArray(
+      rawIdea.supportingEvidence || rawIdea.supporting_evidence || rawIdea.evidence || rawIdea.proofPoints
+    );
+    const formatTactics = toCleanStringArray(
+      rawFmt.tactics || rawFmt.craftTactics || rawFmt.techniques
+    );
+    const textCues = toCleanStringArray(
+      rawVis.textCues || rawVis.text_cues || rawVis.onScreenText
+    );
+    const rawBeats = Array.isArray(raw.beats) && raw.beats.length ? raw.beats : fb.beats;
+
+    const spokenHook = firstNonEmpty(
+      rawHook.spokenHook,
+      rawHook.spoken_hook,
+      rawHook.openingLine,
+      rawHook.opening_line,
+      safeRow.hook,
+      fb.hook.spokenHook
+    );
+
+    const visualHook = firstNonEmpty(
+      rawVis.visualHook,
+      rawVis.visual_hook,
+      rawVis.openingVisual,
+      rawHook.visualHook,
+      rawHook.visual_hook,
+      fb.visual.visualHook
+    );
+
+    return {
+      ...raw,
+      engine: raw.engine || "",
+      analyzedAt: raw.analyzedAt || "",
+      wordCount: Number(raw.wordCount || fb.wordCount || 0),
+      summary: firstNonEmpty(
+        raw.summary,
+        raw.executiveSummary,
+        raw.overview,
+        rawIdea.coreAngle,
+        rawIdea.uniqueAngle,
+        fb.summary
+      ),
+      beatOverview: firstNonEmpty(raw.beatOverview, raw.beat_overview),
+      beats: rawBeats,
+      idea: {
+        ...rawIdea,
+        topic: firstNonEmpty(rawIdea.topic, rawIdea.niche, rawIdea.theme, fb.idea.topic),
+        ideaSeed: firstNonEmpty(
+          rawIdea.ideaSeed,
+          rawIdea.idea_seed,
+          rawIdea.seed,
+          rawIdea.coreAngle,
+          safeRow.hook,
+          fb.idea.ideaSeed
+        ),
+        uniqueAngle: firstNonEmpty(
+          rawIdea.uniqueAngle,
+          rawIdea.unique_angle,
+          rawIdea.coreAngle,
+          rawIdea.angle,
+          fb.idea.uniqueAngle
+        ),
+        commonBelief: firstNonEmpty(
+          rawIdea.commonBelief,
+          rawIdea.common_belief,
+          rawIdea.statusQuo,
+          rawIdea.conventionalWisdom,
+          fb.idea.commonBelief
+        ),
+        contrarianReality: firstNonEmpty(
+          rawIdea.contrarianReality,
+          rawIdea.contrarian_reality,
+          rawIdea.counterNarrative,
+          rawIdea.truth,
+          fb.idea.contrarianReality
+        ),
+        supportingEvidence: supportingEvidence.length ? supportingEvidence : fb.idea.supportingEvidence,
+      },
+      hook: {
+        ...rawHook,
+        category: firstNonEmpty(rawHook.category, rawHook.type, rawHook.archetype, fb.hook.category),
+        formula: firstNonEmpty(rawHook.formula, rawHook.madLib, rawHook.mad_lib, rawHook.template, fb.hook.formula),
+        spokenHook,
+        visualHook,
+        analysis: firstNonEmpty(
+          rawHook.analysis,
+          rawHook.alignment,
+          rawHook.breakdown,
+          rawHook.whyItWorks,
+          fb.hook.analysis
+        ),
+      },
+      format: {
+        ...rawFmt,
+        category: firstNonEmpty(rawFmt.category, rawFmt.format, rawFmt.name, rawFmt.type, fb.format.category),
+        description: firstNonEmpty(rawFmt.description, rawFmt.structure, rawFmt.summary, fb.format.description),
+        analysis: firstNonEmpty(
+          rawFmt.analysis,
+          rawFmt.whyItWorks,
+          rawFmt.why_it_works,
+          rawFmt.pacing,
+          rawFmt.notes,
+          fb.format.analysis
+        ),
+        tactics: formatTactics.length ? formatTactics : fb.format.tactics,
+      },
+      visual: {
+        ...rawVis,
+        category: firstNonEmpty(rawVis.category, rawVis.layout, rawVis.style, fb.visual.category),
+        subCategory: firstNonEmpty(rawVis.subCategory, rawVis.sub_category, rawVis.framing, rawVis.format, fb.visual.subCategory),
+        visualHook,
+        pacingNote: firstNonEmpty(rawVis.pacingNote, rawVis.pacing_note, rawVis.pacing, rawVis.notes, fb.visual.pacingNote),
+        textCues,
+      },
+      storyAudit: rawStory || undefined,
     };
   }
 
@@ -1198,12 +1494,16 @@
     if (idx < 0) idx = 0;
 
     let activeTab = (opts && opts.initialTab) || "transcript";
-    let transcriptMode = "paragraph";
+    let transcriptMode = "beats";
     let liveSeoData = null;
     let watchingFrames = false;
     let transcribing = false;
     let editingTranscript = false;
     let transcriptNotice = (opts && opts.notice) || current.fetchDiagnostics || "";
+    let analyzingDeepAi = false;
+    let deepAiNotice = "";
+    let deepAiError = "";
+    let flashUpdated = false;
 
     const persistUpdatedReel = (updated) => {
       const st = getStudioState();
@@ -1315,8 +1615,8 @@
                 <button type="button" class="vs-action-btn" id="vs-act-export">
                   <span>📋 Export for LLM</span><kbd>E</kbd>
                 </button>
-                <button type="button" class="vs-action-btn vs-action-ai" id="vs-act-ai">
-                  <span>⚡ Run Deep AI Breakdown</span>
+                <button type="button" class="vs-action-btn vs-action-ai" id="vs-act-ai" ${analyzingDeepAi ? "disabled" : ""}>
+                  <span>${analyzingDeepAi ? "⏳ Running Deep AI Breakdown…" : "⚡ Run Deep AI Breakdown"}</span>
                 </button>
                 <button type="button" class="vs-action-btn" id="vs-act-open" ${current.url ? "" : "disabled"}>
                   <span>↗ Open Original</span><kbd>O</kbd>
@@ -1324,9 +1624,30 @@
               </div>
             </aside>
 
-            <section class="vs-bd-right">
-              <div class="vs-summary-card">
-                <div class="vs-eyebrow">Executive Summary</div>
+            <section class="vs-bd-right" id="vs-bd-right">
+              ${analyzingDeepAi ? `
+                <div class="vs-card-box vs-tint-butter vs-mb-12" id="vs-deep-ai-progress" role="status" aria-live="polite">
+                  <strong>⏳ Running Deep AI Breakdown across all 6 tabs…</strong>
+                  <div class="vs-muted-sm vs-mt-4">Analyzing transcript beats, core idea angle, hook formula, storytelling format, visual layout &amp; SEO packaging. This usually takes 5–15 seconds.</div>
+                </div>
+              ` : ""}
+              ${!analyzingDeepAi && deepAiNotice ? `
+                <div class="vs-card-box vs-tint-sage vs-mb-12" id="vs-deep-ai-success" role="status">
+                  <strong>✦ ${esc(deepAiNotice)}</strong>
+                </div>
+              ` : ""}
+              ${!analyzingDeepAi && deepAiError ? `
+                <div class="vs-card-box vs-tint-amber vs-mb-12" id="vs-deep-ai-error" role="alert">
+                  <strong>Could not complete Deep AI Breakdown</strong>
+                  <div class="vs-muted-sm vs-mt-4">${esc(deepAiError)}</div>
+                </div>
+              ` : ""}
+
+              <div class="vs-summary-card${flashUpdated ? " vs-updated-flash" : ""}">
+                <div class="vs-row-between vs-wrap" style="gap:8px;">
+                  <div class="vs-eyebrow">Executive Summary</div>
+                  ${bd.engine ? `<span class="vs-pill vs-pill-neutral">${esc(bd.engine)}</span>` : ""}
+                </div>
                 <p>${esc(sanitizeLabel(bd.summary || "No summary generated yet."))}</p>
               </div>
 
@@ -1343,7 +1664,7 @@
                 `).join("")}
               </div>
 
-              <div class="vs-bd-tab-body" id="vs-bd-tab-body">
+              <div class="vs-bd-tab-body${flashUpdated ? " vs-updated-flash" : ""}" id="vs-bd-tab-body">
                 ${renderBreakdownTabContent(activeTab, current, bd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames, {
                   transcribing,
                   editingTranscript,
@@ -1368,6 +1689,10 @@
         transcribing = false;
         editingTranscript = false;
         transcriptNotice = current.fetchDiagnostics || "";
+        analyzingDeepAi = false;
+        deepAiNotice = "";
+        deepAiError = "";
+        flashUpdated = false;
         renderOverlay();
       };
 
@@ -1433,9 +1758,12 @@
       const doExportLlm = () => copyText(buildMarkdownBreakdown(current), "Full Markdown breakdown copied for LLM");
 
       const doDeepAi = async () => {
-        const btn = overlay.querySelector("#vs-act-ai");
-        btn.disabled = true;
-        btn.innerHTML = `<span>⏳ Running Deep AI Breakdown…</span>`;
+        if (analyzingDeepAi) return;
+        analyzingDeepAi = true;
+        deepAiNotice = "";
+        deepAiError = "";
+        flashUpdated = false;
+        renderOverlay();
         try {
           const ws = activeWorkspace();
           const res = await apiPost("/api/ai/breakdown", {
@@ -1445,20 +1773,26 @@
             reel: current,
           });
           if (res && res.breakdown) {
-            const cur = getStudioState();
-            updateStudioState({
-              breakdownOverrides: { ...cur.breakdownOverrides, [current.shortCode]: res.breakdown },
-            });
-            current = { ...current, breakdown: res.breakdown };
-            toast(`Deep AI breakdown complete (${res.breakdown.engine || "AI"})`, "success");
+            const normalizedBd = normalizeBreakdownData(res.breakdown, current);
+            persistUpdatedReel({ ...current, breakdown: normalizedBd });
+            analyzingDeepAi = false;
+            flashUpdated = true;
+            deepAiNotice = `Deep AI Breakdown updated across all 6 tabs (${normalizedBd.engine || res.engine || "AI"})`;
+            toast(deepAiNotice, "success");
             renderOverlay();
+            const rightPane = document.getElementById("vs-bd-right");
+            if (rightPane && typeof rightPane.scrollTo === "function") {
+              rightPane.scrollTo({ top: 0, behavior: "smooth" });
+            }
+            setTimeout(() => { flashUpdated = false; }, 1800);
           } else {
-            throw new Error("No breakdown returned");
+            throw new Error("No breakdown returned from server");
           }
         } catch (err) {
-          toast(err.message || "AI breakdown failed — check local server", "error");
-          btn.disabled = false;
-          btn.innerHTML = `<span>⚡ Run Deep AI Breakdown</span>`;
+          analyzingDeepAi = false;
+          deepAiError = readableText(err, "AI breakdown failed — verify your AI Engine & Bridge connection in Settings.");
+          toast(deepAiError, "error");
+          renderOverlay();
         }
       };
 
@@ -1636,7 +1970,9 @@
       };
 
       overlay.querySelector("#vs-copy-transcript")?.addEventListener("click", () => {
-        copyText(current.transcript || current.caption || "", "Transcript copied");
+        const raw = current.transcript || current.caption || "";
+        const formatted = splitTranscriptBeats(raw).join("\n\n") || raw;
+        copyText(formatted, "Formatted transcript copied");
       });
       overlay.querySelector("#vs-tr-fetch-btn")?.addEventListener("click", () => doTranscribe());
       overlay.querySelector("#vs-tr-alert-fetch")?.addEventListener("click", () => doTranscribe());
@@ -1735,12 +2071,14 @@
     renderOverlay();
   }
 
-  function renderBreakdownTabContent(tab, reel, bd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames, trState) {
+  function renderBreakdownTabContent(tab, reel, rawBd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames, trState) {
+    const bd = normalizeBreakdownData(rawBd, reel);
     if (tab === "transcript") {
       const ts = trState || {};
       const tr = (reel.transcript || "").trim();
       const words = tr ? tr.split(/\s+/).filter(Boolean).length : 0;
-      const beats = Array.isArray(bd.beats) && bd.beats.length ? bd.beats : [];
+      const beatCards = buildTranscriptBeatCards(reel, bd);
+      const paragraphs = buildTranscriptParagraphs(tr);
       const trMeta = formatTranscriptSource(reel);
       const showMissingBanner = !tr || reel.transcriptMissing || Boolean(ts.transcriptNotice);
       return `
@@ -1760,14 +2098,20 @@
             </div>
           </div>
         ` : ""}
+        ${bd.beatOverview ? `
+          <div class="vs-card-box vs-mb-12" id="vs-tr-beat-overview">
+            <div class="vs-eyebrow">Narrative Arc Overview</div>
+            <p class="vs-mt-4">${esc(sanitizeLabel(bd.beatOverview))}</p>
+          </div>
+        ` : ""}
         <div class="vs-card-box">
           <div class="vs-row-between vs-wrap vs-mb-12" style="gap:8px;">
             <div class="vs-row-gap vs-wrap">
               <span class="vs-pill vs-pill-neutral">${words} words</span>
               <span class="vs-pill ${trMeta.tone}" id="vs-tr-source-pill">Source: ${esc(trMeta.label)}</span>
-              <div class="vs-seg">
-                <button type="button" class="${transcriptMode === "paragraph" ? "active" : ""}" data-tr-mode="paragraph">Paragraph View</button>
-                <button type="button" class="${transcriptMode === "beats" ? "active" : ""}" data-tr-mode="beats">Beat-by-Beat View</button>
+              <div class="vs-seg" role="group" aria-label="Transcript layout mode">
+                <button type="button" class="${transcriptMode === "beats" ? "active" : ""}" data-tr-mode="beats" aria-pressed="${transcriptMode === "beats"}">Beat-by-Beat</button>
+                <button type="button" class="${transcriptMode === "paragraph" ? "active" : ""}" data-tr-mode="paragraph" aria-pressed="${transcriptMode === "paragraph"}">Paragraph</button>
               </div>
             </div>
             <div class="vs-row-gap-xs vs-wrap">
@@ -1794,18 +2138,33 @@
               </div>
             </div>
           ` : ""}
-          ${transcriptMode === "beats" && beats.length
-            ? `<div class="vs-beats-list">
-                ${beats.map((b) => `
-                  <div class="vs-beat-item">
-                    <div class="vs-beat-head">
-                      <strong>${esc(sanitizeLabel(b.label || "Beat"))}</strong>
-                      <span class="vs-mono-chip">${esc(b.timeRange || b.time || "—")}</span>
-                    </div>
-                    <p>${esc(b.text || "")}</p>
-                  </div>`).join("")}
-              </div>`
-            : `<div class="vs-transcript-text">${tr ? esc(tr) : `<span class="vs-muted-sm">No spoken transcript captured yet for this video. Click <strong>🎙 Fetch / Transcribe Spoken Audio</strong> or <strong>✎ Paste / Edit</strong> above.</span>`}</div>`
+          ${!tr
+            ? `<div class="vs-transcript-text"><span class="vs-muted-sm">No spoken transcript captured yet for this video. Click <strong>🎙 Fetch / Transcribe Spoken Audio</strong> or <strong>✎ Paste / Edit</strong> above.</span></div>`
+            : transcriptMode === "beats"
+              ? `<div class="vs-beats-list" id="vs-tr-beats-list" data-active-mode="beats">
+                  ${beatCards.map((b, bIdx) => {
+                    const beatLines = splitTranscriptBeats(b.text || "");
+                    const timeChip = b.timeRange || b.time || "";
+                    return `
+                    <div class="vs-beat-item${b.isHook || bIdx === 0 ? " is-hook" : ""}">
+                      <div class="vs-beat-head">
+                        <div class="vs-row-gap-xs">
+                          <span class="vs-mono-chip">${esc(b.startTime || timeChip || `#${bIdx + 1}`)}</span>
+                          <strong>${esc(b.label || `Beat ${bIdx + 1}`)}</strong>
+                        </div>
+                        ${timeChip ? `<span class="vs-muted-xs mono">${esc(timeChip)}</span>` : ""}
+                      </div>
+                      <div class="vs-tr-lines">
+                        ${beatLines.length
+                          ? beatLines.map((ln) => `<p class="vs-tr-line">${esc(ln)}</p>`).join("")
+                          : `<p class="vs-tr-line">${esc(b.text || "")}</p>`}
+                      </div>
+                    </div>`;
+                  }).join("")}
+                </div>`
+              : `<div class="vs-tr-paragraphs" id="vs-tr-paragraphs" data-active-mode="paragraph">
+                  ${paragraphs.map((p, i) => `<p class="vs-tr-para${i === 0 ? " is-hook" : ""}">${esc(p)}</p>`).join("")}
+                </div>`
           }
         </div>
         <div class="vs-card-box vs-mt-12">
@@ -1816,28 +2175,32 @@
 
     if (tab === "idea") {
       const idea = bd.idea || {};
-      const evidence = Array.isArray(idea.supportingEvidence) ? idea.supportingEvidence : [];
+      const evidence = toCleanStringArray(idea.supportingEvidence || idea.evidence);
+      const uniqueAngle = firstNonEmpty(idea.uniqueAngle, idea.coreAngle, "Direct, focused angle tailored for short-form retention.");
+      const ideaSeed = firstNonEmpty(idea.ideaSeed, idea.coreAngle, reel.hook, reel.caption, "Core video thesis");
+      const commonBelief = firstNonEmpty(idea.commonBelief, "Most viewers default to the obvious surface approach.");
+      const contrarianReality = firstNonEmpty(idea.contrarianReality, "Focusing on one high-leverage mechanism creates outsized results.");
       return `
         <div class="vs-detail-grid">
           <div class="vs-card-box">
             <div class="vs-eyebrow">Topic</div>
-            <div class="vs-val-lg">${esc(sanitizeLabel(idea.topic || "General"))}</div>
+            <div class="vs-val-lg">${esc(sanitizeLabel(idea.topic || "General Content Strategy"))}</div>
           </div>
           <div class="vs-card-box">
             <div class="vs-eyebrow">Idea Seed</div>
-            <p>${esc(sanitizeLabel(idea.ideaSeed || reel.hook || ""))}</p>
+            <p>${esc(sanitizeLabel(ideaSeed))}</p>
           </div>
           <div class="vs-card-box vs-span-2">
             <div class="vs-eyebrow">Unique Angle</div>
-            <p>${esc(sanitizeLabel(idea.uniqueAngle || ""))}</p>
+            <p>${esc(sanitizeLabel(uniqueAngle))}</p>
           </div>
           <div class="vs-card-box">
             <div class="vs-eyebrow">Common Belief to Challenge</div>
-            <p>${esc(sanitizeLabel(idea.commonBelief || ""))}</p>
+            <p>${esc(sanitizeLabel(commonBelief))}</p>
           </div>
           <div class="vs-card-box vs-tint-sage">
             <div class="vs-eyebrow">Contrarian Reality</div>
-            <p>${esc(sanitizeLabel(idea.contrarianReality || ""))}</p>
+            <p>${esc(sanitizeLabel(contrarianReality))}</p>
           </div>
           <div class="vs-card-box vs-span-2">
             <div class="vs-eyebrow">Supporting Evidence</div>
@@ -1850,42 +2213,54 @@
 
     if (tab === "hook") {
       const hk = bd.hook || {};
+      const formula = firstNonEmpty(hk.formula, hk.madLib, reel.hook, "Stop doing [Common Mistake] — do [Specific Mechanism] instead.");
+      const spokenHook = firstNonEmpty(hk.spokenHook, hk.openingLine, reel.hook, "(no spoken hook)");
+      const analysis = firstNonEmpty(hk.analysis, hk.alignment, "Align the opening spoken hook with a bold 3–5 word on-screen headline and visual pattern interrupt.");
       return `
         <div class="vs-stack-md">
           <div class="vs-card-box">
-            <div class="vs-row-between">
+            <div class="vs-row-between vs-wrap" style="gap:8px;">
               <div>
                 <div class="vs-eyebrow">Hook Category</div>
                 <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(hk.category || "Authority"))}</span>
               </div>
+              ${hk.visualHook ? `
+                <div>
+                  <div class="vs-eyebrow">Visual Hook Pair</div>
+                  <span class="vs-pill vs-pill-neutral">${esc(sanitizeLabel(hk.visualHook))}</span>
+                </div>
+              ` : ""}
             </div>
             <div class="vs-eyebrow vs-mt-14">Reusable Mad-Lib Formula</div>
-            <div class="vs-formula-box">${esc(sanitizeLabel(hk.formula || reel.hook || ""))}</div>
+            <div class="vs-formula-box">${esc(sanitizeLabel(formula))}</div>
           </div>
           <div class="vs-card-box">
             <div class="vs-eyebrow">Spoken Hook</div>
-            <blockquote class="vs-quote">"${esc(hk.spokenHook || reel.hook || "")}"</blockquote>
+            <blockquote class="vs-quote">"${esc(spokenHook)}"</blockquote>
           </div>
           <div class="vs-card-box">
             <div class="vs-eyebrow">Spoken · Visual · Text Alignment Analysis</div>
-            <p>${esc(sanitizeLabel(hk.analysis || ""))}</p>
+            <p>${esc(sanitizeLabel(analysis))}</p>
           </div>
         </div>`;
     }
 
     if (tab === "format") {
-      const fmt = bd.format || {};
-      const tactics = Array.isArray(fmt.tactics) ? fmt.tactics : [];
+      const fmt = bd.format || bd.storytelling || {};
+      const tactics = toCleanStringArray(fmt.tactics);
+      const category = firstNonEmpty(fmt.category, fmt.format, "Breakdown Explainer");
+      const description = firstNonEmpty(fmt.description, fmt.structure, "Structured explanation pairing a clear hook with concrete proof and takeaway.");
+      const analysis = firstNonEmpty(fmt.analysis, fmt.whyItWorks, "Maintains momentum by pairing a fast opener with concrete examples.");
       return `
         <div class="vs-stack-md">
           <div class="vs-card-box">
             <div class="vs-eyebrow">Storytelling Format Category</div>
-            <div class="vs-val-lg">${esc(sanitizeLabel(fmt.category || "Breakdown Explainer"))}</div>
-            <p class="vs-mt-8">${esc(sanitizeLabel(fmt.description || ""))}</p>
+            <div class="vs-val-lg">${esc(sanitizeLabel(category))}</div>
+            <p class="vs-mt-8">${esc(sanitizeLabel(description))}</p>
           </div>
           <div class="vs-card-box">
             <div class="vs-eyebrow">Why It Works</div>
-            <p>${esc(sanitizeLabel(fmt.analysis || ""))}</p>
+            <p>${esc(sanitizeLabel(analysis))}</p>
             ${tactics.length ? `
               <div class="vs-eyebrow vs-mt-14">Craft Tactics</div>
               <div class="vs-chip-row">
@@ -2010,17 +2385,22 @@
           <div class="vs-detail-grid">
             <div class="vs-card-box">
               <div class="vs-eyebrow">Visual Layout Category</div>
-              <div class="vs-val-lg">${esc(sanitizeLabel(vis.category || "Studio Set"))}</div>
+              <div class="vs-val-lg">${esc(sanitizeLabel(firstNonEmpty(vis.category, vis.layout, "Studio Set")))}</div>
             </div>
             <div class="vs-card-box">
               <div class="vs-eyebrow">Sub-Category</div>
-              <div class="vs-val-lg">${esc(sanitizeLabel(vis.subCategory || "Direct to Camera"))}</div>
+              <div class="vs-val-lg">${esc(sanitizeLabel(firstNonEmpty(vis.subCategory, vis.framing, "Direct to Camera")))}</div>
             </div>
             <div class="vs-card-box vs-span-2">
               <div class="vs-eyebrow">Visual Hook Trigger</div>
-              <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(vis.visualHook || "Move In Frame"))}</span>
+              <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(firstNonEmpty(vis.visualHook, "Move In Frame")))}</span>
               <div class="vs-eyebrow vs-mt-14">Pacing &amp; Shot Notes</div>
-              <p>${esc(sanitizeLabel(vis.pacingNote || ""))}</p>
+              <p>${esc(sanitizeLabel(firstNonEmpty(vis.pacingNote, vis.pacing, "Refresh visual energy every 2.5–4 seconds with punch-in cuts or graphic callouts.")))}</p>
+              ${Array.isArray(vis.textCues) && vis.textCues.length ? `
+                <div class="vs-eyebrow vs-mt-14">On-Screen Text Cues</div>
+                <div class="vs-chip-row vs-mt-6">
+                  ${vis.textCues.map((c) => `<span class="vs-tag-pill">${esc(sanitizeLabel(c))}</span>`).join("")}
+                </div>` : ""}
             </div>
           </div>
         </div>`;
@@ -7284,6 +7664,7 @@
     const applyZeroDriveSelection = async (ref, item, existingPreviewUrl) => {
       analyzerState.selectedZeroDriveRef = {
         storage: "zerodrive",
+        drive_id: ref.drive_id || (item && item.drive_id) || "primary",
         path: ref.path,
         item_id: ref.item_id || "",
         revision: ref.revision || "",
@@ -7300,7 +7681,9 @@
       renderAnalyzer(container, true);
       if (!analyzerState.zdPreviewUrl && ref.path) {
         try {
-          const stRes = await apiGet(`/api/zerodrive/stream-url?workspace=${encodeURIComponent(ws.id)}&path=${encodeURIComponent(ref.path)}`);
+          const qs = new URLSearchParams({ workspace: ws.id, path: ref.path });
+          if (analyzerState.selectedZeroDriveRef.drive_id) qs.set("driveId", analyzerState.selectedZeroDriveRef.drive_id);
+          const stRes = await apiGet(`/api/zerodrive/stream-url?${qs.toString()}`);
           if (stRes && stRes.ok && stRes.url && analyzerState.selectedZeroDriveRef && analyzerState.selectedZeroDriveRef.path === ref.path) {
             analyzerState.zdPreviewUrl = stRes.url;
             renderAnalyzer(container, true);
@@ -7447,6 +7830,7 @@
           const zdRef = analyzerState.selectedZeroDriveRef;
           upRes = await apiPost("/api/analyzer/upload", {
             storage: "zerodrive",
+            drive_id: zdRef.drive_id || "primary",
             path: zdRef.path,
             item_id: zdRef.item_id || "",
             revision: zdRef.revision || "",
@@ -7849,9 +8233,21 @@
       .vs-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
       .vs-span-2 { grid-column: span 2; }
       .vs-span-full { grid-column: 1 / -1; }
-      .vs-transcript-text { font-size: 14px; line-height: 1.7; color: var(--ink, #18181b); white-space: pre-wrap; }
-      .vs-beats-list { display: flex; flex-direction: column; gap: 10px; }
-      .vs-beat-item { padding: 10px 12px; background: var(--surface-2, #f2f0ea); border-radius: 10px; border: 1px solid var(--border, #e7e5df); }
+      .vs-transcript-text { font-size: 14px; line-height: 1.75; color: var(--ink, #18181b); white-space: pre-wrap; }
+      .vs-tr-lines { display: flex; flex-direction: column; gap: 10px; }
+      .vs-tr-line { margin: 0; font-size: 14px; line-height: 1.7; color: var(--ink, #18181b); }
+      .vs-tr-paragraphs { display: flex; flex-direction: column; gap: 14px; }
+      .vs-tr-para { margin: 0; font-size: 14.5px; line-height: 1.78; color: var(--ink, #18181b); }
+      .vs-tr-para.is-hook {
+        padding: 10px 14px;
+        border-left: 3px solid var(--gold, #ffc71d);
+        background: var(--gold-soft, rgba(255, 199, 29, 0.14));
+        border-radius: 0 10px 10px 0;
+        font-weight: 600;
+      }
+      .vs-beats-list { display: flex; flex-direction: column; gap: 11px; }
+      .vs-beat-item { padding: 11px 14px; background: var(--surface-2, #f2f0ea); border-radius: 11px; border: 1px solid var(--border, #e7e5df); }
+      .vs-beat-item.is-hook { border-left: 3px solid var(--gold, #ffc71d); background: var(--gold-soft, rgba(255, 199, 29, 0.14)); }
       .vs-beat-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 12.5px; }
       .vs-mono-chip { font-family: var(--font-mono, monospace); font-size: 11px; background: var(--surface, #fff); padding: 2px 6px; border-radius: 6px; border: 1px solid var(--border, #e7e5df); }
       .vs-formula-box { background: var(--gold-soft, rgba(255,199,29,0.17)); border: 1px dashed var(--gold-border, #eab308); border-radius: 12px; padding: 12px 14px; font-weight: 700; font-size: 14.5px; margin-top: 6px; }
@@ -7972,6 +8368,11 @@
 
       /* Strategy Upgrades: Reel Analyzer, Visual Vision, Account Audit, Radar, Forensic Spy */
       .vs-tint-amber { background: var(--amber-soft, rgba(180,83,9,0.11)); border-color: rgba(180,83,9,0.3); }
+      @keyframes vsUpdatedFlash {
+        0% { box-shadow: 0 0 0 2px var(--gold, #ffc71d); }
+        100% { box-shadow: 0 0 0 0 transparent; }
+      }
+      .vs-updated-flash { animation: vsUpdatedFlash 1.4s ease-out; }
       .vs-kf-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
       .vs-kf-card { margin: 0; border-radius: 12px; overflow: hidden; border: 1px solid var(--border, #e7e5df); background: #141416; }
       .vs-kf-img-wrap { position: relative; aspect-ratio: 9 / 14; background: #18181b; overflow: hidden; }

@@ -184,23 +184,27 @@ test('2. Team Access CRUD, Bootstrap Admin Protection, ZeroDrive Auto-DCR, OpenR
       assert.equal(res.status, 200);
       assert.ok(!res.json.members.some((m) => m.email === 'new.editor@team.co'));
 
-      // B. ZeroDrive Auto-DCR (no ZERODRIVE_CLIENT_ID set)
+      // B. ZeroDrive Auto-DCR (no ZERODRIVE_CLIENT_ID set) — default full_vault & explicit app_folder
       res = await api('GET', '/api/zerodrive/status?workspace=aisimple');
       assert.equal(res.status, 200);
       assert.equal(res.json.oauthConfigured, true);
+      assert.equal(res.json.accessMode, 'full_vault');
 
       res = await api('POST', '/api/zerodrive/authorize', { workspaceId: 'aisimple' });
       assert.equal(res.status, 200);
       assert.equal(res.json.clientSource, 'dcr');
+      assert.equal(res.json.accessMode, 'full_vault');
       assert.equal(dcrCalls, 1);
       const zdAuthUrl = new URL(res.json.authorizeUrl);
       assert.equal(zdAuthUrl.searchParams.get('client_id'), 'zd_dcr_client_123');
-      assert.equal(zdAuthUrl.searchParams.get('app_folder'), '_APPS/OutlierLab');
+      assert.equal(zdAuthUrl.searchParams.get('app_folder'), null);
 
-      // Second call uses cached DCR client without re-registering
-      res = await api('POST', '/api/zerodrive/authorize', { workspaceId: 'aisimple' });
+      // Second call (app_folder mode) uses cached DCR client without re-registering
+      res = await api('POST', '/api/zerodrive/authorize', { workspaceId: 'aisimple', accessMode: 'app_folder' });
       assert.equal(res.status, 200);
       assert.equal(res.json.clientSource, 'dcr_cached');
+      assert.equal(res.json.accessMode, 'app_folder');
+      assert.equal(new URL(res.json.authorizeUrl).searchParams.get('app_folder'), '_APPS/OutlierLab');
       assert.equal(dcrCalls, 1);
 
       // C. OpenRouter 1-Click OAuth PKCE flow
@@ -263,4 +267,114 @@ test('2. Team Access CRUD, Bootstrap Admin Protection, ZeroDrive Auto-DCR, OpenR
       await new Promise((r) => server.close(r));
     }
   `);
+});
+
+test('3. Deep AI Breakdown schema matches ui/video_studio.js 100% (full schema + legacy key normalization)', async () => {
+  const { normalizeBreakdownPayload, buildDeepBreakdownPrompt } = await import('../server.js');
+
+  const reel = {
+    shortCode: 'DeurFmpSPVd',
+    creator_username: 'sferro.ai',
+    duration: 42,
+    transcript: 'Stop paying for ten AI subscriptions when one workflow replaces them all. First you connect your local bridge. Next you automate your reel breakdown in seconds. Comment LAB to get the template.',
+  };
+
+  const { system, prompt } = buildDeepBreakdownPrompt(reel, { name: 'AI Simple' });
+  assert.ok(system.includes('Video Breakdown Architecture'));
+  assert.ok(prompt.includes('"beats"'));
+  assert.ok(prompt.includes('"storyAudit"'));
+  assert.ok(prompt.includes('"contrarianReality"'));
+
+  // Test full schema pass-through
+  const full = normalizeBreakdownPayload(
+    {
+      summary: 'Sharp contrarian consolidation breakdown.',
+      topic: 'AI Workflow Consolidation',
+      beatsOverview: '4-beat hook-to-proof arc.',
+      beats: [{ label: 'Pattern-Interrupt Hook', timeRange: '0:00 – 0:04', text: 'Stop paying for ten AI subscriptions.', why: 'Instant cost tension.' }],
+      idea: {
+        ideaSeed: 'Replace 10 subscriptions with 1 system.',
+        uniqueAngle: 'Local subscription bridge removes API fees.',
+        commonBelief: 'You need expensive cloud APIs.',
+        contrarianReality: 'Local CLI subscriptions cost $0 incremental.',
+        evidence: ['Live bridge demo'],
+        remixes: ['Option 1: Agency workflow remix'],
+      },
+      hook: {
+        category: 'Trap Mistake',
+        formula: 'Stop paying for [N] [Tools] when [1 System] replaces them.',
+        spokenHook: 'Stop paying for ten AI subscriptions.',
+        visualHook: 'Split-screen invoice vs terminal',
+        alignmentAssessment: 'Strong spoken + visual tension.',
+      },
+      format: {
+        category: 'Breakdown Explainer',
+        description: 'Fast step-by-step system breakdown.',
+        analysis: 'Keeps viewers hooked via rapid proof.',
+        tactics: ['Contrarian Cost Anchor'],
+      },
+      visual: {
+        category: 'Full Screen / Hybrid',
+        subCategory: 'Screen Demo + Face Cam',
+        framing: 'Fast 3s cuts between face cam and UI.',
+        textCues: 'STOP PAYING FOR 10 AI TOOLS',
+      },
+      storyAudit: {
+        characterVsPlot: 'Character-Led',
+        polarization: 'Strong',
+        magnification: 'Fully Magnified',
+        contextAnchor: 'Fully Anchored',
+        coreStory: 'Advances Character',
+        deficitScore: 3,
+        elements: { enemies: { status: 'Present', evidence: 'Bloated SaaS subscriptions' } },
+        characterRewrite: 'Everyone tells you to stack 10 AI bills. We killed all of them.',
+      },
+    },
+    reel,
+    'bridge:claude'
+  );
+
+  assert.equal(full.engine, 'bridge:claude');
+  assert.ok(full.analyzedAt);
+  assert.ok(full.wordCount > 10);
+  assert.equal(full.beatOverview, '4-beat hook-to-proof arc.');
+  assert.equal(full.beats.length, 1);
+  assert.equal(full.idea.topic, 'AI Workflow Consolidation');
+  assert.equal(full.idea.uniqueAngle, 'Local subscription bridge removes API fees.');
+  assert.deepEqual(full.idea.supportingEvidence, ['Live bridge demo']);
+  assert.deepEqual(full.idea.evidence, ['Live bridge demo']);
+  assert.equal(full.hook.formula, 'Stop paying for [N] [Tools] when [1 System] replaces them.');
+  assert.equal(full.hook.analysis, 'Strong spoken + visual tension.');
+  assert.equal(full.format.category, 'Breakdown Explainer');
+  assert.equal(full.visual.pacingNote, 'Fast 3s cuts between face cam and UI.');
+  assert.equal(full.storyAudit.elements.enemies.status, 'Present');
+  assert.equal(full.storyAudit.deficitScore, 3);
+
+  // Test legacy/partial alternate key fallback -> ZERO blank tabs!
+  const legacy = normalizeBreakdownPayload(
+    {
+      summary: 'Legacy model output.',
+      idea: { coreAngle: 'Legacy angle', whyItWorked: 'Legacy reason' },
+      hook: { openingLine: 'Opening line here', madLib: 'Stop [X]', alignment: 'Tight alignment' },
+      storytelling: { format: 'Case Study', tactics: ['Proof First'] },
+      visual: { layout: 'Whiteboard Breakdown', pacing: '2s cuts' },
+      kennedyAudit: { archetype: 'Character-Led', score: 4, notes: 'Rewrite note' },
+    },
+    reel,
+    'openrouter'
+  );
+
+  assert.ok(legacy.beats.length >= 2, 'Fallback beat segmentation must populate beats[] when model omits them');
+  assert.ok(legacy.beatOverview);
+  assert.equal(legacy.idea.uniqueAngle, 'Legacy angle');
+  assert.equal(legacy.idea.ideaSeed, 'Legacy reason');
+  assert.equal(legacy.hook.spokenHook, 'Opening line here');
+  assert.equal(legacy.hook.formula, 'Stop [X]');
+  assert.equal(legacy.hook.analysis, 'Tight alignment');
+  assert.equal(legacy.format.category, 'Case Study');
+  assert.deepEqual(legacy.format.tactics, ['Proof First']);
+  assert.equal(legacy.visual.subCategory, 'Whiteboard Breakdown');
+  assert.equal(legacy.visual.pacingNote, '2s cuts');
+  assert.equal(legacy.storyAudit.characterVsPlot, 'Character-Led');
+  assert.equal(legacy.storyAudit.characterRewrite, 'Rewrite note');
 });

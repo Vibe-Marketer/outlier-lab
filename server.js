@@ -53,6 +53,7 @@ import {
   handleZeroDriveWebhook,
   normalizeMediaRef,
   removeWorkspaceMember,
+  sanitizeVaultPath,
   sanitizeZeroDrivePath,
 } from './zerodrive-adapter.js';
 import {
@@ -1089,41 +1090,334 @@ app.post('/api/ai/script', async (req, res) => {
   }
 });
 
+// ───────────────────────── Unified Deep AI Video Breakdown (100% Parity with ai_engine.py & video_studio.js) ─────────────────────────
+
+function formatTimeSec(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function buildFallbackBeatsFromText(fullText, durationSec = 45) {
+  const clean = String(fullText || '').trim();
+  if (!clean) return [];
+  const rawSentences = clean
+    .split(/(?<=[.!?…])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const chunks = rawSentences.length >= 3 ? rawSentences : clean.split(/\s+/).reduce((acc, word) => {
+    if (!acc.length || acc[acc.length - 1].split(/\s+/).length >= 22) acc.push(word);
+    else acc[acc.length - 1] += ` ${word}`;
+    return acc;
+  }, []);
+  const targetCount = Math.min(5, Math.max(1, chunks.length));
+  const perGroup = Math.max(1, Math.ceil(chunks.length / targetCount));
+  const defaultLabels = [
+    'Pattern-Interrupt Hook',
+    'Context Anchor & Setup',
+    'Core Mechanism & Proof',
+    'Contrarian Reframe',
+    'Payoff & Call to Action',
+  ];
+  const defaultWhys = [
+    'Stops the scroll and establishes immediate curiosity tension in seconds 0-3.',
+    'Frames the viewer problem and anchors why this matters right now.',
+    'Delivers concrete proof and mechanism steps that sustain mid-video retention.',
+    'Sharpens contrast against common advice to re-engage attention.',
+    'Resolves the loop and directs the viewer to the next step.',
+  ];
+  const dur = Math.max(15, Number(durationSec) || 45);
+  const beats = [];
+  for (let i = 0; i < chunks.length && beats.length < 5; i += perGroup) {
+    const idx = beats.length;
+    const text = chunks.slice(i, i + perGroup).join(' ').trim();
+    const startSec = Math.round((idx / targetCount) * dur);
+    const endSec = Math.round(((idx + 1) / targetCount) * dur);
+    beats.push({
+      label: defaultLabels[idx] || `Beat ${idx + 1}`,
+      timeRange: `${formatTimeSec(startSec)} – ${formatTimeSec(endSec)}`,
+      text,
+      why: defaultWhys[idx] || 'Advances the narrative arc and maintains retention.',
+    });
+  }
+  return beats;
+}
+
+export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null) {
+  const creator = String(reel.creator_username || reel.creator || 'creator').replace(/^@+/, '');
+  const platform = String(reel.platform || 'instagram');
+  const ratio = Number(reel.ratio || 1.0) || 1.0;
+  const plays = Number(reel.plays || 0) || 0;
+  const likes = Number(reel.likes || 0) || 0;
+  const comments = Number(reel.comments || 0) || 0;
+  const duration = Number(reel.duration || 0) || 0;
+  const transcript = String(reel.transcript || '').trim().slice(0, 6000);
+  const caption = String(reel.caption || reel.title || '').trim().slice(0, 1600);
+  const brainText = formatBrainContext(workspaceProfile) || 'No custom workspace profile provided — write versatile high-converting B2B creator remixes.';
+
+  const system = [
+    'You are an elite short-form viral content reverse-engineer combining:',
+    '1. Video Breakdown Architecture precision (Hook Alignment, Mad-Lib Formula, Beat-by-Beat Retention Architecture, Idea Contrast Mechanism, Storytelling Format & Scriptwriting Craft Tactics, Visual Layout Blueprint), AND',
+    '2. Magnetic Story Audit & the 7 Magnetism Elements (Character vs Plot, Polarization, Magnification, Context Anchor, Core Story Advancement, Persona Deficit Score 0-12, plus Origin, Parables, Miracles, Insider Language, Dogma, Enemies, and Flaws).',
+    'WHITE-LABEL RULE: Never mention external third-party SaaS tools, analytics platforms, or marketing gurus by name anywhere inside your JSON values. Use Outlier Lab native terminology.',
+    'Return ONLY ONE valid JSON object (no markdown fences, no prose outside JSON) matching the exact requested schema.',
+  ].join('\n');
+
+  const prompt = `Analyze THIS specific video deeply. Be concrete, sharp, forensic, and cite exact phrases from the transcript/caption. Never output filler.
+
+VIDEO DATA:
+- Creator: @${creator} (${platform})
+- Outlier Multiple: ${ratio}x creator median | Views: ${plays} | Likes: ${likes} | Comments: ${comments} | Duration: ${duration}s
+- Spoken Transcript:
+"""${transcript || '[No spoken transcript captured — analyze from caption + context]'}"""
+- Caption:
+"""${caption}"""
+
+ACTIVE WORKSPACE FOUNDER PERSONA & OFFER (use this to write hyper-specific remixes & characterRewrite):
+${brainText}
+
+Return ONLY ONE valid JSON object with this EXACT schema:
+{
+  "summary": "2-3 razor-sharp sentences explaining the video's thesis, retention engine, psychological mechanism, and why it hit ${ratio}x median.",
+  "topic": "Specific 2-4 word topic cluster",
+  "beatsOverview": "1 crisp Video Breakdown Architecture sentence summarizing the structural progression and retention arc.",
+  "beats": [
+    {
+      "label": "Specific named beat (e.g. 'Pattern-Interrupt Hook', 'Context Anchor', 'Mechanism Proof', 'Contrarian Snapback', 'Payoff & CTA')",
+      "timeRange": "0:00 – 0:04",
+      "text": "Exact portion of the transcript belonging to this beat.",
+      "why": "1 concise sentence explaining the retention/psychological job this beat performs."
+    }
+  ],
+  "idea": {
+    "ideaSeed": "Concise 1-line core premise of this video.",
+    "uniqueAngle": "The strategic reframing that makes this feel fresh instead of generic commodity advice.",
+    "commonBelief": "The default status-quo belief the audience walks in holding.",
+    "contrarianReality": "The sharper contrarian truth or tension the creator introduces.",
+    "evidence": ["3 to 4 concrete proof points, numbers, demos, or examples used in this video."],
+    "remixes": [
+      "Option 1: Specific ready-to-film video premise + opening hook tailored to the active workspace's Offer, Enemy, and Founder Persona.",
+      "Option 2: A second distinct angle using Insider Language or Proprietary Mechanism.",
+      "Option 3: A contrarian polarization angle attacking the workspace's named Enemy."
+    ]
+  },
+  "hook": {
+    "category": "One of: Trap Mistake | Comparison | Tutorial | Secret Reveal Breakdown | Case Study | Personal Experience | Question | List | Problem | Authority",
+    "formula": "Exact fill-in-the-blank Mad-Lib template parameterized from this video's real opening line (using [Bracketed Slots]).",
+    "spokenHook": "Exact opening 1-2 sentences spoken in the first 3-5 seconds.",
+    "visualHook": "Best concrete visual framing / motion / text-overlay hook for seconds 0-3.",
+    "alignmentAssessment": "Sharp diagnosis of spoken + visual + on-screen text alignment AND one specific tweak to make seconds 0-3 hit harder."
+  },
+  "format": {
+    "category": "One of: Breakdown Explainer | Common Trap Mistake | A Vs B Comparison | Listicle | Case Study | Personal Learning Epiphany | Problem Solution | Yap / Hot Take",
+    "description": "1-sentence definition of how this structural archetype works.",
+    "analysis": "2-3 sentences on why THIS specific video's narrative flow keeps viewers watching and what structural moves to model.",
+    "tactics": ["3 to 5 specific scriptwriting craft tactics actually observed in this script."]
+  },
+  "visual": {
+    "category": "Studio Set | Full Screen / Hybrid | In-World | Greenscreen | Faceless",
+    "subCategory": "Office Room Yap | Screen Demo + Face Cam | Notes / Article Greenscreen | Whiteboard Breakdown | Car Yap / Walk-and-Talk | Faceless Visual Explainer",
+    "framing": "Specific framing, shot cadence, and visual proof recipe to recreate this.",
+    "textCues": "Specific on-screen headline/caption/B-roll callouts for the first 3 seconds and key turns."
+  },
+  "storyAudit": {
+    "characterVsPlot": "Character-Led | Balanced | Plot-Led",
+    "polarization": "Strong | Weak | None",
+    "magnification": "Fully Magnified | Moderately Magnified | Diminished",
+    "contextAnchor": "Fully Anchored | Partially Anchored | Floating",
+    "coreStory": "Advances Character | Hybrid | Information Delivery",
+    "deficitScore": 6,
+    "elements": {
+      "origin": {"status": "Present or Absent", "evidence": "Exact quote or concrete note on how to inject Origin"},
+      "parables": {"status": "Present or Absent", "evidence": "Exact quote or missing opportunity"},
+      "miracles": {"status": "Present or Absent", "evidence": "Exact proof/result cited or gap"},
+      "insiderLanguage": {"status": "Present or Absent", "evidence": "Exact coined term/framework or gap"},
+      "dogma": {"status": "Present or Absent", "evidence": "Exact non-negotiable rule stated or gap"},
+      "enemies": {"status": "Present or Absent", "evidence": "Exact named enemy/anti-pattern or gap"},
+      "flaws": {"status": "Present or Absent", "evidence": "Exact self-disclosure/vulnerability or gap"}
+    },
+    "characterRewrite": "2-3 concrete spoken sentences showing how the active workspace's Founder Persona would open and reframe this exact outlier."
+  }
+}`;
+
+  return { system, prompt };
+}
+
+export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
+  const raw = rawInput && typeof rawInput === 'object' ? rawInput : { summary: String(rawInput || '') };
+  const fullText = String(reel.transcript || reel.caption || reel.title || '').trim();
+  const firstSentence = fullText ? fullText.split(/(?<=[.!?…])\s+|\n+/)[0].trim().slice(0, 220) : '';
+
+  const rawBeats = Array.isArray(raw.beats) ? raw.beats : [];
+  let cleanBeats = rawBeats
+    .slice(0, 8)
+    .filter((b) => b && typeof b === 'object')
+    .map((b, idx) => ({
+      label: String(b.label || `Beat ${idx + 1}`).trim(),
+      timeRange: String(b.timeRange || b.time || '0:00').trim(),
+      text: String(b.text || b.transcript || '').trim(),
+      why: String(b.why || b.purpose || b.note || '').trim(),
+    }))
+    .filter((b) => b.text || b.why);
+  if (!cleanBeats.length && fullText) {
+    cleanBeats = buildFallbackBeatsFromText(fullText, reel.duration || 45);
+  }
+
+  const idea = raw.idea && typeof raw.idea === 'object' ? raw.idea : {};
+  const hook = raw.hook && typeof raw.hook === 'object' ? raw.hook : {};
+  const fmt = (raw.format && typeof raw.format === 'object' ? raw.format : null) ||
+    (raw.storytelling && typeof raw.storytelling === 'object' ? raw.storytelling : {});
+  const vis = raw.visual && typeof raw.visual === 'object' ? raw.visual : {};
+  const auditIn =
+    (raw.storyAudit && typeof raw.storyAudit === 'object' ? raw.storyAudit : null) ||
+    (raw.kennedy && typeof raw.kennedy === 'object' ? raw.kennedy : null) ||
+    (raw.kennedyAudit && typeof raw.kennedyAudit === 'object' ? raw.kennedyAudit : {});
+
+  const elsIn = auditIn.elements && typeof auditIn.elements === 'object' ? auditIn.elements : {};
+  const cleanEls = {};
+  for (const k of ['origin', 'parables', 'miracles', 'insiderLanguage', 'dogma', 'enemies', 'flaws']) {
+    const v = elsIn[k] && typeof elsIn[k] === 'object' ? elsIn[k] : {};
+    const st = String(v.status || '').toLowerCase().startsWith('pres') ? 'Present' : 'Absent';
+    cleanEls[k] = {
+      status: st,
+      evidence: String(v.evidence || (st === 'Present' ? 'Present in script' : 'Not deployed in this video')).trim(),
+    };
+  }
+
+  const rawDeficit = Number(auditIn.deficitScore ?? auditIn.score);
+  const deficit = Number.isFinite(rawDeficit) ? Math.max(0, Math.min(12, Math.round(rawDeficit))) : 6;
+
+  const auditObj = {
+    characterVsPlot: String(auditIn.characterVsPlot || auditIn.archetype || 'Balanced').trim(),
+    polarization: String(auditIn.polarization || 'Weak').trim(),
+    magnification: String(auditIn.magnification || 'Moderately Magnified').trim(),
+    contextAnchor: String(auditIn.contextAnchor || 'Partially Anchored').trim(),
+    coreStory: String(auditIn.coreStory || 'Hybrid').trim(),
+    deficitScore: deficit,
+    elements: cleanEls,
+    characterRewrite: String(auditIn.characterRewrite || auditIn.notes || '').trim(),
+  };
+
+  const evidenceList = (Array.isArray(idea.supportingEvidence) && idea.supportingEvidence.length
+    ? idea.supportingEvidence
+    : Array.isArray(idea.evidence)
+      ? idea.evidence
+      : []
+  )
+    .map((x) => String(x || '').trim())
+    .filter(Boolean)
+    .slice(0, 5);
+
+  const remixesList = (Array.isArray(idea.remixes) ? idea.remixes : [])
+    .map((x) => String(x || '').trim())
+    .filter(Boolean)
+    .slice(0, 4);
+
+  const tacticsList = (Array.isArray(fmt.tactics) ? fmt.tactics : [])
+    .map((x) => String(x || '').trim())
+    .filter(Boolean)
+    .slice(0, 6);
+
+  const summary =
+    String(raw.summary || '').trim() ||
+    String(idea.whyItWorked || idea.uniqueAngle || idea.coreAngle || '').trim() ||
+    (firstSentence ? `Breakdown centered on: "${firstSentence}"` : 'AI breakdown generated.');
+
+  const beatOverview =
+    String(raw.beatsOverview || raw.beatOverview || '').trim() ||
+    (cleanBeats.length
+      ? `${cleanBeats.length}-beat retention arc progressing from ${cleanBeats[0].label} to ${cleanBeats[cleanBeats.length - 1].label}.`
+      : summary);
+
+  const spokenHook = String(hook.spokenHook || hook.openingLine || firstSentence || '').trim();
+  const visualHook = String(hook.visualHook || vis.visualHook || 'Direct-to-camera pattern interrupt with bold 3-second headline overlay').trim();
+
+  return {
+    engine: String(engine || raw.engine || 'ai'),
+    analyzedAt: new Date().toISOString(),
+    wordCount: fullText ? fullText.split(/\s+/).filter(Boolean).length : 0,
+    summary,
+    beatOverview,
+    beats: cleanBeats,
+    idea: {
+      topic: String(raw.topic || idea.topic || 'Growth & Strategy').trim(),
+      ideaSeed: String(idea.ideaSeed || idea.whyItWorked || summary).trim(),
+      uniqueAngle: String(idea.uniqueAngle || idea.coreAngle || summary).trim(),
+      commonBelief: String(idea.commonBelief || 'Most creators default to generic surface-level tips without concrete proof.').trim(),
+      contrarianReality: String(idea.contrarianReality || idea.coreAngle || idea.uniqueAngle || 'Specific mechanism proof and tension outperform broad advice.').trim(),
+      supportingEvidence: evidenceList,
+      evidence: evidenceList,
+      remixes: remixesList,
+    },
+    hook: {
+      category: String(hook.category || 'Authority').trim(),
+      formula: String(hook.formula || hook.madLib || 'Stop [Common Mistake] — here is how to [Desired Outcome] using [Specific Mechanism].').trim(),
+      spokenHook,
+      visualHook,
+      analysis: String(hook.alignmentAssessment || hook.analysis || hook.alignment || 'Align the spoken opening line with a tight 3-second visual proof frame and matching headline text.').trim(),
+    },
+    format: {
+      category: String(fmt.category || fmt.format || 'Breakdown Explainer').trim(),
+      description: String(fmt.description || 'Structured short-form explainer moving from hook tension into concrete mechanism proof and payoff.').trim(),
+      analysis: String(fmt.analysis || summary).trim(),
+      tactics: tacticsList,
+    },
+    visual: {
+      category: String(vis.category || 'Studio Set').trim(),
+      subCategory: String(vis.subCategory || vis.layout || 'Office Room Yap').trim(),
+      visualHook,
+      pacingNote: String(vis.framing || vis.pacingNote || vis.pacing || 'Cut or re-frame every 2–4 seconds with visual proof inserts tied to each beat turn.').trim(),
+      textCues: String(vis.textCues || 'Lead with a 4–6 word high-contrast headline on screen during seconds 0–3 matching the spoken hook.').trim(),
+    },
+    storyAudit: auditObj,
+    kennedy: auditObj,
+  };
+}
+
+export async function generateDeepBreakdown(reel, { provider = 'auto', routingConfig = null, workspaceProfile = null, aiCtx = {} } = {}) {
+  const { system, prompt } = buildDeepBreakdownPrompt(reel, workspaceProfile);
+  const out = await runTextCompletion({
+    provider: String(provider || 'auto'),
+    routingConfig,
+    system,
+    prompt,
+    jsonMode: true,
+    ...aiCtx,
+  });
+  const parsed = extractJsonFromText(out.text) || { summary: out.text };
+  const breakdown = normalizeBreakdownPayload(parsed, reel, out.engine);
+  return { breakdown, engine: out.engine, latencyMs: out.latencyMs };
+}
+
 app.post('/api/ai/breakdown', async (req, res) => {
   const data = req.body || {};
   const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
-  const reel = data.reel && typeof data.reel === 'object' ? data.reel : {};
-  const brainText = formatBrainContext(data.workspaceProfile);
-  const system = [
-    'Analyze the provided short-form video and return strictly valid JSON with keys:',
-    '{ "summary": string, "idea": { "coreAngle": string, "whyItWorked": string }, "hook": { "openingLine": string, "madLib": string, "alignment": string }, "storytelling": { "format": string, "tactics": string[] }, "visual": { "layout": string, "pacing": string }, "kennedyAudit": { "archetype": string, "score": number, "notes": string } }',
-    brainText ? `\nWorkspace Context:\n${brainText}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const prompt = `Break down this video:\n${JSON.stringify(
-    {
-      shortCode: data.shortCode || reel.shortCode || '',
-      creator: reel.creator_username || reel.creator || '',
-      caption: String(reel.caption || '').slice(0, 1500),
-      transcript: String(reel.transcript || '').slice(0, 4000),
-      plays: reel.plays || 0,
-    },
-    null,
-    2
-  )}`;
+  const reel = data.reel && typeof data.reel === 'object' ? { ...data.reel } : {};
+  if (data.shortCode && !reel.shortCode) reel.shortCode = String(data.shortCode);
 
   try {
-    const out = await runTextCompletion({
+    const { breakdown, engine, latencyMs } = await generateDeepBreakdown(reel, {
       provider: String(data.provider || 'auto'),
       routingConfig: config.aiRouting,
-      system,
-      prompt,
-      jsonMode: true,
-      ...ctx,
+      workspaceProfile: data.workspaceProfile || null,
+      aiCtx: ctx,
     });
-    const parsed = extractJsonFromText(out.text) || { summary: out.text };
-    res.json({ ok: true, engine: out.engine, breakdown: parsed, latencyMs: out.latencyMs });
+
+    // Best-effort durable persistence so reloading keeps the breakdown
+    const sc = String(data.shortCode || reel.shortCode || '').trim();
+    if (sc) {
+      await saveAppDoc('_ai_breakdowns', sc, breakdown).catch(() => {});
+      const savedVideos = Array.isArray(config.singleVideos) ? config.singleVideos : [];
+      const hit = savedVideos.find((v) => v && v.shortCode === sc);
+      if (hit) {
+        hit.breakdown = breakdown;
+        hit.aiEngine = engine;
+        await saveConfig(config).catch(() => {});
+      }
+    }
+
+    res.json({ ok: true, engine, breakdown, latencyMs });
   } catch (err) {
     res.status(503).json({ ok: false, message: String(err?.message || 'Video breakdown failed') });
   }
@@ -2084,6 +2378,7 @@ app.post('/api/zerodrive/authorize', async (req, res) => {
       workspaceId: wsId,
       caller,
       origin,
+      accessMode: req.body?.accessMode,
       returnTo: req.body?.returnTo || '/#/settings',
     });
     res.set('Cache-Control', 'no-store');
@@ -2139,15 +2434,31 @@ app.get('/api/zerodrive/status', async (req, res) => {
   }
 });
 
+app.get('/api/zerodrive/drives', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.listDrives();
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
 app.get('/api/zerodrive/files', async (req, res) => {
   try {
     const caller = await resolveAuthenticatedCaller(req);
     const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
     const prefix = String(req.query.prefix || '').trim();
+    const driveId = String(req.query.driveId || req.query.drive_id || '').trim();
     const kind = String(req.query.kind || 'all').trim().toLowerCase() === 'video' ? 'video' : 'all';
     const sync = ['1', 'true', 'yes'].includes(String(req.query.sync || '').trim().toLowerCase());
+    const rawRec = req.query.recursive !== undefined ? String(req.query.recursive).trim().toLowerCase() : 'true';
+    const recursive = !['0', 'false', 'no'].includes(rawRec);
     const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
-    const result = await adapter.listFiles(prefix, { kind, sync });
+    const result = await adapter.listFiles(prefix, { kind, sync, driveId, recursive });
     res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
@@ -2160,8 +2471,29 @@ app.delete('/api/zerodrive/files', async (req, res) => {
     const caller = await resolveAuthenticatedCaller(req);
     const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || req.body?.workspaceId || 'aisimple');
     const filePath = String(req.query.path || req.body?.path || '').trim();
+    const driveId = String(req.query.driveId || req.query.drive_id || req.body?.driveId || req.body?.drive_id || '').trim();
     const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
-    const result = await adapter.deleteFile(filePath);
+    const result = await adapter.deleteFile(filePath, { driveId });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/transfer', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.transferFile({
+      action: req.body?.action,
+      sourceDriveId: req.body?.sourceDriveId || req.body?.source_drive_id || req.body?.driveId || 'primary',
+      sourcePath: req.body?.sourcePath || req.body?.source_path || req.body?.path || '',
+      destinationDriveId: req.body?.destinationDriveId || req.body?.destination_drive_id || 'primary',
+      destinationPath: req.body?.destinationPath || req.body?.destination_path || '',
+      destinationFolder: req.body?.destinationFolder || 'imported',
+    });
     res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
@@ -2262,8 +2594,9 @@ app.get('/api/zerodrive/stream-url', async (req, res) => {
     const caller = await resolveAuthenticatedCaller(req);
     const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
     const filePath = String(req.query.path || '').trim();
+    const driveId = String(req.query.driveId || req.query.drive_id || '').trim();
     const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
-    const result = await adapter.getStreamUrl(filePath);
+    const result = await adapter.getStreamUrl(filePath, { driveId });
     res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
@@ -2325,7 +2658,10 @@ app.post('/api/zerodrive/import-video', async (req, res) => {
     if (!rawPath) {
       return res.status(400).json({ ok: false, message: 'Provide a ZeroDrive video path.' });
     }
-    const safePath = sanitizeZeroDrivePath(rawPath);
+    const driveId = String(req.body?.drive_id || req.body?.driveId || 'primary').trim() || 'primary';
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const zdStatus = await adapter.getStatus().catch(() => ({ rootFolder: null }));
+    const safePath = sanitizeVaultPath(rawPath, { rootFolder: zdStatus.rootFolder || null });
     const rawName = String(req.body?.filename || req.body?.name || path.basename(safePath) || 'draft.mp4').trim().slice(0, 160);
     const ext = path.extname(rawName).toLowerCase() || '.mp4';
     if (!ALLOWED_VIDEO_EXTS.has(ext)) {
@@ -2334,11 +2670,13 @@ app.post('/api/zerodrive/import-video', async (req, res) => {
     const mediaRef = normalizeMediaRef(
       {
         path: safePath,
+        drive_id: driveId,
         item_id: req.body?.item_id || req.body?.itemId,
         revision: req.body?.revision,
         size: req.body?.size || req.body?.fileSize,
       },
-      safePath
+      safePath,
+      driveId
     );
     const title =
       String(req.body?.title || '').trim().slice(0, 160) ||
@@ -2361,7 +2699,7 @@ app.post('/api/zerodrive/import-video', async (req, res) => {
       drafts.unshift(draft);
     }
     const nextVer = (draft.versions?.length || 0) + 1;
-    const streamUrlEndpoint = `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}`;
+    const streamUrlEndpoint = `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}&driveId=${encodeURIComponent(mediaRef.drive_id)}`;
     draft.versions.push({
       version: nextVer,
       filename: rawName,
@@ -2930,37 +3268,7 @@ app.post('/api/health/test', async (req, res) => {
 });
 
 async function generateBreakdownForVideo(entry, { provider = 'auto', routingConfig = null, workspaceProfile = null, aiCtx = {} } = {}) {
-  const brainText = formatBrainContext(workspaceProfile);
-  const system = [
-    'Analyze the provided short-form video and return strictly valid JSON with keys:',
-    '{ "summary": string, "idea": { "coreAngle": string, "whyItWorked": string }, "hook": { "openingLine": string, "madLib": string, "alignment": string }, "storytelling": { "format": string, "tactics": string[] }, "visual": { "layout": string, "pacing": string }, "kennedyAudit": { "archetype": string, "score": number, "notes": string } }',
-    brainText ? `\nWorkspace Context:\n${brainText}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const prompt = `Break down this video:\n${JSON.stringify(
-    {
-      shortCode: entry.shortCode || '',
-      creator: entry.creator_username || '',
-      title: String(entry.title || '').slice(0, 200),
-      caption: String(entry.caption || '').slice(0, 1500),
-      transcript: String(entry.transcript || '').slice(0, 6000),
-      plays: entry.plays || 0,
-      likes: entry.likes || 0,
-      duration: entry.duration || 0,
-    },
-    null,
-    2
-  )}`;
-  const out = await runTextCompletion({
-    provider: String(provider || 'auto'),
-    routingConfig,
-    system,
-    prompt,
-    jsonMode: true,
-    ...aiCtx,
-  });
-  return { breakdown: extractJsonFromText(out.text) || { summary: out.text }, engine: out.engine };
+  return generateDeepBreakdown(entry, { provider, routingConfig, workspaceProfile, aiCtx });
 }
 
 app.post('/api/videos/analyze', async (req, res) => {
@@ -3235,6 +3543,12 @@ app.use('/api', (_req, res) => {
 });
 
 // ───────────────────────── Static Routes ─────────────────────────
+
+app.get(['/favicon.svg', '/favicon.ico'], (_req, res) => {
+  res.set('Cache-Control', 'public, max-age=86400');
+  res.type('image/svg+xml');
+  res.sendFile(path.join(__dirname, 'favicon.svg'));
+});
 
 app.get('/ai-bridge-ui.js', (_req, res) => {
   res.set('Cache-Control', 'no-store');

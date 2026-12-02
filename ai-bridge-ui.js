@@ -905,10 +905,12 @@
     return latestZeroDriveStatus;
   }
 
-  async function authorizeZeroDrive(workspaceId, returnTo) {
+  async function authorizeZeroDrive(workspaceId, returnTo, accessMode) {
     const wsId = workspaceId || getActiveWorkspaceId();
+    const mode = accessMode || (uiState && uiState.zdAccessMode) || 'full_vault';
     const res = await apiJson('/api/zerodrive/authorize', {
       workspaceId: wsId,
+      accessMode: mode,
       returnTo: returnTo || `${window.location.pathname || '/'}#/settings`,
     });
     if (res && res.ok && res.authorizeUrl) {
@@ -940,21 +942,45 @@
     getDefaultRootFolder: () => (latestZeroDriveStatus && latestZeroDriveStatus.rootFolder) || DEFAULT_ZD_ROOT,
   };
 
+  async function listZeroDriveDrives(workspaceId) {
+    const wsId = workspaceId || getActiveWorkspaceId();
+    try {
+      const res = await apiJson(`/api/zerodrive/drives?workspace=${encodeURIComponent(wsId)}`);
+      if (res && res.ok && Array.isArray(res.drives) && res.drives.length) return res.drives;
+    } catch (_) {}
+    return [{ id: 'primary', name: 'Primary Drive', isPrimary: true }];
+  }
+
   async function listZeroDriveFiles(workspaceId, opts = {}) {
     const wsId = workspaceId || getActiveWorkspaceId();
     const qs = new URLSearchParams({
       workspace: wsId,
       kind: opts.kind || 'video',
     });
-    if (opts.prefix) qs.set('prefix', opts.prefix);
+    if (opts.driveId) qs.set('driveId', opts.driveId);
+    if (opts.prefix !== undefined && opts.prefix !== null) qs.set('prefix', opts.prefix);
+    if (opts.recursive !== undefined) qs.set('recursive', opts.recursive ? '1' : '0');
     if (opts.sync) qs.set('sync', '1');
     return apiJson(`/api/zerodrive/files?${qs.toString()}`);
   }
 
-  async function getZeroDriveStreamUrl(workspaceId, filePath) {
+  async function getZeroDriveStreamUrl(workspaceId, filePath, driveId) {
     const wsId = workspaceId || getActiveWorkspaceId();
     const qs = new URLSearchParams({ workspace: wsId, path: filePath });
+    if (driveId) qs.set('driveId', driveId);
     return apiJson(`/api/zerodrive/stream-url?${qs.toString()}`);
+  }
+
+  async function transferZeroDriveFile(payload = {}) {
+    return apiJson('/api/zerodrive/transfer', {
+      workspaceId: payload.workspaceId || getActiveWorkspaceId(),
+      action: payload.action === 'move' ? 'move' : 'copy',
+      sourceDriveId: payload.sourceDriveId || 'primary',
+      sourcePath: payload.sourcePath,
+      destinationDriveId: payload.destinationDriveId || 'primary',
+      destinationPath: payload.destinationPath || undefined,
+      destinationFolder: payload.destinationFolder || undefined,
+    });
   }
 
   function xhrPutBlob(url, blob, headers, onProgress) {
@@ -1079,12 +1105,21 @@
     closeZeroDrivePicker();
 
     const wsId = options.workspaceId || getActiveWorkspaceId();
+    const zdAccessMode = (latestZeroDriveStatus && latestZeroDriveStatus.accessMode) || 'full_vault';
+    const isFullVault = zdAccessMode === 'full_vault';
+    const appFolder = (latestZeroDriveStatus && latestZeroDriveStatus.appFolder) || DEFAULT_ZD_ROOT;
+
     let kind = options.kind || 'video';
     let filterText = '';
     let loading = true;
     let syncing = false;
+    let transferringAction = null; // 'copy' | 'move' | null
+    let drives = [{ id: 'primary', name: 'Primary Drive', isPrimary: true }];
+    let activeDriveId = options.driveId || 'primary';
+    let currentPrefix = options.prefix !== undefined ? options.prefix : appFolder;
+    let directories = [];
     let items = [];
-    let rootFolder = (latestZeroDriveStatus && latestZeroDriveStatus.rootFolder) || DEFAULT_ZD_ROOT;
+    let rootFolder = (latestZeroDriveStatus && latestZeroDriveStatus.rootFolder) || appFolder;
     let selectedPath = '';
     let previewUrl = '';
     let previewLoading = false;
@@ -1100,20 +1135,35 @@
     });
     document.body.appendChild(wrap);
 
+    const loadDrives = async () => {
+      drives = await listZeroDriveDrives(wsId);
+      if (!drives.some((d) => d.id === activeDriveId) && drives.length) {
+        activeDriveId = (drives.find((d) => d.isPrimary) || drives[0]).id;
+      }
+    };
+
     const loadList = async (doSync) => {
       if (doSync) syncing = true;
       else loading = true;
       errorMsg = '';
       render();
       try {
-        const res = await listZeroDriveFiles(wsId, { kind, sync: Boolean(doSync) });
+        const useRecursive = currentPrefix === appFolder;
+        const res = await listZeroDriveFiles(wsId, {
+          kind,
+          driveId: activeDriveId,
+          prefix: currentPrefix,
+          recursive: useRecursive,
+          sync: Boolean(doSync),
+        });
         if (res && res.rootFolder) rootFolder = res.rootFolder;
+        directories = Array.isArray(res && res.directories) ? res.directories : [];
         items = Array.isArray(res && res.items) ? res.items : [];
         if (selectedPath && !items.some((i) => i.path === selectedPath)) {
           selectedPath = '';
           previewUrl = '';
         }
-        if (doSync) toast(`Synced ZeroDrive (${items.length} file${items.length === 1 ? '' : 's'} in ${rootFolder})`, 'success');
+        if (doSync) toast(`Synced ZeroDrive (${items.length} file${items.length === 1 ? '' : 's'})`, 'success');
       } catch (err) {
         errorMsg = extractMsg(err, 'Could not list ZeroDrive files');
       } finally {
@@ -1131,7 +1181,7 @@
       render();
       if (item.isVideo) {
         try {
-          const stRes = await getZeroDriveStreamUrl(wsId, item.path);
+          const stRes = await getZeroDriveStreamUrl(wsId, item.path, item.drive_id || activeDriveId);
           if (selectedPath === item.path && stRes && stRes.ok && stRes.url) {
             previewUrl = stRes.url;
           }
@@ -1141,13 +1191,62 @@
       }
     };
 
+    const runTransfer = async (action, item) => {
+      if (!item || transferringAction) return;
+      transferringAction = action;
+      errorMsg = '';
+      render();
+      const baseName = String(item.name || item.path || 'video.mp4').split('/').pop();
+      const primaryDrive = drives.find((d) => d.isPrimary) || drives[0] || { id: 'primary' };
+      const destFolder = `${appFolder.replace(/\/+$/, '')}/imported`;
+      const destPath = `${destFolder}/${baseName}`;
+      try {
+        const res = await transferZeroDriveFile({
+          workspaceId: wsId,
+          action,
+          sourceDriveId: item.drive_id || activeDriveId || 'primary',
+          sourcePath: item.path,
+          destinationDriveId: primaryDrive.id || 'primary',
+          destinationPath: destPath,
+          destinationFolder: destFolder,
+        });
+        if (!res || res.ok === false) {
+          throw new Error(extractMsg(res && (res.message || res.error), `Could not ${action} file`));
+        }
+        toast(`${action === 'move' ? 'Moved' : 'Copied'} "${baseName}" into ${appFolder}`, 'success');
+        currentPrefix = appFolder;
+        activeDriveId = primaryDrive.id || 'primary';
+        await loadList(false);
+      } catch (err) {
+        errorMsg = extractMsg(err, `Could not ${action} file to ${appFolder}`);
+        toast(errorMsg, 'info');
+      } finally {
+        transferringAction = null;
+        render();
+      }
+    };
+
     const render = () => {
       const q = filterText.trim().toLowerCase();
+      const filteredDirs = q
+        ? directories.filter((d) => `${d.name || ''} ${d.path || ''}`.toLowerCase().includes(q))
+        : directories;
       const filtered = q
         ? items.filter((it) => `${it.name || ''} ${it.path || ''}`.toLowerCase().includes(q))
         : items;
       const selectedItem = items.find((i) => i.path === selectedPath) || null;
       const zdConnected = Boolean(latestZeroDriveStatus && latestZeroDriveStatus.connected);
+      const displayScope = currentPrefix ? currentPrefix : '/';
+      const parentPrefix = currentPrefix && currentPrefix.includes('/')
+        ? currentPrefix.replace(/\/+$/, '').split('/').slice(0, -1).join('/')
+        : '';
+      const showUpBtn = Boolean(currentPrefix && currentPrefix !== appFolder);
+      const primaryDriveId = (drives.find((d) => d.isPrimary) || drives[0] || { id: 'primary' }).id;
+      const alreadyInAppFolder = Boolean(
+        selectedItem &&
+        (selectedItem.drive_id || activeDriveId) === primaryDriveId &&
+        String(selectedItem.path || '').startsWith(`${appFolder.replace(/\/+$/, '')}/`)
+      );
 
       wrap.innerHTML = `
         <div class="olb-modal">
@@ -1155,18 +1254,26 @@
             <div>
               <div class="olb-row-start" style="margin-bottom:4px;">
                 <span class="olb-pill olb-pill--gold">ZeroDrive Picker</span>
-                <span class="olb-pill cos-mono">${esc(rootFolder)}</span>
-                <span class="olb-pill ${zdConnected ? 'olb-pill--ok' : 'olb-pill--blue'}">${zdConnected ? 'ZeroDrive OAuth Connected' : 'Local / Vault Folder'}</span>
+                <span class="olb-pill cos-mono">${esc(displayScope)}</span>
+                <span class="olb-pill ${zdConnected ? 'olb-pill--ok' : 'olb-pill--blue'}">${zdConnected ? (isFullVault ? 'Full Vault & All Drives' : 'App Folder Only') : 'Local / Vault Folder'}</span>
               </div>
               <h3 class="olb-title" style="margin:0;">${esc(options.title || 'Pick a Video from ZeroDrive')}</h3>
-              <div class="olb-muted">${esc(options.subtitle || `Drop videos directly into ${rootFolder} via Finder, Explorer, or ZeroDrive web and select them here with zero re-upload.`)}</div>
+              <div class="olb-muted">${esc(options.subtitle || `Browse any drive or ${appFolder}, select files in place with zero copy, or copy/move them into ${appFolder}.`)}</div>
             </div>
             <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-zdp-close" aria-label="Close">✕</button>
           </div>
 
           <div class="olb-modal-body">
-            <div class="olb-row" style="margin-bottom:12px;">
-              <input type="search" class="olb-input" id="ol-zdp-search" value="${esc(filterText)}" placeholder="Filter files in ${esc(rootFolder)}…" style="flex:1;min-width:200px;" />
+            <!-- Drive Switcher & Folder Breadcrumb Quick Jump -->
+            <div class="olb-row" style="margin-bottom:10px;gap:8px;">
+              <div class="olb-row-start">
+                <select class="olb-select" id="ol-zdp-drive-select" aria-label="Select ZeroDrive Drive" style="min-width:170px;">
+                  ${drives.map((d) => `<option value="${esc(d.id)}" ${d.id === activeDriveId ? 'selected' : ''}>💾 ${esc(d.name || d.id)}${d.isPrimary ? ' (Primary)' : ''}</option>`).join('')}
+                </select>
+                <button type="button" class="cos-btn cos-btn--sm ${currentPrefix === '' ? 'cos-btn--primary' : ''}" data-zdp-jump="" title="Browse full drive root /">All Folders (/)</button>
+                <button type="button" class="cos-btn cos-btn--sm ${currentPrefix === appFolder ? 'cos-btn--primary' : ''}" data-zdp-jump="${esc(appFolder)}" title="Jump directly to ${esc(appFolder)}">${esc(appFolder)}</button>
+                ${showUpBtn ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-zdp-up-btn" title="Go up one folder">← Up</button>` : ''}
+              </div>
               <div class="olb-row-start">
                 <button type="button" class="cos-btn cos-btn--sm ${kind === 'video' ? 'cos-btn--primary' : ''}" data-zdp-kind="video">Videos</button>
                 <button type="button" class="cos-btn cos-btn--sm ${kind === 'all' ? 'cos-btn--primary' : ''}" data-zdp-kind="all">All Files</button>
@@ -1174,8 +1281,12 @@
               </div>
             </div>
 
+            <div class="olb-row" style="margin-bottom:12px;">
+              <input type="search" class="olb-input" id="ol-zdp-search" value="${esc(filterText)}" placeholder="Filter folders & files in ${esc(displayScope)}…" style="flex:1;min-width:200px;" />
+            </div>
+
             ${errorMsg ? `
-              <div class="olb-card" style="padding:10px 12px;margin-bottom:12px;background:var(--red-soft,rgba(185,28,28,0.1));border-color:transparent;color:var(--red,#b91c1c);font-size:12.5px;">
+              <div class="olb-card" style="padding:10px 12px;margin-bottom:12px;background:var(--amber-soft,rgba(180,83,9,0.12));border-color:var(--amber,#b45309);color:var(--ink,#18181b);font-size:12.5px;">
                 ${esc(errorMsg)}
               </div>
             ` : ''}
@@ -1184,21 +1295,32 @@
               <div class="olb-picker-list">
                 ${loading ? `
                   <div class="olb-card olb-card--soft" style="padding:18px;text-align:center;">
-                    <div class="olb-muted">Scanning <code>${esc(rootFolder)}</code>…</div>
+                    <div class="olb-muted">Scanning <code>${esc(displayScope)}</code>…</div>
                   </div>
-                ` : filtered.length ? filtered.map((it) => `
-                  <button type="button" class="olb-picker-row ${it.path === selectedPath ? 'is-selected' : ''}" data-zdp-item="${esc(it.path)}">
-                    <div class="olb-row" style="gap:6px;">
-                      <strong style="font-size:13px;word-break:break-word;">${it.isVideo ? '🎬 ' : '📄 '}${esc(it.name || it.path)}</strong>
-                      <span class="olb-pill cos-mono" style="font-size:10.5px;">${esc(formatBytes(it.size || 0))}</span>
-                    </div>
-                    <div class="cos-mono olb-muted" style="font-size:11px;margin-top:3px;word-break:break-all;">${esc(it.path)}</div>
-                  </button>
-                `).join('') : `
+                ` : (filteredDirs.length || filtered.length) ? `
+                  ${filteredDirs.map((dir) => `
+                    <button type="button" class="olb-picker-row" data-zdp-dir="${esc(dir.path)}">
+                      <div class="olb-row" style="gap:6px;">
+                        <strong style="font-size:13px;word-break:break-word;">📁 ${esc(dir.name || dir.path)}</strong>
+                        <span class="olb-pill" style="font-size:10.5px;">Folder →</span>
+                      </div>
+                      <div class="cos-mono olb-muted" style="font-size:11px;margin-top:3px;word-break:break-all;">${esc(dir.path)}</div>
+                    </button>
+                  `).join('')}
+                  ${filtered.map((it) => `
+                    <button type="button" class="olb-picker-row ${it.path === selectedPath ? 'is-selected' : ''}" data-zdp-item="${esc(it.path)}">
+                      <div class="olb-row" style="gap:6px;">
+                        <strong style="font-size:13px;word-break:break-word;">${it.isVideo ? '🎬 ' : '📄 '}${esc(it.name || it.path)}</strong>
+                        <span class="olb-pill cos-mono" style="font-size:10.5px;">${esc(formatBytes(it.size || 0))}</span>
+                      </div>
+                      <div class="cos-mono olb-muted" style="font-size:11px;margin-top:3px;word-break:break-all;">${esc(it.path)}</div>
+                    </button>
+                  `).join('')}
+                ` : `
                   <div class="olb-card olb-card--soft" style="padding:20px;text-align:center;">
-                    <strong style="display:block;margin-bottom:6px;font-size:13.5px;">No ${kind === 'video' ? 'videos' : 'files'} found in <code>${esc(rootFolder)}</code></strong>
-                    <div class="olb-muted" style="margin-bottom:12px;">Drop an <code>.mp4</code>, <code>.mov</code>, <code>.m4v</code>, or <code>.webm</code> into <code>${esc(rootFolder)}</code> via Finder or ZeroDrive web, then click <strong>↻ Sync Drive</strong>.</div>
-                    ${!zdConnected ? `<button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zdp-connect">Connect ZeroDrive (${esc(rootFolder)})</button>` : ''}
+                    <strong style="display:block;margin-bottom:6px;font-size:13.5px;">No ${kind === 'video' ? 'videos' : 'files'} found in <code>${esc(displayScope)}</code></strong>
+                    <div class="olb-muted" style="margin-bottom:12px;">Switch drives above, jump to <strong>All Folders (/)</strong>, or drop a video into <code>${esc(appFolder)}</code> and click <strong>↻ Sync Drive</strong>.</div>
+                    ${!zdConnected ? `<button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zdp-connect">Connect ZeroDrive (Full Vault)</button>` : ''}
                   </div>
                 `}
               </div>
@@ -1208,6 +1330,7 @@
                   <div class="olb-row-start">
                     <span class="olb-pill olb-pill--ok">Zero Re-Upload Reference</span>
                     <span class="olb-pill cos-mono">${esc(formatBytes(selectedItem.size || 0))}</span>
+                    <span class="olb-pill cos-mono">${esc(selectedItem.drive_id || activeDriveId)}</span>
                   </div>
                   <strong style="font-size:13.5px;word-break:break-word;">${esc(selectedItem.name || selectedItem.path)}</strong>
                   <div class="cos-mono olb-muted" style="font-size:11px;word-break:break-all;">${esc(selectedItem.path)}</div>
@@ -1218,11 +1341,21 @@
                         ? `<video controls playsinline preload="metadata" src="${esc(previewUrl)}"></video>`
                         : '<div class="olb-muted" style="padding:18px 0;text-align:center;">Stream preview unavailable until connected — reference import still works.</div>'
                   ) : '<div class="olb-muted">Non-video file reference ready.</div>'}
+                  ${!alreadyInAppFolder ? `
+                    <div class="olb-row-start" style="margin-top:6px;">
+                      <button type="button" class="cos-btn cos-btn--sm" id="ol-zdp-copy-app" ${transferringAction ? 'disabled' : ''}>
+                        ${transferringAction === 'copy' ? 'Copying…' : `Copy to ${esc(appFolder)}`}
+                      </button>
+                      <button type="button" class="cos-btn cos-btn--sm" id="ol-zdp-move-app" ${transferringAction ? 'disabled' : ''}>
+                        ${transferringAction === 'move' ? 'Moving…' : `Move to ${esc(appFolder)}`}
+                      </button>
+                    </div>
+                  ` : `<div class="olb-muted" style="font-size:11.5px;">✓ Already inside <code>${esc(appFolder)}</code>.</div>`}
                 ` : `
                   <div style="text-align:center;padding:28px 12px;">
                     <div style="font-size:26px;margin-bottom:6px;">📂</div>
                     <strong style="display:block;font-size:13.5px;margin-bottom:4px;">Select a file to preview</strong>
-                    <div class="olb-muted">Videos stream directly from ZeroDrive via byte-range URLs — no re-upload needed.</div>
+                    <div class="olb-muted">Select in place (zero copy) or copy/move any file directly into <code>${esc(appFolder)}</code>.</div>
                   </div>
                 `}
               </div>
@@ -1234,7 +1367,7 @@
             <div class="olb-row-start">
               <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-zdp-cancel">Cancel</button>
               <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zdp-confirm" ${selectedItem ? '' : 'disabled'}>
-                ${esc(options.actionLabel || 'Select & Import (Zero Re-Upload)')}
+                ${esc(options.actionLabel || 'Select in Place (Zero Copy)')}
               </button>
             </div>
           </div>
@@ -1243,6 +1376,39 @@
 
       wrap.querySelector('#ol-zdp-close')?.addEventListener('click', closeZeroDrivePicker);
       wrap.querySelector('#ol-zdp-cancel')?.addEventListener('click', closeZeroDrivePicker);
+      wrap.querySelector('#ol-zdp-drive-select')?.addEventListener('change', (e) => {
+        activeDriveId = e.target.value || 'primary';
+        if (activeDriveId !== primaryDriveId && currentPrefix === appFolder) {
+          currentPrefix = '';
+        }
+        selectedPath = '';
+        previewUrl = '';
+        loadList(false);
+      });
+      wrap.querySelectorAll('[data-zdp-jump]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          currentPrefix = btn.getAttribute('data-zdp-jump') || '';
+          if (currentPrefix === appFolder) activeDriveId = primaryDriveId;
+          selectedPath = '';
+          previewUrl = '';
+          loadList(false);
+        });
+      });
+      wrap.querySelector('#ol-zdp-up-btn')?.addEventListener('click', () => {
+        currentPrefix = parentPrefix;
+        selectedPath = '';
+        previewUrl = '';
+        loadList(false);
+      });
+      wrap.querySelectorAll('[data-zdp-dir]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextDir = btn.getAttribute('data-zdp-dir') || '';
+          currentPrefix = nextDir;
+          selectedPath = '';
+          previewUrl = '';
+          loadList(false);
+        });
+      });
       const searchEl = wrap.querySelector('#ol-zdp-search');
       if (searchEl) {
         searchEl.addEventListener('input', () => {
@@ -1267,7 +1433,7 @@
       wrap.querySelector('#ol-zdp-sync')?.addEventListener('click', () => loadList(true));
       wrap.querySelector('#ol-zdp-connect')?.addEventListener('click', async () => {
         try {
-          await authorizeZeroDrive(wsId);
+          await authorizeZeroDrive(wsId, undefined, 'full_vault');
         } catch (err) {
           toast(extractMsg(err), 'error');
         }
@@ -1279,10 +1445,17 @@
           if (found) selectItem(found);
         });
       });
+      wrap.querySelector('#ol-zdp-copy-app')?.addEventListener('click', () => {
+        if (selectedItem) runTransfer('copy', selectedItem);
+      });
+      wrap.querySelector('#ol-zdp-move-app')?.addEventListener('click', () => {
+        if (selectedItem) runTransfer('move', selectedItem);
+      });
       wrap.querySelector('#ol-zdp-confirm')?.addEventListener('click', () => {
         if (!selectedItem) return;
         const ref = {
           storage: 'zerodrive',
+          drive_id: selectedItem.drive_id || activeDriveId || 'primary',
           path: selectedItem.path,
           item_id: selectedItem.item_id || '',
           revision: selectedItem.revision || '',
@@ -1295,14 +1468,16 @@
       });
     };
 
-    loadList(false);
+    loadDrives().then(() => loadList(false));
   }
 
   window.OL_ZERODRIVE_PICKER = {
     open: openZeroDrivePicker,
     close: closeZeroDrivePicker,
+    listDrives: listZeroDriveDrives,
     listFiles: listZeroDriveFiles,
     getStreamUrl: getZeroDriveStreamUrl,
+    transferFile: transferZeroDriveFile,
     uploadFile: uploadFileToZeroDrive,
     defaultRootFolder: DEFAULT_ZD_ROOT,
     widgetPackage: '@7xsystems/zerodrive-widget',
@@ -1313,6 +1488,7 @@
     activeInSettings: false,
     shellTab: 'unix', // 'unix' | 'win'
     keyScope: 'user', // 'user' | 'workspace'
+    zdAccessMode: 'full_vault', // 'full_vault' | 'app_folder'
     switchingScope: false,
     deviceLabel: '',
     pairing: null, // { code, expiresAt, commandMac, commandWin }
@@ -1519,9 +1695,21 @@
     if (shell === 'unix' && pairing.commandMac) return pairing.commandMac;
     const origin = window.location.origin;
     if (shell === 'win') {
-      return `curl.exe -fsSL "${origin}/api/bridge/script" -o outlier-bridge.mjs; node outlier-bridge.mjs --server "${origin}" --pair "${pairing.code}"`;
+      return `New-Item -ItemType Directory -Force "$env:USERPROFILE\\.outlier-lab" | Out-Null; curl.exe -fsSL "${origin}/api/bridge/script" -o "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs"; node "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs" --server "${origin}" --pair "${pairing.code}" --install`;
     }
-    return `curl -fsSL "${origin}/api/bridge/script" -o outlier-bridge.mjs && node outlier-bridge.mjs --server "${origin}" --pair "${pairing.code}"`;
+    return `mkdir -p ~/.outlier-lab && curl -fsSL "${origin}/api/bridge/script" -o ~/.outlier-lab/outlier-bridge.mjs && node ~/.outlier-lab/outlier-bridge.mjs --server "${origin}" --pair "${pairing.code}" --install`;
+  }
+
+  function buildBridgeForegroundCommand(pairing) {
+    if (!pairing || !pairing.code) return '';
+    if (pairing.commandMacForeground) return pairing.commandMacForeground;
+    const origin = window.location.origin;
+    return `mkdir -p ~/.outlier-lab && curl -fsSL "${origin}/api/bridge/script" -o ~/.outlier-lab/outlier-bridge.mjs && node ~/.outlier-lab/outlier-bridge.mjs --server "${origin}" --pair "${pairing.code}"`;
+  }
+
+  function buildBridgeUninstallCommand(pairing) {
+    if (pairing && pairing.commandUninstall) return pairing.commandUninstall;
+    return 'node ~/.outlier-lab/outlier-bridge.mjs --uninstall';
   }
 
   function renderBridgePanel(panelEl, status) {
@@ -1578,6 +1766,8 @@
     const pairingValid = uiState.pairing && Number(uiState.pairing.expiresAt || 0) > Date.now();
     const pairCode = pairingValid ? uiState.pairing.code : null;
     const cmdText = pairingValid ? buildBridgeCommand(uiState.pairing, uiState.shellTab) : '';
+    const fgCmdText = pairingValid ? buildBridgeForegroundCommand(uiState.pairing) : '';
+    const uninstallCmdText = buildBridgeUninstallCommand(uiState.pairing);
     const prefEngine = getPreferredEngine();
 
     const modeOptions = [
@@ -1832,8 +2022,9 @@
               <div class="olb-row-start" style="margin-bottom:4px;">
                 <h4 class="olb-title" style="margin:0;">1. Local CLI Subscription Bridge</h4>
                 <span class="olb-pill olb-pill--ok">Recommended Primary · $0 API Cost</span>
+                <span class="olb-pill olb-pill--blue" id="ol-bridge-daemon-badge">24/7 Background Service + macOS Menu Bar</span>
               </div>
-              <p class="olb-sub">Pair any Mac, Linux, or Windows computer in 30 seconds. Runs outbound over HTTPS with zero port forwarding and auto-detects installed <strong>Codex CLI</strong>, <strong>Claude Code</strong>, <strong>Gemini CLI</strong>, and <strong>Ollama</strong>.</p>
+              <p class="olb-sub">Run this 1-time installer command once — installs a silent 24/7 background daemon + macOS Menu Bar status icon so you can close Terminal forever (auto-reconnects after sleep &amp; reboot). Auto-detects <strong>Codex CLI</strong>, <strong>Claude Code</strong>, <strong>Gemini CLI</strong>, and <strong>Ollama</strong>.</p>
             </div>
             <div class="olb-row-start">
               <input type="text" class="olb-input" id="ol-bridge-device-label" value="${esc(uiState.deviceLabel)}" placeholder="Device label (e.g. Studio Mac)" style="width:185px;" aria-label="Optional device label">
@@ -1846,8 +2037,8 @@
 
           <div class="olb-steps">
             <div class="olb-step"><strong>Step 1 · Generate Code</strong>Create a 10-minute single-use <code>OL-XXXX-XXXX</code> pairing code.</div>
-            <div class="olb-step"><strong>Step 2 · Paste 1-Line Command</strong>Run <code>outlier-bridge.mjs</code> in your terminal (Node.js 18+).</div>
-            <div class="olb-step"><strong>Step 3 · Auto-Detect CLIs</strong>Your machine appears live below with detected CLI subscriptions ready to route.</div>
+            <div class="olb-step"><strong>Step 2 · Run 1-Time Installer</strong>Installs silent 24/7 background daemon + macOS Menu Bar icon (Node.js 18+).</div>
+            <div class="olb-step"><strong>Step 3 · Close Terminal Forever</strong>Stays live through sleep &amp; reboot; detected CLI subscriptions appear below automatically.</div>
           </div>
 
           ${pairCode ? `
@@ -1856,17 +2047,22 @@
                 <div class="olb-row-start">
                   <span style="font-size:12px;font-weight:700;">Pairing Code (expires in 10 min):</span>
                   <span class="olb-pill olb-pill--gold cos-mono" style="font-size:14px;padding:4px 12px;">${esc(pairCode)}</span>
+                  <span class="olb-pill olb-pill--blue">1-Time Background Installer</span>
                 </div>
                 <div class="olb-row-start">
                   <button type="button" class="cos-btn cos-btn--sm ${uiState.shellTab === 'unix' ? 'cos-btn--primary' : ''}" data-shell-tab="unix">macOS / Linux</button>
                   <button type="button" class="cos-btn cos-btn--sm ${uiState.shellTab === 'win' ? 'cos-btn--primary' : ''}" data-shell-tab="win">Windows PowerShell</button>
                 </div>
               </div>
-              <div class="olb-muted">Paste this one-line command into your terminal:</div>
+              <div class="olb-muted">Run this 1-time installer command once — installs a silent 24/7 background daemon + macOS Menu Bar status icon so you can close Terminal forever (auto-reconnects after sleep &amp; reboot):</div>
               <pre class="olb-code-box">${esc(cmdText)}</pre>
-              <div class="olb-row-start">
-                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-copy-bridge-cmd">Copy 1-Line Command</button>
-                <span class="olb-muted">This dashboard refreshes automatically every few seconds once your terminal connects.</span>
+              <div class="olb-row" style="gap:8px;">
+                <div class="olb-row-start">
+                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-copy-bridge-cmd">Copy 1-Time Installer Command</button>
+                  <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-copy-bridge-fg-cmd" title="Copy foreground debug command (runs in active terminal without installing LaunchAgent)">Copy Foreground Debug Cmd</button>
+                  <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-copy-bridge-uninstall-cmd" title="Copy command to disconnect and uninstall the background daemon and Menu Bar app">Copy Uninstall Cmd</button>
+                </div>
+                <span class="olb-muted">Auto-detects your bridge within seconds once started.</span>
               </div>
             </div>
           ` : ''}
@@ -2278,23 +2474,32 @@
                 <div class="olb-row-start" style="margin-bottom:8px;">
                   <span class="olb-pill olb-pill--blue">OAuth · Auto-DCR</span>
                   <span class="olb-pill ${zdIsBillingBlocked ? 'olb-pill--err' : (zdConnected || (storage && storage.zerodriveConnected) ? 'olb-pill--ok' : 'olb-pill--blue')}">${esc(storageModeLabel)}</span>
+                  ${zdConnected ? `<span class="olb-pill olb-pill--lav" id="ol-zd-connected-mode-pill">${zdSt && zdSt.accessMode === 'app_folder' ? `App Folder Only (${esc(zdRootFolder)})` : 'Full Vault & All Drives'}</span>` : ''}
                   <span class="olb-pill">Max ${esc(maxUploadLabel)}</span>
                   ${zdSt && zdSt.memberCount != null ? `<span class="olb-pill">Team ${esc(zdSt.memberCount)}/${esc(zdSt.maxMembers || 20)}</span>` : ''}
                 </div>
-                <strong style="font-size:14.5px;display:block;margin-bottom:4px;">ZeroDrive App Folder &amp; Small-Team SQL</strong>
-                <div class="olb-muted">
+                <strong style="font-size:14.5px;display:block;margin-bottom:4px;">ZeroDrive Vault Access &amp; Small-Team SQL</strong>
+                <div class="olb-muted" style="margin-bottom:10px;">
                   ${zdConnected
-                    ? `Connected as <strong>${esc(zdSt.accountEmail || 'ZeroDrive Account')}</strong> · Root: <code>${esc(zdRootFolder)}</code> · AI/MCP Access: <strong>${zdSt.aiAccessEnabled !== false ? 'On' : 'Off'}</strong>${zdSt.changesCursor ? ` · Cursor: <code>${esc(String(zdSt.changesCursor).slice(0, 14))}</code>` : ''}.`
-                    : `Connect ZeroDrive (1-click OAuth 2.0 + PKCE) to store large videos (>45 MB multipart, zero 100 MB ceiling, $0 egress) inside <code>${esc(zdRootFolder)}</code> and pick videos dropped via Finder, Explorer, or ZeroDrive web with zero re-upload.`}
+                    ? `Connected as <strong>${esc(zdSt.accountEmail || 'ZeroDrive Account')}</strong> · Access: <strong>${zdSt.accessMode === 'app_folder' ? `App Folder Only (${esc(zdRootFolder)})` : 'Full Vault & All Drives'}</strong> · App Folder: <code>${esc(zdSt.appFolder || zdRootFolder)}</code> · AI/MCP Access: <strong>${zdSt.aiAccessEnabled !== false ? 'On' : 'Off'}</strong>.`
+                    : `Connect ZeroDrive (1-click OAuth 2.0 + PKCE) to store videos (>45 MB multipart, zero 100 MB ceiling, $0 egress) in <code>${esc(zdRootFolder)}</code> AND browse/pick/copy/move files from any ZeroDrive folder or drive.`}
+                </div>
+                <div class="olb-row-start">
+                  <label for="ol-zd-access-mode-select" class="olb-muted" style="font-weight:700;">OAuth Access Mode:</label>
+                  <select id="ol-zd-access-mode-select" class="olb-select" aria-label="ZeroDrive OAuth Access Mode">
+                    <option value="full_vault" ${uiState.zdAccessMode === 'full_vault' ? 'selected' : ''}>Full ZeroDrive Vault &amp; All Drives (Recommended)</option>
+                    <option value="app_folder" ${uiState.zdAccessMode === 'app_folder' ? 'selected' : ''}>App Folder Only (${esc(zdRootFolder)})</option>
+                  </select>
                 </div>
               </div>
               <div class="olb-row-start">
                 ${zdConnected ? `
-                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zd-browse-btn">Browse ${esc(zdRootFolder)}</button>
+                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zd-browse-btn">Browse ZeroDrive</button>
                   <button type="button" class="cos-btn cos-btn--sm" id="ol-zd-sync-btn">↻ Sync Drive</button>
+                  ${zdSt && zdSt.accessMode === 'app_folder' ? `<button type="button" class="cos-btn cos-btn--sm" id="ol-zd-connect-btn" data-zd-force-mode="full_vault">Upgrade to Full Vault</button>` : ''}
                   <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" id="ol-zd-disconnect-btn">Disconnect</button>
                 ` : `
-                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zd-connect-btn">Connect ZeroDrive (${esc(zdRootFolder)})</button>
+                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zd-connect-btn">Connect ZeroDrive</button>
                   <button type="button" class="cos-btn cos-btn--sm" id="ol-zd-browse-btn">Browse Videos</button>
                 `}
               </div>
@@ -2536,9 +2741,16 @@
       if (window.OL && typeof window.OL.navigate === 'function') window.OL.navigate('analyzer');
     });
 
-    panelEl.querySelector('#ol-zd-connect-btn')?.addEventListener('click', async () => {
+    panelEl.querySelector('#ol-zd-access-mode-select')?.addEventListener('change', (e) => {
+      uiState.zdAccessMode = e.target.value === 'app_folder' ? 'app_folder' : 'full_vault';
+    });
+
+    panelEl.querySelector('#ol-zd-connect-btn')?.addEventListener('click', async (ev) => {
       try {
-        await authorizeZeroDrive(getActiveWorkspaceId());
+        const forceMode = ev.currentTarget && ev.currentTarget.getAttribute('data-zd-force-mode');
+        const modeSel = panelEl.querySelector('#ol-zd-access-mode-select');
+        const mode = forceMode || (modeSel && modeSel.value) || uiState.zdAccessMode || 'full_vault';
+        await authorizeZeroDrive(getActiveWorkspaceId(), undefined, mode);
       } catch (err) {
         toast(extractMsg(err), 'error');
       }
@@ -2605,7 +2817,9 @@
           code: res.code,
           expiresAt: res.expiresAt || (Date.now() + 10 * 60 * 1000),
           commandMac: res.commandMac || '',
+          commandMacForeground: res.commandMacForeground || '',
           commandWin: res.commandWin || '',
+          commandUninstall: res.commandUninstall || '',
         };
         toast(`Pairing code ${res.code} generated`, 'success');
       } catch (err) {
@@ -2618,7 +2832,17 @@
 
     const copyBtn = panelEl.querySelector('#ol-copy-bridge-cmd');
     if (copyBtn && cmdText) {
-      copyBtn.addEventListener('click', () => copyText(cmdText, 'Bridge command copied — paste into your terminal'));
+      copyBtn.addEventListener('click', () => copyText(cmdText, '1-time background installer copied — paste into your terminal'));
+    }
+
+    const copyFgBtn = panelEl.querySelector('#ol-copy-bridge-fg-cmd');
+    if (copyFgBtn && fgCmdText) {
+      copyFgBtn.addEventListener('click', () => copyText(fgCmdText, 'Foreground debug command copied'));
+    }
+
+    const copyUninstallBtn = panelEl.querySelector('#ol-copy-bridge-uninstall-cmd');
+    if (copyUninstallBtn && uninstallCmdText) {
+      copyUninstallBtn.addEventListener('click', () => copyText(uninstallCmdText, 'Bridge uninstall command copied'));
     }
 
     panelEl.querySelectorAll('[data-shell-tab]').forEach((btn) => {
