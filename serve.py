@@ -1823,11 +1823,23 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._json(200 if job else 404, {"job": job} if job else {"message": "Lookup not found. Your saved creators are unchanged."})
             return
 
+        if path in {"/favicon.svg", "/favicon.ico"}:
+            fav = ROOT / "favicon.svg"
+            if fav.is_file():
+                body = fav.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
         # serve any other static file in the project root (so admin.html can <link> styles/images if added later)
         relative = urllib.parse.unquote(path).lstrip("/") or "index.html"
         parts = Path(relative).parts
         if any(part.startswith(".") for part in parts) or not (
-            relative in {"index.html", "admin.html", "refresh.log", "ai-bridge-ui.js", "dist/firebase-client.bundle.js"}
+            relative in {"index.html", "admin.html", "refresh.log", "ai-bridge-ui.js", "dist/firebase-client.bundle.js", "favicon.svg"}
             or (parts and parts[0] in {"data", "thumbs", "clips"})
         ):
             self._json(404, {"error": "not_found"})

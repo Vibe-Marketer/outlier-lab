@@ -3174,6 +3174,12 @@ app.use('/api', (_req, res) => {
 
 // ───────────────────────── Static Routes ─────────────────────────
 
+app.get(['/favicon.svg', '/favicon.ico'], (_req, res) => {
+  res.set('Cache-Control', 'public, max-age=86400');
+  res.type('image/svg+xml');
+  res.sendFile(path.join(__dirname, 'favicon.svg'));
+});
+
 app.get('/ai-bridge-ui.js', (_req, res) => {
   res.set('Cache-Control', 'no-store');
   res.sendFile(path.join(__dirname, 'ai-bridge-ui.js'));

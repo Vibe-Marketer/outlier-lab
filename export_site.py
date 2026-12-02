@@ -13,6 +13,10 @@ def main():
         shutil.rmtree(output)
     output.mkdir()
     shutil.copy2(ROOT / "index.html", output / "index.html")
+    favicon_svg = ROOT / "favicon.svg"
+    if favicon_svg.is_file():
+        shutil.copy2(favicon_svg, output / "favicon.svg")
+        shutil.copy2(favicon_svg, output / "favicon.ico")
     bridge_ui = ROOT / "ai-bridge-ui.js"
     if bridge_ui.is_file():
         shutil.copy2(bridge_ui, output / "ai-bridge-ui.js")
