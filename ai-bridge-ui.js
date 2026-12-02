@@ -1124,7 +1124,13 @@
     }
   }
 
+  let _pickerCleanup = null;
+
   function closeZeroDrivePicker() {
+    if (typeof _pickerCleanup === 'function') {
+      try { _pickerCleanup(); } catch (_) {}
+      _pickerCleanup = null;
+    }
     const existing = document.getElementById('ol-zd-picker-modal');
     if (existing) existing.remove();
   }
@@ -1164,8 +1170,38 @@
     });
     document.body.appendChild(wrap);
 
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') closeZeroDrivePicker();
+    };
+    const onRouteExit = () => closeZeroDrivePicker();
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('hashchange', onRouteExit);
+    window.addEventListener('popstate', onRouteExit);
+    const unsubOlRoute = window.OL && typeof window.OL.on === 'function'
+      ? window.OL.on('route:change', onRouteExit)
+      : null;
+    _pickerCleanup = () => {
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('hashchange', onRouteExit);
+      window.removeEventListener('popstate', onRouteExit);
+      if (typeof unsubOlRoute === 'function') {
+        try { unsubOlRoute(); } catch (_) {}
+      }
+    };
+
     const loadDrives = async () => {
-      drives = await listZeroDriveDrives(wsId);
+      try {
+        const res = await apiJson(`/api/zerodrive/drives?workspace=${encodeURIComponent(wsId)}`);
+        if (!res || res.ok === false) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not load ZeroDrive drives'));
+        }
+        drives = Array.isArray(res.drives) && res.drives.length
+          ? res.drives
+          : [{ id: 'primary', name: 'Primary Drive', isPrimary: true }];
+      } catch (err) {
+        drives = [{ id: 'primary', name: 'Primary Drive', isPrimary: true }];
+        errorMsg = extractMsg(err, 'Could not load ZeroDrive drives');
+      }
       if (!drives.some((d) => d.id === activeDriveId) && drives.length) {
         activeDriveId = (drives.find((d) => d.isPrimary) || drives[0]).id;
       }
@@ -1185,15 +1221,20 @@
           recursive: useRecursive,
           sync: Boolean(doSync),
         });
-        if (res && res.rootFolder) rootFolder = res.rootFolder;
-        directories = Array.isArray(res && res.directories) ? res.directories : [];
-        items = Array.isArray(res && res.items) ? res.items : [];
+        if (!res || res.ok === false) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not list ZeroDrive files'));
+        }
+        if (res.rootFolder) rootFolder = res.rootFolder;
+        directories = Array.isArray(res.directories) ? res.directories : [];
+        items = Array.isArray(res.items) ? res.items : (Array.isArray(res.files) ? res.files : []);
         if (selectedPath && !items.some((i) => i.path === selectedPath)) {
           selectedPath = '';
           previewUrl = '';
         }
         if (doSync) toast(`Synced ZeroDrive (${items.length} file${items.length === 1 ? '' : 's'})`, 'success');
       } catch (err) {
+        directories = [];
+        items = [];
         errorMsg = extractMsg(err, 'Could not list ZeroDrive files');
       } finally {
         loading = false;
@@ -1315,8 +1356,9 @@
             </div>
 
             ${errorMsg ? `
-              <div class="olb-card" style="padding:10px 12px;margin-bottom:12px;background:var(--amber-soft,rgba(180,83,9,0.12));border-color:var(--amber,#b45309);color:var(--ink,#18181b);font-size:12.5px;">
-                ${esc(errorMsg)}
+              <div class="olb-card" style="padding:10px 12px;margin-bottom:12px;background:var(--amber-soft,rgba(180,83,9,0.12));border-color:var(--amber,#b45309);color:var(--ink,#18181b);font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <span><strong>ZeroDrive error:</strong> ${esc(errorMsg)}</span>
+                <button type="button" class="cos-btn cos-btn--sm" id="ol-zdp-retry">↻ Retry</button>
               </div>
             ` : ''}
 
@@ -1345,6 +1387,12 @@
                       <div class="cos-mono olb-muted" style="font-size:11px;margin-top:3px;word-break:break-all;">${esc(it.path)}</div>
                     </button>
                   `).join('')}
+                ` : errorMsg ? `
+                  <div class="olb-card olb-card--soft" style="padding:20px;text-align:center;">
+                    <strong style="display:block;margin-bottom:6px;font-size:13.5px;">Could not load ZeroDrive files</strong>
+                    <div class="olb-muted" style="margin-bottom:12px;">${esc(errorMsg)}</div>
+                    <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zdp-retry-empty">↻ Retry Loading Files</button>
+                  </div>
                 ` : `
                   <div class="olb-card olb-card--soft" style="padding:20px;text-align:center;">
                     <strong style="display:block;margin-bottom:6px;font-size:13.5px;">No ${kind === 'video' ? 'videos' : 'files'} found in <code>${esc(displayScope)}</code></strong>
@@ -1405,6 +1453,8 @@
 
       wrap.querySelector('#ol-zdp-close')?.addEventListener('click', closeZeroDrivePicker);
       wrap.querySelector('#ol-zdp-cancel')?.addEventListener('click', closeZeroDrivePicker);
+      wrap.querySelector('#ol-zdp-retry')?.addEventListener('click', () => loadDrives().then(() => loadList(false)));
+      wrap.querySelector('#ol-zdp-retry-empty')?.addEventListener('click', () => loadDrives().then(() => loadList(false)));
       wrap.querySelector('#ol-zdp-drive-select')?.addEventListener('change', (e) => {
         activeDriveId = e.target.value || 'primary';
         if (activeDriveId !== primaryDriveId && currentPrefix === appFolder) {
@@ -1524,9 +1574,21 @@
     pairingBusy: false,
     savingConfig: false,
     savingKeyField: null,
+    savingVideoProvider: null,
     testingId: null, // 'auto' or provider id
     testingVideoProvider: null,
     videoProviderTests: {}, // { tokscript: { ok, latencyMs, message }, ... }
+    videoKeyDrafts: {}, // { tokscript: '', apify: '', composio: '' }
+    composioOAuth: {
+      active: false,
+      starting: false,
+      code: '',
+      authorizeUrl: '',
+      sessionToken: '',
+      expiresAt: '',
+      timer: null,
+      error: '',
+    },
     testingAside: false,
     asideTestResult: null,
     savingAside: false,
@@ -1535,8 +1597,24 @@
     editingCustomModelId: null,
     testResult: null,
     pollTimer: null,
+    lastFullPollAt: 0,
     keyDrafts: {}, // { anthropic: '', openai: '', ... }
   };
+
+  function stopComposioOAuthPoll(resetState) {
+    if (uiState.composioOAuth.timer) {
+      clearTimeout(uiState.composioOAuth.timer);
+      uiState.composioOAuth.timer = null;
+    }
+    if (resetState) {
+      uiState.composioOAuth.active = false;
+      uiState.composioOAuth.starting = false;
+      uiState.composioOAuth.code = '';
+      uiState.composioOAuth.authorizeUrl = '';
+      uiState.composioOAuth.sessionToken = '';
+      uiState.composioOAuth.expiresAt = '';
+    }
+  }
 
   function dedupeStrings(arr) {
     const out = [];
@@ -1674,43 +1752,75 @@
     return latestLiveModels;
   }
 
-  async function refreshAllStatus(opts) {
+  let _refreshAllInFlight = null;
+
+  async function refreshAiStatusOnly() {
     const wsId = getActiveWorkspaceId();
-    const scope = uiState.keyScope === 'workspace' ? 'workspace' : 'user';
-    const forceModels = Boolean(opts && opts.refreshModels);
     try {
-      const [st, cfg, liveModels, storage, zdSt, videoProviders, asideSt, mediaSet] = await Promise.all([
-        apiJson(`/api/ai/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
-        apiJson(`/api/ai/config?scope=${encodeURIComponent(scope)}&workspace=${encodeURIComponent(wsId)}`).catch(() => null),
-        fetchLiveModels(forceModels).catch(() => null),
-        apiJson(`/api/storage/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
-        apiJson(`/api/zerodrive/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
-        apiJson(`/api/video-providers?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
-        apiJson('/api/aside/status').catch(() => null),
-        apiJson('/api/media/settings').catch(() => null),
-      ]);
-      if (st) {
+      const st = await apiJson(`/api/ai/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null);
+      if (st && st.ok !== false) {
         serverReachable = true;
         latestAiStatus = st;
-        if (st.storage && !storage) latestStorageStatus = st.storage;
-      } else {
-        serverReachable = false;
+        if (st.storage && !latestStorageStatus) latestStorageStatus = st.storage;
+        updateSidebarBadge(st);
+        return st;
       }
-      if (cfg && cfg.ok !== false) latestAiConfig = cfg;
-      if (liveModels && liveModels.providers) latestLiveModels = liveModels;
-      if (storage && typeof storage === 'object') latestStorageStatus = storage;
-      if (zdSt && typeof zdSt === 'object') latestZeroDriveStatus = zdSt;
-      latestVideoProviders = videoProviders && videoProviders.ok ? videoProviders : null;
-      if (asideSt && asideSt.ok) latestAsideStatus = asideSt;
-      if (mediaSet && mediaSet.ok && mediaSet.settings) latestMediaSettings = mediaSet.settings;
-      if (latestAiStatus) updateSidebarBadge(latestAiStatus);
-      else syncChatEngineControls();
+      if (!st) serverReachable = false;
+      syncChatEngineControls();
       return latestAiStatus;
     } catch (_) {
       serverReachable = false;
       syncChatEngineControls();
-      return null;
+      return latestAiStatus;
     }
+  }
+
+  async function refreshAllStatus(opts) {
+    const forceModels = Boolean(opts && opts.refreshModels);
+    if (_refreshAllInFlight && !forceModels) return _refreshAllInFlight;
+    const wsId = getActiveWorkspaceId();
+    const scope = uiState.keyScope === 'workspace' ? 'workspace' : 'user';
+    const run = (async () => {
+      try {
+        const [st, cfg, liveModels, storage, zdSt, videoProviders, asideSt, mediaSet] = await Promise.all([
+          apiJson(`/api/ai/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+          apiJson(`/api/ai/config?scope=${encodeURIComponent(scope)}&workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+          fetchLiveModels(forceModels).catch(() => null),
+          apiJson(`/api/storage/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+          apiJson(`/api/zerodrive/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+          apiJson('/api/video-providers?workspace=aisimple').catch(() => null),
+          apiJson('/api/aside/status').catch(() => null),
+          apiJson('/api/media/settings').catch(() => null),
+        ]);
+        if (st && st.ok !== false) {
+          serverReachable = true;
+          latestAiStatus = st;
+          if (st.storage && !storage) latestStorageStatus = st.storage;
+        } else if (!st) {
+          serverReachable = false;
+        }
+        if (cfg && cfg.ok !== false) latestAiConfig = cfg;
+        if (liveModels && liveModels.providers) latestLiveModels = liveModels;
+        if (storage && typeof storage === 'object') latestStorageStatus = storage;
+        if (zdSt && typeof zdSt === 'object') latestZeroDriveStatus = zdSt;
+        if (videoProviders && videoProviders.ok) latestVideoProviders = videoProviders;
+        else if (!latestVideoProviders) latestVideoProviders = null;
+        if (asideSt && asideSt.ok) latestAsideStatus = asideSt;
+        if (mediaSet && mediaSet.ok && mediaSet.settings) latestMediaSettings = mediaSet.settings;
+        uiState.lastFullPollAt = Date.now();
+        if (latestAiStatus) updateSidebarBadge(latestAiStatus);
+        else syncChatEngineControls();
+        return latestAiStatus;
+      } catch (_) {
+        serverReachable = false;
+        syncChatEngineControls();
+        return null;
+      }
+    })();
+    _refreshAllInFlight = run.finally(() => {
+      if (_refreshAllInFlight === run) _refreshAllInFlight = null;
+    });
+    return _refreshAllInFlight;
   }
 
   // ───────────────────────── Chief of Staff Quick Pill & Engine Switcher ─────────────────────────
@@ -2540,50 +2650,96 @@
             <div>
               <div class="olb-row-start" style="margin-bottom:4px;">
                 <h4 class="olb-title" style="margin:0;">Video Extraction &amp; Integrations Credentials</h4>
-                <span class="olb-pill">UI-Managed Keys · Override Cloud Env</span>
+                <span class="olb-pill">Team Scope: aisimple</span>
+                <span class="olb-pill">UI-Managed · Overrides Cloud Env</span>
               </div>
-              <p class="olb-sub">Shared by the <code>aisimple</code> team. UI-saved keys are encrypted in Firestore and always override Vercel environment variables; clearing a saved key reveals any Cloud Env fallback.</p>
+              <p class="olb-sub">Shared by the <code>aisimple</code> team. Connect <strong>Composio</strong> with 1-click browser sign-in (zero manual API key copy-paste) or save encrypted keys in durable storage; UI-saved credentials always override Vercel environment variables.</p>
             </div>
           </div>
-          ${!latestVideoProviders ? '<p class="olb-muted">Available to approved aisimple workspace members.</p>' : `
+          ${!latestVideoProviders ? '<p class="olb-muted">Available to approved aisimple workspace members. Click <strong>Refresh Status</strong> if your session just loaded.</p>' : `
             <div class="olb-row-start" style="margin-bottom:12px;">
-              <span class="olb-pill ${latestVideoProviders.storage && latestVideoProviders.storage.durable ? 'olb-pill--ok' : 'olb-pill--warn'}">
-                ${esc(latestVideoProviders.storage && latestVideoProviders.storage.durable ? '✓ Encrypted Durable Storage Ready' : ((latestVideoProviders.storage && latestVideoProviders.storage.reason) || 'Storage unavailable'))}
+              <span class="olb-pill ${latestVideoProviders.storage && (latestVideoProviders.storage.durable || latestVideoProviders.storage.composioDurable) ? 'olb-pill--ok' : 'olb-pill--warn'}">
+                ${esc(latestVideoProviders.storage && latestVideoProviders.storage.durable
+                  ? '✓ Encrypted Durable Storage Ready'
+                  : (latestVideoProviders.storage && latestVideoProviders.storage.composioDurable
+                    ? '✓ Composio Encrypted Storage Ready (Set VIDEO_CREDENTIALS_ENCRYPTION_KEY for TokScript/Apify)'
+                    : ((latestVideoProviders.storage && latestVideoProviders.storage.reason) || 'Storage unavailable')))}
               </span>
             </div>
             ${[
               { id: 'tokscript', label: 'TokScript API Key', badge: 'Transcripts & Metadata', placeholder: 'ts_live_…' },
               { id: 'apify', label: 'Apify API Token', badge: 'Instagram / TikTok Scraper', placeholder: 'apify_api_…' },
-              { id: 'composio', label: 'Composio API Key', badge: 'OAuth Socials & Toolkits', placeholder: 'ak_…' },
+              { id: 'composio', label: 'Composio (OAuth Socials & Toolkits)', badge: '1-Click Browser Sign-In or API Key', placeholder: 'ak_…' },
             ].map((spec) => {
               const info = (latestVideoProviders.providers && latestVideoProviders.providers[spec.id]) || { configured: false, masked: '', source: 'none' };
               const testRes = uiState.videoProviderTests[spec.id] || null;
               const isTesting = uiState.testingVideoProvider === spec.id;
-              const srcPill = info.source === 'error'
-                ? `<span class="olb-pill olb-pill--err">${esc(info.error || 'Error')}</span>`
-                : info.source === 'saved'
-                  ? '<span class="olb-pill olb-pill--ok">UI Saved (Overrides Cloud Env)</span>'
-                  : info.source === 'env'
-                    ? '<span class="olb-pill olb-pill--warn">Cloud Env Fallback</span>'
-                    : '<span class="olb-pill">Not Set</span>';
-              const durableOk = Boolean(latestVideoProviders.storage && latestVideoProviders.storage.durable);
+              const isSaving = uiState.savingVideoProvider === spec.id;
+              const draftVal = uiState.videoKeyDrafts[spec.id] || '';
+              const isComposio = spec.id === 'composio';
+              const compOAuth = uiState.composioOAuth;
+              const srcPill = info.source === 'unavailable' || info.transientError
+                ? `<span class="olb-pill olb-pill--warn" title="${esc(info.error || 'Temporary storage quota limit')}">Storage Busy (Quota 429) — Saved Key Intact</span>`
+                : info.source === 'error'
+                  ? `<span class="olb-pill olb-pill--err">${esc(info.error || 'Error')}</span>`
+                  : info.source === 'saved'
+                    ? `<span class="olb-pill olb-pill--ok">${isComposio ? 'Connected · UI Saved' : 'UI Saved (Overrides Cloud Env)'}</span>`
+                    : info.source === 'env'
+                      ? '<span class="olb-pill olb-pill--warn">Cloud Env Fallback</span>'
+                      : '<span class="olb-pill">Not Set</span>';
+              const durableOk = isComposio
+                ? Boolean(latestVideoProviders.storage && (latestVideoProviders.storage.durable || latestVideoProviders.storage.composioDurable))
+                : Boolean(latestVideoProviders.storage && latestVideoProviders.storage.durable);
               return `
                 <div class="olb-provider-card" data-video-provider-card="${esc(spec.id)}">
                   <div class="olb-row" style="margin-bottom:8px;">
                     <div class="olb-row-start">
                       <strong style="font-size:13.5px;">${esc(spec.label)}</strong>
-                      <span class="olb-pill ${spec.id === 'composio' ? 'olb-pill--blue' : ''}">${esc(spec.badge)}</span>
+                      <span class="olb-pill ${isComposio ? 'olb-pill--blue' : ''}">${esc(spec.badge)}</span>
                       ${srcPill}
+                      ${info.accountEmail ? `<span class="olb-pill">${esc(info.accountEmail)}</span>` : ''}
                       ${info.masked ? `<span class="olb-pill cos-mono" style="font-size:11px;">${esc(info.masked)}</span>` : ''}
                     </div>
-                    <button type="button" class="cos-btn cos-btn--sm" data-video-action="test" data-video-provider="${esc(spec.id)}" ${isTesting || !info.configured ? 'disabled' : ''}>
-                      ${isTesting ? 'Testing…' : 'Test Connection'}
-                    </button>
+                    <div class="olb-row-start">
+                      ${isComposio ? `<button type="button" class="cos-btn cos-btn--sm" id="ol-open-composio-tab">Open Toolkits →</button>` : ''}
+                      <button type="button" class="cos-btn cos-btn--sm" data-video-action="test" data-video-provider="${esc(spec.id)}" ${isTesting || (!info.configured && !info.transientError) ? 'disabled' : ''}>
+                        ${isTesting ? 'Testing…' : 'Test Connection'}
+                      </button>
+                    </div>
                   </div>
+                  ${isComposio ? `
+                    <div class="olb-row-start" style="margin-bottom:8px;">
+                      <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-composio-oauth-btn" ${!durableOk || compOAuth.starting || compOAuth.active ? 'disabled' : ''}>
+                        ${compOAuth.starting ? 'Starting Composio Login…' : (compOAuth.active ? 'Waiting for Browser Approval…' : (info.configured ? '⚡ Reconnect Composio (Browser Sign-In)' : '⚡ Sign in with Composio (Browser)'))}
+                      </button>
+                      <span class="olb-muted">Approves Outlier Lab in your browser and saves an encrypted Project Key automatically — no copy-paste needed.</span>
+                    </div>
+                    ${compOAuth.active ? `
+                      <div class="olb-card olb-card--soft" style="padding:10px 12px;margin-bottom:8px;border-color:var(--gold,#ffc71d);">
+                        <div class="olb-row" style="gap:8px;">
+                          <div class="olb-row-start">
+                            <span class="olb-pill olb-pill--gold">Waiting for Approval</span>
+                            ${compOAuth.code ? `<span class="olb-pill cos-mono">Verify code: ${esc(compOAuth.code)}</span>` : ''}
+                            ${compOAuth.authorizeUrl ? `<a class="cos-btn cos-btn--sm" href="${esc(compOAuth.authorizeUrl)}" target="_blank" rel="noopener noreferrer">Open Approval Window ↗</a>` : ''}
+                          </div>
+                          <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-composio-oauth-cancel">Cancel</button>
+                        </div>
+                      </div>
+                    ` : ''}
+                    ${compOAuth.error ? `
+                      <div class="olb-row-start" style="margin-bottom:8px;">
+                        <span class="olb-pill olb-pill--err">Sign-in Notice</span>
+                        <span class="olb-muted">${esc(compOAuth.error)}</span>
+                      </div>
+                    ` : ''}
+                  ` : ''}
+                  ${info.source === 'unavailable' && info.error ? `
+                    <div class="olb-muted" style="margin-bottom:8px;color:var(--amber,#b45309);">${esc(info.error)}</div>
+                  ` : ''}
                   <div class="olb-row-start">
-                    <input type="password" autocomplete="off" spellcheck="false" class="olb-input" data-video-key="${esc(spec.id)}" placeholder="${info.configured ? `Replace ${spec.label} (${info.masked || 'saved'})` : `Enter ${spec.label} (${spec.placeholder})`}" style="flex:1;min-width:210px;" ${durableOk ? '' : 'disabled'}>
-                    <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-video-action="save" data-video-provider="${esc(spec.id)}" ${durableOk ? '' : 'disabled'}>${info.source === 'saved' ? 'Update Key' : 'Save Key'}</button>
-                    <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-video-action="clear" data-video-provider="${esc(spec.id)}" ${durableOk && (info.source === 'saved' || info.source === 'error') ? '' : 'disabled'}>Clear Saved</button>
+                    <input type="password" autocomplete="off" spellcheck="false" class="olb-input" data-video-key="${esc(spec.id)}" value="${esc(draftVal)}" placeholder="${isComposio ? (info.configured ? `Or paste new Composio API Key manually (${info.masked || 'saved'})` : `Or paste Composio API Key manually (${spec.placeholder})`) : (info.configured ? `Replace ${spec.label} (${info.masked || 'saved'})` : `Enter ${spec.label} (${spec.placeholder})`)}" style="flex:1;min-width:210px;" ${durableOk && !isSaving ? '' : 'disabled'}>
+                    <button type="button" class="cos-btn ${isComposio ? '' : 'cos-btn--primary '}cos-btn--sm" data-video-action="save" data-video-provider="${esc(spec.id)}" ${durableOk && !isSaving ? '' : 'disabled'}>${isSaving ? 'Saving…' : (info.source === 'saved' ? 'Update Key' : 'Save Key')}</button>
+                    <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-video-action="clear" data-video-provider="${esc(spec.id)}" ${durableOk && !isSaving && (info.source === 'saved' || info.source === 'error') ? '' : 'disabled'}>Clear Saved</button>
                   </div>
                   ${testRes ? `
                     <div class="olb-row-start" style="margin-top:8px;">
@@ -2663,6 +2819,124 @@
 
     // ───────────────────────── Event Wiring ─────────────────────────
 
+    panelEl.querySelector('#ol-open-composio-tab')?.addEventListener('click', () => {
+      const compTabBtn = document.querySelector('.cos-tabs [data-stab="composio"]');
+      if (compTabBtn) {
+        compTabBtn.click();
+      } else if (window.OL && typeof window.OL.navigate === 'function') {
+        window.OL.navigate('settings', { tab: 'composio' });
+      }
+    });
+
+    const scheduleComposioOAuthPoll = (delayMs) => {
+      if (uiState.composioOAuth.timer) clearTimeout(uiState.composioOAuth.timer);
+      uiState.composioOAuth.timer = setTimeout(async () => {
+        if (!uiState.composioOAuth.active || !uiState.composioOAuth.sessionToken) return;
+        const activePanel = document.getElementById('ol-ai-bridge-panel');
+        if (!activePanel || activePanel.hidden) {
+          stopComposioOAuthPoll(true);
+          return;
+        }
+        try {
+          const res = await apiJson('/api/composio/oauth/poll', {
+            sessionToken: uiState.composioOAuth.sessionToken,
+          });
+          if (!uiState.composioOAuth.active) return;
+          if (res && res.status === 'linked' && res.ok) {
+            stopComposioOAuthPoll(true);
+            uiState.composioOAuth.error = '';
+            delete uiState.videoProviderTests.composio;
+            await refreshAllStatus();
+            window.dispatchEvent(new CustomEvent('ol:composio-updated'));
+            toast(extractMsg(res.message, 'Composio connected!'), 'success');
+            if (document.body.contains(activePanel) && !activePanel.hidden) {
+              renderBridgePanel(activePanel, latestAiStatus);
+            }
+            return;
+          }
+          if (res && res.status === 'pending') {
+            scheduleComposioOAuthPoll(Math.max(2500, Number(res.retryAfterMs) || 2500));
+            return;
+          }
+          // Terminal state: expired / forbidden / consumed / invalid / storage_error
+          const status = (res && res.status) || 'error';
+          stopComposioOAuthPoll(true);
+          if (status === 'consumed') {
+            await refreshAllStatus();
+            window.dispatchEvent(new CustomEvent('ol:composio-updated'));
+            toast('Composio sign-in completed — refreshed status.', 'success');
+          } else {
+            const msg = extractMsg(res && (res.message || res.error), 'Composio sign-in did not complete.');
+            uiState.composioOAuth.error = msg;
+            toast(msg, 'error');
+          }
+          if (document.body.contains(activePanel) && !activePanel.hidden) {
+            renderBridgePanel(activePanel, latestAiStatus);
+          }
+        } catch (err) {
+          if (!uiState.composioOAuth.active) return;
+          const msg = extractMsg(err, 'Composio sign-in check failed');
+          stopComposioOAuthPoll(true);
+          uiState.composioOAuth.error = msg;
+          toast(msg, 'error');
+          if (document.body.contains(activePanel) && !activePanel.hidden) {
+            renderBridgePanel(activePanel, latestAiStatus);
+          }
+        }
+      }, delayMs);
+    };
+
+    panelEl.querySelector('#ol-composio-oauth-btn')?.addEventListener('click', async () => {
+      if (uiState.composioOAuth.starting || uiState.composioOAuth.active) return;
+      uiState.composioOAuth.starting = true;
+      uiState.composioOAuth.error = '';
+      renderBridgePanel(panelEl, latestAiStatus);
+      try {
+        const res = await apiJson('/api/composio/oauth/start', {});
+        if (!res || !res.ok || !res.authorizeUrl || !res.sessionToken) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not start Composio browser sign-in.'));
+        }
+        uiState.composioOAuth.starting = false;
+        uiState.composioOAuth.active = true;
+        uiState.composioOAuth.code = res.code || '';
+        uiState.composioOAuth.authorizeUrl = res.authorizeUrl;
+        uiState.composioOAuth.sessionToken = res.sessionToken;
+        uiState.composioOAuth.expiresAt = res.expiresAt || '';
+        window.open(res.authorizeUrl, '_blank', 'noopener,noreferrer');
+        toast(res.code ? `Approve Composio in your browser (code: ${res.code})` : 'Approve Composio sign-in in the new browser window', 'info');
+        renderBridgePanel(panelEl, latestAiStatus);
+        scheduleComposioOAuthPoll(2500);
+      } catch (err) {
+        stopComposioOAuthPoll(true);
+        const msg = extractMsg(err, 'Composio browser sign-in failed');
+        uiState.composioOAuth.error = msg;
+        toast(msg, 'error');
+        renderBridgePanel(panelEl, latestAiStatus);
+      }
+    });
+
+    panelEl.querySelector('#ol-composio-oauth-cancel')?.addEventListener('click', () => {
+      stopComposioOAuthPoll(true);
+      uiState.composioOAuth.error = '';
+      renderBridgePanel(panelEl, latestAiStatus);
+      toast('Cancelled Composio browser sign-in', 'info');
+    });
+
+    panelEl.querySelectorAll('[data-video-key]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const prov = inp.getAttribute('data-video-key');
+        if (prov) uiState.videoKeyDrafts[prov] = inp.value;
+      });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const prov = inp.getAttribute('data-video-key');
+          const saveBtn = panelEl.querySelector(`[data-video-action="save"][data-video-provider="${CSS.escape(prov)}"]`);
+          if (saveBtn && !saveBtn.disabled) saveBtn.click();
+        }
+      });
+    });
+
     panelEl.querySelectorAll('[data-video-action]').forEach(btn => {
       btn.addEventListener('click', async () => {
         const provider = btn.dataset.videoProvider;
@@ -2672,7 +2946,7 @@
           renderBridgePanel(panelEl, latestAiStatus);
           try {
             const result = await apiJson('/api/video-providers', {
-              workspaceId: getActiveWorkspaceId(),
+              workspaceId: 'aisimple',
               provider,
               action: 'test',
             });
@@ -2694,25 +2968,30 @@
           return;
         }
         const input = panelEl.querySelector('[data-video-key="' + provider + '"]');
-        const value = input ? input.value.trim() : '';
+        const value = (input ? input.value : uiState.videoKeyDrafts[provider] || '').trim();
         if (action === 'save' && !value) { toast('Enter a credential first.', 'error'); return; }
-        btn.disabled = true;
+        uiState.savingVideoProvider = provider;
+        renderBridgePanel(panelEl, latestAiStatus);
         try {
           const result = await apiJson('/api/video-providers', {
-            workspaceId: getActiveWorkspaceId(),
+            workspaceId: 'aisimple',
             provider,
             action,
             ...(action === 'save' ? { value } : {}),
           });
-          if (!result.ok) throw new Error(extractMsg(result.message || result.error, 'Could not update credential.'));
-          if (input) input.value = '';
+          if (!result || !result.ok) throw new Error(extractMsg(result && (result.message || result.error), 'Could not update credential.'));
+          uiState.videoKeyDrafts[provider] = '';
           delete uiState.videoProviderTests[provider];
           await refreshAllStatus();
-          renderBridgePanel(panelEl, latestAiStatus);
+          if (provider === 'composio') {
+            window.dispatchEvent(new CustomEvent('ol:composio-updated'));
+          }
           toast(action === 'save' ? `${provider.toUpperCase()} key saved (overrides cloud env).` : `${provider.toUpperCase()} saved override cleared.`, 'success');
         } catch (err) {
-          btn.disabled = false;
           toast(extractMsg(err, 'Could not update credential.'), 'error');
+        } finally {
+          uiState.savingVideoProvider = null;
+          renderBridgePanel(panelEl, latestAiStatus);
         }
       });
     });
@@ -2743,8 +3022,6 @@
       }
     });
 
-
-
     const saveConfigPatch = async (patch, successMsg) => {
       uiState.savingConfig = true;
       renderBridgePanel(panelEl, latestAiStatus);
@@ -2755,20 +3032,21 @@
           workspaceId: wsId,
           ...patch,
         });
-        if (res && res.ok !== false) {
-          latestAiConfig = {
-            ...(latestAiConfig || {}),
-            ...res,
-            ok: true,
-            routing: res.routing || (latestAiConfig && latestAiConfig.routing),
-            keys: res.keys || (latestAiConfig && latestAiConfig.keys),
-            persistence: res.persistence || (latestAiConfig && latestAiConfig.persistence),
-            keyStorage: res.keyStorage || (latestAiConfig && latestAiConfig.keyStorage),
-          };
-          if (res.status) {
-            latestAiStatus = res.status;
-            updateSidebarBadge(res.status);
-          }
+        if (!res || res.ok === false) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not save AI configuration'));
+        }
+        latestAiConfig = {
+          ...(latestAiConfig || {}),
+          ...res,
+          ok: true,
+          routing: res.routing || (latestAiConfig && latestAiConfig.routing),
+          keys: res.keys || (latestAiConfig && latestAiConfig.keys),
+          persistence: res.persistence || (latestAiConfig && latestAiConfig.persistence),
+          keyStorage: res.keyStorage || (latestAiConfig && latestAiConfig.keyStorage),
+        };
+        if (res.status) {
+          latestAiStatus = res.status;
+          updateSidebarBadge(res.status);
         }
         await refreshAllStatus();
         toast(successMsg || 'AI engine configuration saved', 'success');
@@ -2811,12 +3089,13 @@
       uiState.savingAside = true;
       try {
         const res = await apiJson('/api/aside/settings', patch);
-        if (res && res.ok) {
-          if (res.status) latestAsideStatus = res.status;
-          else if (latestAsideStatus) latestAsideStatus.settings = { ...(latestAsideStatus.settings || {}), ...(res.settings || patch) };
-          await refreshAllStatus();
-          toast(msg || 'Aside Browser settings saved', 'success');
+        if (!res || res.ok === false) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not save Aside settings'));
         }
+        if (res.status) latestAsideStatus = res.status;
+        else if (latestAsideStatus) latestAsideStatus.settings = { ...(latestAsideStatus.settings || {}), ...(res.settings || patch) };
+        await refreshAllStatus();
+        toast(msg || 'Aside Browser settings saved', 'success');
       } catch (err) {
         toast(`Aside save failed: ${extractMsg(err)}`, 'error');
       } finally {
@@ -2867,10 +3146,11 @@
       uiState.savingMediaSettings = true;
       try {
         const res = await apiJson('/api/media/settings', patch);
-        if (res && res.ok && res.settings) {
-          latestMediaSettings = res.settings;
-          toast(msg || 'Media capture settings saved', 'success');
+        if (!res || res.ok === false || !res.settings) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not save media capture settings'));
         }
+        latestMediaSettings = res.settings;
+        toast(msg || 'Media capture settings saved', 'success');
       } catch (err) {
         toast(`Media settings save failed: ${extractMsg(err)}`, 'error');
       } finally {
@@ -2939,7 +3219,8 @@
 
     panelEl.querySelector('#ol-zd-sync-btn')?.addEventListener('click', async () => {
       try {
-        await syncZeroDrive(getActiveWorkspaceId());
+        const syncRes = await syncZeroDrive(getActiveWorkspaceId());
+        if (syncRes && syncRes.ok === false) throw new Error(extractMsg(syncRes, 'ZeroDrive sync failed'));
         const refreshed = await refreshAllStatus();
         renderBridgePanel(panelEl, refreshed);
         toast(`Synced ZeroDrive (${zdRootFolder})`, 'success');
@@ -2950,7 +3231,8 @@
 
     panelEl.querySelector('#ol-zd-disconnect-btn')?.addEventListener('click', async () => {
       try {
-        await disconnectZeroDrive(getActiveWorkspaceId());
+        const dcRes = await disconnectZeroDrive(getActiveWorkspaceId());
+        if (dcRes && dcRes.ok === false) throw new Error(extractMsg(dcRes, 'Disconnect failed'));
         const refreshed = await refreshAllStatus();
         renderBridgePanel(panelEl, refreshed);
         toast('ZeroDrive disconnected for this workspace', 'info');
@@ -2969,7 +3251,8 @@
         onSelect: async (ref, item) => {
           try {
             const title = (item && item.name ? item.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ') : 'ZeroDrive Video');
-            await apiJson('/api/zerodrive/import-video', { ...ref, workspaceId: wsId, title });
+            const imp = await apiJson('/api/zerodrive/import-video', { ...ref, workspaceId: wsId, title });
+            if (!imp || imp.ok === false) throw new Error(extractMsg(imp, 'Import failed'));
             toast(`Imported "${title}" from ZeroDrive (zero re-upload)`, 'success');
             if (window.OL && typeof window.OL.navigate === 'function') window.OL.navigate('analyzer');
           } catch (err) {
@@ -2994,6 +3277,9 @@
           deviceLabel: uiState.deviceLabel.trim() || undefined,
           workspaceId: getActiveWorkspaceId(),
         });
+        if (!res || res.ok === false || !res.code) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not generate pairing code'));
+        }
         uiState.pairing = {
           code: res.code,
           expiresAt: res.expiresAt || (Date.now() + 10 * 60 * 1000),
@@ -3219,21 +3505,22 @@
             workspaceId: getActiveWorkspaceId(),
             apiKeys: { [kf]: rawKey },
           });
+          if (!res || res.ok === false) {
+            throw new Error(extractMsg(res && (res.message || res.error), 'Could not save API key'));
+          }
           uiState.keyDrafts[kf] = '';
-          if (res && res.ok !== false) {
-            latestAiConfig = {
-              ...(latestAiConfig || {}),
-              ...res,
-              ok: true,
-              routing: res.routing || (latestAiConfig && latestAiConfig.routing),
-              keys: res.keys || (latestAiConfig && latestAiConfig.keys),
-              persistence: res.persistence || (latestAiConfig && latestAiConfig.persistence),
-              keyStorage: res.keyStorage || (latestAiConfig && latestAiConfig.keyStorage),
-            };
-            if (res.status) {
-              latestAiStatus = res.status;
-              updateSidebarBadge(res.status);
-            }
+          latestAiConfig = {
+            ...(latestAiConfig || {}),
+            ...res,
+            ok: true,
+            routing: res.routing || (latestAiConfig && latestAiConfig.routing),
+            keys: res.keys || (latestAiConfig && latestAiConfig.keys),
+            persistence: res.persistence || (latestAiConfig && latestAiConfig.persistence),
+            keyStorage: res.keyStorage || (latestAiConfig && latestAiConfig.keyStorage),
+          };
+          if (res.status) {
+            latestAiStatus = res.status;
+            updateSidebarBadge(res.status);
           }
           await refreshAllStatus();
           toast(`${kf.toUpperCase()} ${activeScope === 'workspace' ? 'workspace' : 'personal'} API key saved securely`, 'success');
@@ -3256,11 +3543,14 @@
         uiState.savingKeyField = kf;
         renderBridgePanel(panelEl, latestAiStatus);
         try {
-          await apiJson('/api/ai/config', {
+          const res = await apiJson('/api/ai/config', {
             scope: activeScope,
             workspaceId: getActiveWorkspaceId(),
             clearKeys: [kf],
           });
+          if (!res || res.ok === false) {
+            throw new Error(extractMsg(res && (res.message || res.error), 'Could not clear saved key'));
+          }
           uiState.keyDrafts[kf] = '';
           await refreshAllStatus();
           toast(`${kf.toUpperCase()} ${activeScope === 'workspace' ? 'workspace' : 'personal'} saved key cleared`, 'info');
@@ -3284,7 +3574,10 @@
       btn.addEventListener('click', async () => {
         const bridgeId = btn.getAttribute('data-disconnect-bridge');
         try {
-          await apiJson(`/api/bridge/devices/${encodeURIComponent(bridgeId)}`, undefined, 'DELETE');
+          const res = await apiJson(`/api/bridge/devices/${encodeURIComponent(bridgeId)}`, undefined, 'DELETE');
+          if (res && res.ok === false) {
+            throw new Error(extractMsg(res && (res.message || res.error), 'Could not disconnect bridge'));
+          }
           const refreshed = await refreshAllStatus();
           renderBridgePanel(panelEl, refreshed);
           toast('Local bridge disconnected', 'info');
@@ -3304,6 +3597,7 @@
         clearInterval(uiState.pollTimer);
         uiState.pollTimer = null;
       }
+      stopComposioOAuthPoll(true);
       return;
     }
 
@@ -3331,6 +3625,7 @@
 
     const showBridgePanel = async () => {
       uiState.activeInSettings = true;
+      tabsBar.removeAttribute('data-explicit-tab');
       tabsBar.querySelectorAll('.cos-tab').forEach((t) => t.classList.remove('is-active'));
       bridgeTabBtn.classList.add('is-active');
       let sibling = panel.nextElementSibling;
@@ -3352,12 +3647,18 @@
             uiState.pollTimer = null;
             return;
           }
-          const updated = await refreshAllStatus();
+          if (document.hidden) return;
+          const pairingActive = Boolean(uiState.pairing && Number(uiState.pairing.expiresAt || 0) > Date.now());
+          const dueForFullPoll = Date.now() - (uiState.lastFullPollAt || 0) >= 45_000;
+          if (!pairingActive && !dueForFullPoll) return;
+          const updated = pairingActive ? await refreshAiStatusOnly() : await refreshAllStatus();
           if (
             updated &&
             !uiState.testingId &&
+            !uiState.testingVideoProvider &&
             !uiState.savingConfig &&
             !uiState.savingKeyField &&
+            !uiState.savingVideoProvider &&
             !uiState.editingCustomModelId &&
             !isUserInteractingInPanel()
           ) {
@@ -3369,6 +3670,7 @@
 
     const hideBridgePanel = () => {
       uiState.activeInSettings = false;
+      stopComposioOAuthPoll(true);
       bridgeTabBtn.classList.remove('is-active');
       panel.hidden = true;
       let sibling = panel.nextElementSibling;
@@ -3389,7 +3691,11 @@
       });
     });
 
-    if (uiState.activeInSettings || !window.__OL_SETTINGS_OPENED_ONCE__) {
+    const explicitTab = tabsBar.getAttribute('data-explicit-tab') || '';
+    if (explicitTab && explicitTab !== 'ai-bridge') {
+      uiState.activeInSettings = false;
+      window.__OL_SETTINGS_OPENED_ONCE__ = true;
+    } else if (uiState.activeInSettings || !window.__OL_SETTINGS_OPENED_ONCE__) {
       window.__OL_SETTINGS_OPENED_ONCE__ = true;
       showBridgePanel();
     }
@@ -3447,14 +3753,33 @@
 
     if (window.OL && typeof window.OL.on === 'function') {
       window.OL.on('workspace:change', () => {
-        refreshAllStatus().then((st) => {
-          const panel = document.getElementById('ol-ai-bridge-panel');
-          if (panel && !panel.hidden) renderBridgePanel(panel, st);
-        });
+        const panel = document.getElementById('ol-ai-bridge-panel');
+        if (panel && !panel.hidden) {
+          refreshAllStatus().then((st) => {
+            if (document.body.contains(panel) && !panel.hidden) renderBridgePanel(panel, st);
+          });
+        } else {
+          refreshAiStatusOnly();
+        }
       });
     }
 
-    refreshAllStatus();
+    window.addEventListener('ol:composio-updated', () => {
+      const panel = document.getElementById('ol-ai-bridge-panel');
+      if (panel && !panel.hidden) {
+        refreshAllStatus().then((st) => {
+          if (document.body.contains(panel) && !panel.hidden) renderBridgePanel(panel, st);
+        });
+      }
+    });
+
+    // Only fetch lightweight AI status on initial page boot outside Settings (avoids Firestore read burst)
+    const panel = document.getElementById('ol-ai-bridge-panel');
+    if (panel && !panel.hidden) {
+      refreshAllStatus().then((st) => renderBridgePanel(panel, st));
+    } else {
+      refreshAiStatusOnly();
+    }
   }
 
   if (document.readyState === 'loading') {

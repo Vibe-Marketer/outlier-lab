@@ -42,6 +42,18 @@ import {
 } from './ai-router.js';
 import {
   IS_VERCEL,
+  FirestoreError,
+  clearComposioKeyDurable,
+  composioKeyStorageStatus,
+  decryptComposioSettingsKey,
+  decryptSecret,
+  encryptSecret,
+  isFirestoreQuotaError,
+  loadComposioSettingsDoc,
+  maskSecret,
+  resolveComposioStoredCredential,
+  saveComposioKeyDurable,
+  saveComposioSettingsPatch,
   videoProviderInfo, videoKeyStorageStatus, updateVideoProvider,
   consumeOpenRouterOAuthState,
   createR2PresignedPut,
@@ -634,11 +646,22 @@ app.delete('/api/bridge/devices/:id', async (req, res) => {
 
 // Fixed single-team scope: no client-selected workspace membership or Firebase
 // identity is accepted for these credentials. Verify Clerk again at the API.
-async function videoTeamAccess(req, { requireExplicitScope = false } = {}) {
-  const scopes = [req.body?.workspaceId, req.body?.workspace, req.query?.workspaceId, req.query?.workspace];
-  if (scopes.some(scope => scope != null && scope !== '' && scope !== 'aisimple') ||
-      (requireExplicitScope && !scopes.some(scope => scope === 'aisimple'))) {
-    return { ok: false, status: 403, message: 'Video credentials are available only to the aisimple team.' };
+function buildNormalizedRequestHeaders(rawHeaders) {
+  const out = {};
+  for (const [k, v] of Object.entries(rawHeaders || {})) {
+    if (!k || k.startsWith(':') || v === undefined) continue;
+    out[k] = Array.isArray(v) ? v.join(', ') : String(v);
+  }
+  return out;
+}
+
+async function videoTeamAccess(req, { requireExplicitScope = false, ignoreWorkspaceScope = false } = {}) {
+  if (!ignoreWorkspaceScope) {
+    const scopes = [req.body?.workspaceId, req.body?.workspace, req.query?.workspaceId, req.query?.workspace];
+    if (scopes.some(scope => scope != null && scope !== '' && scope !== 'aisimple') ||
+        (requireExplicitScope && !scopes.some(scope => scope === 'aisimple'))) {
+      return { ok: false, status: 403, message: 'Video credentials are available only to the aisimple team.' };
+    }
   }
   if (req.method !== 'GET') {
     const origin = req.headers.origin;
@@ -652,7 +675,10 @@ async function videoTeamAccess(req, { requireExplicitScope = false } = {}) {
   if (!IS_VERCEL && !clerk && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) return { ok: true };
   if (!clerk) return { ok: false, status: 401, message: 'Sign-in required.' };
   try {
-    const request = new Request(CANONICAL_ORIGIN + (req.originalUrl || req.url), { method: req.method, headers: req.headers });
+    const request = new Request(CANONICAL_ORIGIN + (req.originalUrl || req.url), {
+      method: req.method,
+      headers: buildNormalizedRequestHeaders(req.headers),
+    });
     if (await isApprovedVideoTeamRequest(clerk, request)) return { ok: true };
   } catch {}
   return { ok: false, status: 403, message: 'Not authorized for the aisimple team.' };
@@ -665,9 +691,9 @@ export async function videoCredentialOptions(req) {
   const access = await videoTeamAccess(req, { requireExplicitScope: true });
   return { useTeamCredentials: access.ok, disableProviderCredentials: !access.ok };
 }
-async function authorizeVideoTeam(req, res) {
+async function authorizeVideoTeam(req, res, opts = {}) {
   res.set('Cache-Control', 'private, no-store');
-  const access = await videoTeamAccess(req);
+  const access = await videoTeamAccess(req, opts);
   if (!access.ok) res.status(access.status).json({ ok: false, message: access.message });
   return access.ok;
 }
@@ -721,8 +747,9 @@ async function testVideoProviderConnection(provider, key) {
       return { ok: true, latencyMs, message: 'TokScript MCP connection verified.' };
     }
     if (provider === 'composio') {
+      const authHeader = String(key).startsWith('uak_') ? { 'x-user-api-key': key } : { 'x-api-key': key };
       const r = await fetch('https://backend.composio.dev/api/v3/toolkits?limit=1', {
-        headers: { 'x-api-key': key, Accept: 'application/json' },
+        headers: { ...authHeader, Accept: 'application/json' },
         signal: ac.signal,
       });
       const latencyMs = Date.now() - t0;
@@ -742,10 +769,32 @@ async function testVideoProviderConnection(provider, key) {
 app.get('/api/video-providers', async (req, res) => {
   if (!await authorizeVideoTeam(req, res)) return;
   const entries = await Promise.all(VIDEO_PROVIDER_IDS.map(async id => {
-    try { const { key, ...info } = await videoProviderInfo(id); return [id, info]; }
-    catch { return [id, { configured: false, masked: '', source: 'error', error: 'Credential unavailable. Restore the encryption key, or replace or clear the saved credential.' }]; }
+    try {
+      const { key, ...info } = await videoProviderInfo(id);
+      if (id === 'composio' && info.source !== 'saved') {
+        const compDoc = await loadComposioSettingsDoc().catch(() => ({}));
+        const fbKey = decryptComposioSettingsKey(compDoc);
+        if (fbKey) {
+          return [id, { configured: true, masked: '••••••••', source: 'saved', ...(compDoc.accountEmail ? { accountEmail: compDoc.accountEmail } : {}) }];
+        }
+      }
+      if (id === 'composio' && info.configured) {
+        const compDoc = await loadComposioSettingsDoc().catch(() => ({}));
+        if (compDoc.accountEmail) return [id, { ...info, accountEmail: compDoc.accountEmail }];
+      }
+      return [id, info];
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        return [id, { configured: false, masked: '', source: 'unavailable', transientError: true, error: 'Firestore quota temporarily reached (HTTP 429). Your saved credential is intact — wait a moment and refresh.' }];
+      }
+      if (err instanceof FirestoreError) {
+        return [id, { configured: false, masked: '', source: 'unavailable', transientError: true, error: 'Temporary cloud storage error while reading credential. Retry in a moment.' }];
+      }
+      return [id, { configured: false, masked: '', source: 'error', error: 'Credential unavailable. Restore the encryption key, or replace or clear the saved credential.' }];
+    }
   }));
-  res.json({ ok: true, scope: 'aisimple', storage: videoKeyStorageStatus(), providers: Object.fromEntries(entries) });
+  const storage = { ...videoKeyStorageStatus(), composioDurable: composioKeyStorageStatus().durable };
+  res.json({ ok: true, scope: 'aisimple', storage, providers: Object.fromEntries(entries) });
 });
 app.post('/api/video-providers', async (req, res) => {
   if (!await authorizeVideoTeam(req, res)) return;
@@ -759,19 +808,62 @@ app.post('/api/video-providers', async (req, res) => {
   }
   if (action === 'test') {
     try {
-      const resolved = await videoProviderInfo(provider);
+      let resolved;
+      if (provider === 'composio') {
+        resolved = await resolveComposioStoredCredential({ allowVideoStore: true });
+        if (!resolved.key && resolved.storageError) {
+          return res.status(resolved.isQuotaExceeded ? 429 : 503).json({ ok: false, provider, source: 'unavailable', transientError: true, message: resolved.storageError });
+        }
+      } else {
+        resolved = await videoProviderInfo(provider);
+      }
       if (!resolved.key) {
         return res.status(400).json({ ok: false, provider, source: resolved.source, latencyMs: 0, message: `No ${provider} API key configured yet.` });
       }
       const result = await testVideoProviderConnection(provider, resolved.key);
       return res.status(result.ok ? 200 : 502).json({ ...result, provider, source: resolved.source });
-    } catch {
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        return res.status(429).json({ ok: false, provider, transientError: true, message: 'Firestore quota temporarily reached (HTTP 429). Wait a moment and retry.' });
+      }
       return res.status(503).json({ ok: false, provider, message: 'Video credential storage is unavailable.' });
+    }
+  }
+  if (provider === 'composio') {
+    const compStore = composioKeyStorageStatus();
+    if (!compStore.durable) return res.status(503).json({ ok: false, message: compStore.reason });
+    try {
+      if (action === 'save') {
+        await saveComposioKeyDurable(value, { preferVideoStore: true });
+        return res.json({ ok: true, provider, info: { configured: true, masked: '••••••••', source: 'saved' } });
+      }
+      const cleared = await clearComposioKeyDurable();
+      return res.json({
+        ok: true,
+        provider,
+        info: { configured: cleared.configured, masked: cleared.configured ? '••••••••' : '', source: cleared.source },
+      });
+    } catch (err) {
+      const status = isFirestoreQuotaError(err) ? 429 : 503;
+      return res.status(status).json({
+        ok: false,
+        message: isFirestoreQuotaError(err)
+          ? 'Firestore quota temporarily reached (HTTP 429). Wait a moment and try saving again.'
+          : 'Composio credential storage is unavailable.',
+      });
     }
   }
   if (!videoKeyStorageStatus().durable) return res.status(503).json({ ok: false, message: videoKeyStorageStatus().reason });
   try { const info = await updateVideoProvider(provider, action, value); res.json({ ok: true, provider, info }); }
-  catch { res.status(503).json({ ok: false, message: 'Video credential storage is unavailable.' }); }
+  catch (err) {
+    const status = isFirestoreQuotaError(err) ? 429 : 503;
+    res.status(status).json({
+      ok: false,
+      message: isFirestoreQuotaError(err)
+        ? 'Firestore quota temporarily reached (HTTP 429). Wait a moment and retry.'
+        : 'Video credential storage is unavailable.',
+    });
+  }
 });
 
 // ───────────────────────── Cloud Aside Browser, Media Settings, Niche Benchmarks & Self-Calibrating Coach Routes ─────────────────────────
@@ -3383,22 +3475,48 @@ app.post('/api/storage/presign', async (req, res) => {
 // ───────────────────────── Core Studio State & Brain Routes ─────────────────────────
 
 app.get('/api/state', async (req, res) => {
-  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
-  const cfg = await getAiConfig(config.aiRouting, ctx);
-  const token = getEnvValue('APIFY_TOKEN');
-  res.set('Cache-Control', 'no-store');
-  res.json({
-    tokenSet: Boolean(token && token.startsWith('apify_api_')),
-    tokenPrefix: token ? 'configured' : '',
-    creators: config.creators || [],
-    scopes: config.scopes || [],
-    workspaces: config.workspaces || [],
-    singleVideos: config.singleVideos || [],
-    research: config.research || {},
-    refresh: config.refresh || {},
-    aiRouting: cfg.routing,
-    jobs: [],
-  });
+  try {
+    const [config, ctx] = await Promise.all([
+      loadConfig().catch(() => ({ creators: [], scopes: [], workspaces: [], singleVideos: [] })),
+      resolveAiRequestContext(req).catch(() => ({ caller: null, workspaceId: 'aisimple', isWorkspaceMember: false, isWorkspaceOwner: false })),
+    ]);
+    let routing = normalizeRoutingConfig(config?.aiRouting);
+    let storageWarning = '';
+    try {
+      const cfg = await getAiConfig(config?.aiRouting, ctx);
+      if (cfg?.routing) routing = cfg.routing;
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        storageWarning = 'Firestore quota temporarily reached (HTTP 429); using cached/default routing.';
+      }
+    }
+    const token = getEnvValue('APIFY_TOKEN');
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      tokenSet: Boolean(token && token.startsWith('apify_api_')),
+      tokenPrefix: token ? 'configured' : '',
+      creators: config?.creators || [],
+      scopes: config?.scopes || [],
+      workspaces: config?.workspaces || [],
+      singleVideos: config?.singleVideos || [],
+      research: config?.research || {},
+      refresh: config?.refresh || {},
+      aiRouting: routing,
+      jobs: [],
+      ...(storageWarning ? { warning: storageWarning } : {}),
+    });
+  } catch (err) {
+    res.status(503).json({
+      ok: false,
+      message: String(err?.message || 'Failed loading workspace state.'),
+      creators: [],
+      scopes: [],
+      workspaces: [],
+      singleVideos: [],
+      jobs: [],
+    });
+  }
 });
 
 app.get('/api/brain', async (req, res) => {
@@ -5499,71 +5617,389 @@ app.delete('/api/team/access/:email', async (req, res) => {
   }
 });
 
-// ───────────────────────── Composio v3 Cloud Client Routes ─────────────────────────
+// ───────────────────────── Composio v3 Cloud Client & 1-Click PKCE Browser Login Routes ─────────────────────────
+
+const COMPOSIO_BACKEND_BASE = 'https://backend.composio.dev';
+const COMPOSIO_DASHBOARD_BASE = 'https://dashboard.composio.dev';
 
 async function resolveComposioCredentials(req, explicitApiKey = '', explicitUserId = '') {
   let apiKey = String(explicitApiKey || '').trim();
   let source = apiKey ? 'request' : 'none';
+  let storageError = '';
+  let isQuotaExceeded = false;
+  let settingsDoc = {};
+
   if (!apiKey) {
-    try {
-      const access = await videoTeamAccess(req).catch(() => ({ ok: false }));
-      if (access?.ok) {
-        const info = await videoProviderInfo('composio');
-        if (info?.key) {
-          apiKey = info.key;
-          source = info.source || 'saved';
-        }
-      }
-    } catch {}
-  }
-  if (!apiKey) {
-    const envKey = getEnvValue('COMPOSIO_API_KEY');
-    if (envKey) {
-      apiKey = envKey;
-      source = 'env';
+    const access = await videoTeamAccess(req, { ignoreWorkspaceScope: true }).catch(() => ({ ok: false }));
+    const resolved = await resolveComposioStoredCredential({ allowVideoStore: Boolean(access?.ok) });
+    if (resolved.key) {
+      apiKey = resolved.key;
+      source = resolved.source || 'saved';
+    } else if (resolved.storageError) {
+      storageError = resolved.storageError;
+      isQuotaExceeded = Boolean(resolved.isQuotaExceeded);
+      source = 'unavailable';
+    }
+    if (resolved.settingsDoc && typeof resolved.settingsDoc === 'object') {
+      settingsDoc = resolved.settingsDoc;
     }
   }
-  const settingsDoc = await loadDurableDoc('_composio_settings', 'default', {}).catch(() => ({}));
+
+  if (!Object.keys(settingsDoc).length) {
+    settingsDoc = await loadComposioSettingsDoc().catch(() => ({}));
+  }
   const caller = await resolveAuthenticatedCaller(req).catch(() => null);
   const userId =
     String(explicitUserId || settingsDoc?.userId || caller?.userId || 'outlier-lab-default')
       .trim()
       .slice(0, 120) || 'outlier-lab-default';
-  return { apiKey, userId, source };
+  const accountEmail = String(settingsDoc?.accountEmail || '').trim();
+  return { apiKey, userId, source, storageError, isQuotaExceeded, accountEmail };
+}
+
+function encodeComposioOAuthToken(payload, callerUid) {
+  const aad = `composio-oauth:${String(callerUid || 'local_owner').trim()}`;
+  const sealed = encryptSecret(JSON.stringify(payload), aad);
+  if (!sealed) throw new Error('Could not seal Composio login session.');
+  return Buffer.from(JSON.stringify(sealed), 'utf8').toString('base64url');
+}
+
+function decodeComposioOAuthToken(token, callerUid) {
+  const raw = String(token || '').trim();
+  if (!raw || raw.length > 8192) return null;
+  try {
+    const sealed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    const aad = `composio-oauth:${String(callerUid || 'local_owner').trim()}`;
+    const pt = decryptSecret(sealed, aad);
+    if (!pt) return null;
+    const parsed = JSON.parse(pt);
+    if (!parsed || typeof parsed !== 'object' || !parsed.sessionId || !parsed.codeVerifier) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 app.get('/api/composio/status', async (req, res) => {
   try {
-    const { apiKey, userId, source } = await resolveComposioCredentials(req);
+    const { apiKey, userId, source, storageError, isQuotaExceeded, accountEmail } = await resolveComposioCredentials(req);
     const st = await composioStatus({ apiKey, userId });
+    const storage = composioKeyStorageStatus();
     res.set('Cache-Control', 'no-store');
-    res.json({ ...st, connected: Boolean(st.configured), source });
+    res.json({
+      ...st,
+      configured: Boolean(st.configured),
+      connected: Boolean(st.configured),
+      source,
+      accountEmail,
+      oauthAvailable: Boolean(storage.durable),
+      persistence: storage.persistence,
+      durable: storage.durable,
+      transientError: Boolean(storageError),
+      isQuotaExceeded: Boolean(isQuotaExceeded),
+      warning: storageError || '',
+    });
   } catch (err) {
-    res.json({ ok: true, configured: false, connected: false, source: 'none', masked: '', message: String(err?.message || '') });
+    const isQuota = isFirestoreQuotaError(err);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      configured: false,
+      connected: false,
+      source: isQuota ? 'unavailable' : 'none',
+      masked: '',
+      transientError: isQuota,
+      isQuotaExceeded: isQuota,
+      warning: isQuota ? 'Firestore quota temporarily reached (HTTP 429). Wait a moment and retry.' : String(err?.message || ''),
+      message: String(err?.message || ''),
+    });
+  }
+});
+
+app.post('/api/composio/oauth/start', async (req, res) => {
+  if (!await authorizeVideoTeam(req, res, { ignoreWorkspaceScope: true })) return;
+  const storage = composioKeyStorageStatus();
+  if (!storage.durable) {
+    return res.status(503).json({ ok: false, message: storage.reason });
+  }
+  const caller = await resolveAuthenticatedCaller(req).catch(() => null);
+  const callerUid = caller?.userId || (!IS_VERCEL ? 'local_owner' : '');
+  if (!callerUid) {
+    return res.status(401).json({ ok: false, message: 'Sign-in required to connect Composio.' });
+  }
+
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 12_000);
+  try {
+    const r = await fetch(`${COMPOSIO_BACKEND_BASE}/api/v3/cli/create-session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        scope: 'project',
+        source: 'Outlier Lab Web',
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+      }),
+      signal: ac.signal,
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data?.id) {
+      return res.status(502).json({
+        ok: false,
+        message: String(data?.message || data?.error || `Composio login session failed (HTTP ${r.status}).`),
+      });
+    }
+    if (data.code_challenge_method !== 'S256') {
+      return res.status(502).json({
+        ok: false,
+        message: 'Composio did not confirm PKCE S256 challenge storage; refusing insecure session.',
+      });
+    }
+    const expiresAt = data.expiresAt || new Date(Date.now() + 10 * 60_000).toISOString();
+    const sessionToken = encodeComposioOAuthToken(
+      {
+        sessionId: String(data.id),
+        codeVerifier,
+        scope: String(data.scope || 'project'),
+        expiresAt,
+      },
+      callerUid
+    );
+    const authorizeUrl = `${COMPOSIO_DASHBOARD_BASE}/?cliKey=${encodeURIComponent(String(data.id))}`;
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      authorizeUrl,
+      code: String(data.code || ''),
+      expiresAt,
+      sessionToken,
+    });
+  } catch (err) {
+    res.status(502).json({ ok: false, message: `Could not reach Composio login service: ${err?.message || 'network error'}` });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+app.post('/api/composio/oauth/poll', async (req, res) => {
+  if (!await authorizeVideoTeam(req, res, { ignoreWorkspaceScope: true })) return;
+  const caller = await resolveAuthenticatedCaller(req).catch(() => null);
+  const callerUid = caller?.userId || (!IS_VERCEL ? 'local_owner' : '');
+  if (!callerUid) {
+    return res.status(401).json({ ok: false, status: 'unauthenticated', message: 'Sign-in required.' });
+  }
+  const sessionToken = String(req.body?.sessionToken || '').trim();
+  const payload = decodeComposioOAuthToken(sessionToken, callerUid);
+  if (!payload) {
+    return res.status(400).json({ ok: false, status: 'invalid', message: 'Invalid Composio login session. Click Connect Composio to start again.' });
+  }
+  const expMs = Date.parse(payload.expiresAt || '');
+  if (Number.isFinite(expMs) && expMs <= Date.now()) {
+    return res.status(400).json({ ok: false, status: 'expired', message: 'Composio login expired (10 min limit). Click Connect Composio to try again.' });
+  }
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 12_000);
+  try {
+    const r = await fetch(
+      `${COMPOSIO_BACKEND_BASE}/api/v3/cli/get-session?id=${encodeURIComponent(payload.sessionId)}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-cli-session-secret': payload.codeVerifier,
+        },
+        signal: ac.signal,
+      }
+    );
+    const data = await r.json().catch(() => ({}));
+    res.set('Cache-Control', 'no-store');
+
+    if (r.status === 429) {
+      return res.json({ ok: true, status: 'pending', retryAfterMs: 5000, expiresAt: payload.expiresAt });
+    }
+    if (r.status === 404) {
+      return res.json({ ok: false, status: 'expired', message: 'Composio login expired (10 min limit). Click Connect Composio to try again.' });
+    }
+    if (r.status === 403) {
+      return res.json({
+        ok: false,
+        status: 'forbidden',
+        message: 'Your Composio org role cannot issue a project API key. Sign in as an org admin/developer or paste a project API key manually.',
+      });
+    }
+    if (r.status === 409) {
+      return res.json({ ok: false, status: 'consumed', message: 'Session already completed. Refreshing status.' });
+    }
+    if (r.status === 401) {
+      return res.json({ ok: false, status: 'invalid', message: 'Composio login proof invalid. Start again.' });
+    }
+    if (!r.ok) {
+      return res.status(502).json({ ok: false, status: 'error', message: String(data?.message || `Composio session check failed (HTTP ${r.status}).`) });
+    }
+
+    if (data.status === 'linked' && data.api_key) {
+      const accountEmail = String(data.account?.email || '').trim();
+      const accountName = String(data.account?.name || '').trim();
+      let saved = null;
+      let saveErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          saved = await saveComposioKeyDurable(String(data.api_key), {
+            preferVideoStore: true,
+            accountEmail,
+          });
+          saveErr = null;
+          break;
+        } catch (err) {
+          saveErr = err;
+          if (attempt === 0 && isFirestoreQuotaError(err)) {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            continue;
+          }
+          break;
+        }
+      }
+      if (saveErr || !saved) {
+        const status = isFirestoreQuotaError(saveErr) ? 429 : 503;
+        return res.status(status).json({
+          ok: false,
+          status: 'storage_error',
+          message: isFirestoreQuotaError(saveErr)
+            ? 'Composio approved sign-in, but Firestore quota (429) blocked saving the key. Wait a moment and connect again.'
+            : String(saveErr?.message || 'Composio approved sign-in, but durable key storage failed.'),
+        });
+      }
+      return res.json({
+        ok: true,
+        status: 'linked',
+        configured: true,
+        connected: true,
+        source: 'saved',
+        masked: saved.masked,
+        account: accountEmail || accountName ? { email: accountEmail, name: accountName } : null,
+        message: `Connected Composio (${accountEmail || 'project key saved'})`,
+      });
+    }
+
+    return res.json({
+      ok: true,
+      status: String(data.status || 'pending'),
+      expiresAt: data.expiresAt || payload.expiresAt,
+    });
+  } catch (err) {
+    res.status(502).json({ ok: false, status: 'error', message: `Composio poll failed: ${err?.message || 'network error'}` });
+  } finally {
+    clearTimeout(timer);
   }
 });
 
 app.post('/api/composio/configure', async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const action = String(body.action || '').trim().toLowerCase();
+
+    if (action === 'clear') {
+      if (!await authorizeVideoTeam(req, res, { ignoreWorkspaceScope: true })) return;
+      const compStore = composioKeyStorageStatus();
+      if (!compStore.durable) {
+        return res.status(503).json({ ok: false, message: compStore.reason });
+      }
+      const cleared = await clearComposioKeyDurable();
+      res.set('Cache-Control', 'no-store');
+      return res.json({
+        ok: true,
+        configured: cleared.configured,
+        connected: cleared.configured,
+        source: cleared.source,
+        masked: cleared.masked,
+        message: cleared.configured ? 'Cleared UI-saved Composio key (Cloud Env fallback remains active).' : 'Disconnected Composio credentials.',
+      });
+    }
+
     const rawKey = String(body.apiKey || '').trim();
     const rawUserId = String(body.userId || '').trim();
+    if (rawKey && (rawKey.length > 4096 || /[\r\n]/.test(rawKey))) {
+      return res.status(400).json({ ok: false, message: 'Invalid Composio API key format.' });
+    }
+
     const existing = await resolveComposioCredentials(req, rawKey, rawUserId);
+    if (!rawKey && !existing.apiKey && existing.storageError) {
+      return res.status(existing.isQuotaExceeded ? 429 : 503).json({
+        ok: false,
+        configured: false,
+        transientError: true,
+        message: existing.storageError,
+      });
+    }
+
     const effectiveKey = rawKey || existing.apiKey;
     const effectiveUserId = rawUserId || existing.userId;
 
     const result = await composioConfigure({ apiKey: effectiveKey, userId: effectiveUserId });
-    if (rawUserId) {
-      await saveDurableDoc('_composio_settings', 'default', { userId: effectiveUserId }).catch(() => {});
+
+    if (rawUserId && !rawKey) {
+      await saveComposioSettingsPatch({ userId: effectiveUserId }).catch(() => {});
     }
+
     if (rawKey && result.ok) {
-      const access = await videoTeamAccess(req).catch(() => ({ ok: false }));
-      if (access?.ok && videoKeyStorageStatus().durable) {
-        await updateVideoProvider('composio', 'save', rawKey).catch(() => {});
+      const access = await videoTeamAccess(req, { ignoreWorkspaceScope: true }).catch(() => ({ ok: false, status: 403, message: 'Not authorized to save Composio credentials.' }));
+      if (!access?.ok) {
+        return res.status(access.status || 403).json({
+          ok: false,
+          configured: false,
+          persisted: false,
+          message: access.message || 'Not authorized to save Composio credentials.',
+        });
+      }
+      const compStore = composioKeyStorageStatus();
+      if (!compStore.durable) {
+        return res.status(503).json({
+          ok: false,
+          configured: false,
+          persisted: false,
+          message: compStore.reason,
+        });
+      }
+      try {
+        const saved = await saveComposioKeyDurable(rawKey, {
+          preferVideoStore: true,
+          userId: rawUserId ? effectiveUserId : '',
+        });
+        res.set('Cache-Control', 'no-store');
+        return res.json({
+          ...result,
+          configured: true,
+          connected: true,
+          persisted: true,
+          source: 'saved',
+          store: saved.store,
+          persistence: saved.persistence,
+          masked: saved.masked,
+        });
+      } catch (err) {
+        const status = isFirestoreQuotaError(err) ? 429 : 503;
+        return res.status(status).json({
+          ok: false,
+          configured: false,
+          persisted: false,
+          transientError: isFirestoreQuotaError(err),
+          message: isFirestoreQuotaError(err)
+            ? 'Composio key verified, but Firestore quota (429) temporarily blocked saving it. Wait a few seconds and click Save again.'
+            : String(err?.message || 'Composio key verified, but saving to durable storage failed.'),
+        });
       }
     }
+
     res.set('Cache-Control', 'no-store');
-    res.status(result.ok ? 200 : 400).json(result);
+    res.status(result.ok ? 200 : 400).json({
+      ...result,
+      connected: Boolean(result.ok && result.configured),
+      source: rawKey ? 'request' : existing.source,
+      masked: effectiveKey ? maskSecret(effectiveKey) : '',
+    });
   } catch (err) {
     res.status(500).json({ ok: false, message: String(err?.message || 'Composio configuration failed') });
   }
@@ -5571,12 +6007,12 @@ app.post('/api/composio/configure', async (req, res) => {
 
 app.get('/api/composio/toolkits', async (req, res) => {
   try {
-    const { apiKey } = await resolveComposioCredentials(req);
+    const { apiKey, storageError } = await resolveComposioCredentials(req);
     const q = String(req.query.q || req.query.search || '').trim();
     const limit = Math.max(1, Math.min(100, Number(req.query.limit || 30) || 30));
     const result = await composioListToolkits({ apiKey, query: q, search: q, limit });
     res.set('Cache-Control', 'no-store');
-    res.json(result);
+    res.json(storageError && !apiKey ? { ...result, transientError: true, warning: storageError } : result);
   } catch (err) {
     res.status(500).json({ ok: false, toolkits: [], message: String(err?.message || 'Failed listing Composio toolkits') });
   }
@@ -5584,10 +6020,10 @@ app.get('/api/composio/toolkits', async (req, res) => {
 
 app.get('/api/composio/connections', async (req, res) => {
   try {
-    const { apiKey, userId } = await resolveComposioCredentials(req, '', String(req.query.userId || ''));
+    const { apiKey, userId, storageError } = await resolveComposioCredentials(req, '', String(req.query.userId || ''));
     const result = await composioListConnections({ apiKey, userId });
     res.set('Cache-Control', 'no-store');
-    res.json(result);
+    res.json(storageError && !apiKey ? { ...result, transientError: true, message: storageError } : result);
   } catch (err) {
     res.status(500).json({ ok: false, connections: [], count: 0, message: String(err?.message || 'Failed listing Composio connections') });
   }
@@ -5595,13 +6031,13 @@ app.get('/api/composio/connections', async (req, res) => {
 
 app.get('/api/composio/tools', async (req, res) => {
   try {
-    const { apiKey } = await resolveComposioCredentials(req);
+    const { apiKey, storageError } = await resolveComposioCredentials(req);
     const toolkit = String(req.query.toolkit || req.query.toolkitSlug || '').trim();
     const q = String(req.query.q || req.query.search || '').trim();
     const limit = Math.max(1, Math.min(100, Number(req.query.limit || 25) || 25));
     const result = await composioListTools({ apiKey, toolkit, toolkitSlug: toolkit, query: q, search: q, limit });
     res.set('Cache-Control', 'no-store');
-    res.json(result);
+    res.json(storageError && !apiKey ? { ...result, transientError: true, message: storageError } : result);
   } catch (err) {
     res.status(500).json({ ok: false, tools: [], message: String(err?.message || 'Failed listing Composio tools') });
   }
@@ -5610,7 +6046,10 @@ app.get('/api/composio/tools', async (req, res) => {
 app.post('/api/composio/connect', async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const { apiKey, userId } = await resolveComposioCredentials(req, '', String(body.userId || ''));
+    const { apiKey, userId, storageError, isQuotaExceeded } = await resolveComposioCredentials(req, '', String(body.userId || ''));
+    if (!apiKey && storageError) {
+      return res.status(isQuotaExceeded ? 429 : 503).json({ ok: false, transientError: true, message: storageError });
+    }
     const result = await composioConnect({
       apiKey,
       toolkit: String(body.toolkit || body.toolkitSlug || '').trim(),
@@ -5631,7 +6070,10 @@ app.post('/api/composio/connect', async (req, res) => {
 app.post('/api/composio/execute', async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const { apiKey, userId } = await resolveComposioCredentials(req, '', String(body.userId || ''));
+    const { apiKey, userId, storageError, isQuotaExceeded } = await resolveComposioCredentials(req, '', String(body.userId || ''));
+    if (!apiKey && storageError) {
+      return res.status(isQuotaExceeded ? 429 : 503).json({ ok: false, transientError: true, message: storageError });
+    }
     const result = await composioExecute({
       apiKey,
       toolSlug: String(body.toolSlug || body.tool || '').trim(),

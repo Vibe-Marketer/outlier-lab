@@ -7,9 +7,21 @@ window.addEventListener('load', async () => {
       return;
     }
     const account = document.createElement('div');
+    account.id = 'ol-clerk-account';
     account.setAttribute('aria-label', 'AI Simple account');
-    Object.assign(account.style, { position: 'fixed', top: '18px', right: '24px', zIndex: '100' });
-    document.body.append(account);
+    const topbarRight = document.querySelector('.topbar-right');
+    if (topbarRight) {
+      Object.assign(account.style, {
+        display: 'inline-flex',
+        alignItems: 'center',
+        marginLeft: '2px',
+        flexShrink: '0',
+      });
+      topbarRight.append(account);
+    } else {
+      Object.assign(account.style, { position: 'fixed', top: '18px', right: '24px', zIndex: '100' });
+      document.body.append(account);
+    }
     window.Clerk.mountUserButton(account, { afterSignOutUrl: '/sign-in' });
   } catch {
     const notice = document.createElement('p');

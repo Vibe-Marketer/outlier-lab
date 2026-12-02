@@ -366,25 +366,153 @@ function docToObject(doc) {
   return out;
 }
 
-async function fsGetDoc(collection, docId, { requireFields = false, includeVersion = false } = {}) {
-  const token = await getFirestoreAccessToken();
-  const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` },
+const FS_STALE_ON_429_TTL_MS = 15 * 60_000;
+const FS_DOC_CACHE_MAX = 512;
+const FS_LIST_CACHE_MAX = 64;
+const _fsDocCache = new Map();
+const _fsListCache = new Map();
+const _fsInFlight = new Map();
+
+export class FirestoreError extends Error {
+  constructor(message, { status = 500, code = '', collection = '', docId = '' } = {}) {
+    super(message);
+    this.name = 'FirestoreError';
+    this.status = Number(status) || 500;
+    this.code = String(code || '');
+    this.collection = String(collection || '');
+    this.docId = String(docId || '');
+    this.isQuotaExceeded = this.status === 429 || this.code === 'RESOURCE_EXHAUSTED';
+  }
+}
+
+export function isFirestoreQuotaError(err) {
+  if (!err) return false;
+  if (err.isQuotaExceeded === true || err.status === 429) return true;
+  const msg = String(err.message || err);
+  return /\(429\)|RESOURCE_EXHAUSTED|Quota limit exceeded/i.test(msg);
+}
+
+export function clearFirestoreCaches() {
+  _fsDocCache.clear();
+  _fsListCache.clear();
+  _fsInFlight.clear();
+}
+
+function fsClone(val) {
+  if (val === null || val === undefined || typeof val !== 'object') return val;
+  try {
+    return structuredClone(val);
+  } catch {
+    return JSON.parse(JSON.stringify(val));
+  }
+}
+
+function fsDocCacheKey(collection, docId) {
+  return `${collection}/${docId}`;
+}
+
+function setFsDocCache(collection, docId, data, exists) {
+  const key = fsDocCacheKey(collection, docId);
+  if (_fsDocCache.size >= FS_DOC_CACHE_MAX && !_fsDocCache.has(key)) {
+    const oldestKey = _fsDocCache.keys().next().value;
+    if (oldestKey !== undefined) _fsDocCache.delete(oldestKey);
+  }
+  _fsDocCache.set(key, { data: fsClone(data), exists: Boolean(exists), cachedAt: Date.now() });
+}
+
+function getFsDocCache(collection, docId, maxAgeMs) {
+  const hit = _fsDocCache.get(fsDocCacheKey(collection, docId));
+  if (!hit) return null;
+  if (Date.now() - hit.cachedAt > maxAgeMs) return null;
+  return hit;
+}
+
+function setFsListCache(collection, items) {
+  if (_fsListCache.size >= FS_LIST_CACHE_MAX && !_fsListCache.has(collection)) {
+    const oldestKey = _fsListCache.keys().next().value;
+    if (oldestKey !== undefined) _fsListCache.delete(oldestKey);
+  }
+  _fsListCache.set(collection, { items: fsClone(items), cachedAt: Date.now() });
+}
+
+function getFsListCache(collection, maxAgeMs) {
+  const hit = _fsListCache.get(collection);
+  if (!hit) return null;
+  if (Date.now() - hit.cachedAt > maxAgeMs) return null;
+  return hit;
+}
+
+async function fetchWith429Retry(url, init, { allowRetry = true } = {}) {
+  const res = await fetch(url, init);
+  if (res.status !== 429 || !allowRetry) return res;
+  await new Promise((resolve) => setTimeout(resolve, 120 + Math.floor(Math.random() * 80)));
+  return fetch(url, init);
+}
+
+async function fsGetDoc(
+  collection,
+  docId,
+  { requireFields = false, includeVersion = false, cacheTtlMs = 0 } = {}
+) {
+  if (!includeVersion && cacheTtlMs > 0) {
+    const fresh = getFsDocCache(collection, docId, cacheTtlMs);
+    if (fresh) return fresh.exists ? fsClone(fresh.data) : null;
+  }
+
+  const runFetch = async () => {
+    const token = await getFirestoreAccessToken();
+    const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
+    const staleHit = !includeVersion ? getFsDocCache(collection, docId, FS_STALE_ON_429_TTL_MS) : null;
+    const res = await fetchWith429Retry(
+      url,
+      { headers: { Authorization: `Bearer ${token}` } },
+      { allowRetry: !staleHit }
+    );
+    if (res.status === 404) {
+      setFsDocCache(collection, docId, null, false);
+      return includeVersion ? { data: null, version: null } : null;
+    }
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      let errStatus = '';
+      try { errStatus = JSON.parse(txt)?.error?.status || ''; } catch {}
+      const isQuota = res.status === 429 || errStatus === 'RESOURCE_EXHAUSTED';
+      if (isQuota && !includeVersion && staleHit) {
+        return staleHit.exists ? fsClone(staleHit.data) : null;
+      }
+      throw new FirestoreError(`Firestore GET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`, {
+        status: res.status,
+        code: errStatus,
+        collection,
+        docId,
+      });
+    }
+    const doc = await res.json();
+    if (requireFields && (!doc || !doc.fields || typeof doc.fields !== 'object' || Array.isArray(doc.fields))) {
+      throw new Error('Invalid Firestore document.');
+    }
+    const data = docToObject(doc);
+    setFsDocCache(collection, docId, data, true);
+    if (includeVersion) {
+      if (typeof doc.updateTime !== 'string' || !doc.updateTime) {
+        throw new Error('Firestore document is missing updateTime.');
+      }
+      return { data, version: doc.updateTime };
+    }
+    return data;
+  };
+
+  if (includeVersion) return runFetch();
+
+  const flightKey = `get:${collection}/${docId}:${requireFields ? 1 : 0}`;
+  const existing = _fsInFlight.get(flightKey);
+  if (existing) return existing.then((v) => fsClone(v));
+
+  const promise = runFetch().finally(() => {
+    _fsInFlight.delete(flightKey);
   });
-  if (res.status === 404) return includeVersion ? { data: null, version: null } : null;
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error(`Firestore GET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`);
-  }
-  const doc = await res.json();
-  if (requireFields && (!doc || !doc.fields || typeof doc.fields !== 'object' || Array.isArray(doc.fields))) throw new Error('Invalid Firestore document.');
-  const data = docToObject(doc);
-  if (includeVersion) {
-    if (typeof doc.updateTime !== 'string' || !doc.updateTime) throw new Error('Firestore document is missing updateTime.');
-    return { data, version: doc.updateTime };
-  }
-  return data;
+  _fsInFlight.set(flightKey, promise);
+  return promise.then((v) => fsClone(v));
 }
 
 class FirestoreConflictError extends Error {}
@@ -414,8 +542,10 @@ async function fsSetDoc(collection, docId, data, { precondition } = {}) {
     try { status = JSON.parse(txt)?.error?.status || ''; } catch {}
     const message = `Firestore SET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`;
     if (precondition !== undefined && (res.status === 409 || res.status === 412 || (res.status === 404 && precondition !== null) || (res.status === 400 && status === 'FAILED_PRECONDITION'))) throw new FirestoreConflictError(message);
-    throw new Error(message);
+    throw new FirestoreError(message, { status: res.status, code: status, collection, docId });
   }
+  setFsDocCache(collection, docId, data, true);
+  _fsListCache.delete(collection);
   return data;
 }
 
@@ -426,34 +556,81 @@ async function fsDeleteDoc(collection, docId) {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (res.status === 404) return false;
+  if (res.status === 404) {
+    setFsDocCache(collection, docId, null, false);
+    _fsListCache.delete(collection);
+    return false;
+  }
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
-    throw new Error(`Firestore DELETE ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`);
+    let errStatus = '';
+    try { errStatus = JSON.parse(txt)?.error?.status || ''; } catch {}
+    throw new FirestoreError(`Firestore DELETE ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`, {
+      status: res.status,
+      code: errStatus,
+      collection,
+      docId,
+    });
   }
+  setFsDocCache(collection, docId, null, false);
+  _fsListCache.delete(collection);
   return true;
 }
 
-async function fsListCollection(collection) {
-  const token = await getFirestoreAccessToken();
-  const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}?pageSize=200`;
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (res.status === 404) return [];
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error(`Firestore LIST ${collection} failed (${res.status}): ${txt.slice(0, 160)}`);
+async function fsListCollection(collection, { cacheTtlMs = 0 } = {}) {
+  if (cacheTtlMs > 0) {
+    const fresh = getFsListCache(collection, cacheTtlMs);
+    if (fresh) return fsClone(fresh.items);
   }
-  const body = await res.json().catch(() => ({}));
-  const docs = Array.isArray(body.documents) ? body.documents : [];
-  return docs
-    .map((d) => {
-      const id = String(d.name || '').split('/').pop() || '';
-      const obj = docToObject(d);
-      return obj ? { _id: id, ...obj } : null;
-    })
-    .filter(Boolean);
+
+  const flightKey = `list:${collection}`;
+  const existing = _fsInFlight.get(flightKey);
+  if (existing) return existing.then((v) => fsClone(v));
+
+  const promise = (async () => {
+    const token = await getFirestoreAccessToken();
+    const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}?pageSize=200`;
+    const staleHit = getFsListCache(collection, FS_STALE_ON_429_TTL_MS);
+    const res = await fetchWith429Retry(
+      url,
+      { headers: { Authorization: `Bearer ${token}` } },
+      { allowRetry: !staleHit }
+    );
+    if (res.status === 404) {
+      setFsListCache(collection, []);
+      return [];
+    }
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      let errStatus = '';
+      try { errStatus = JSON.parse(txt)?.error?.status || ''; } catch {}
+      const isQuota = res.status === 429 || errStatus === 'RESOURCE_EXHAUSTED';
+      if (isQuota && staleHit) {
+        return fsClone(staleHit.items);
+      }
+      throw new FirestoreError(`Firestore LIST ${collection} failed (${res.status}): ${txt.slice(0, 160)}`, {
+        status: res.status,
+        code: errStatus,
+        collection,
+      });
+    }
+    const body = await res.json().catch(() => ({}));
+    const docs = Array.isArray(body.documents) ? body.documents : [];
+    const items = docs
+      .map((d) => {
+        const id = String(d.name || '').split('/').pop() || '';
+        const obj = docToObject(d);
+        return obj ? { _id: id, ...obj } : null;
+      })
+      .filter(Boolean);
+    setFsListCache(collection, items);
+    return items;
+  })().finally(() => {
+    _fsInFlight.delete(flightKey);
+  });
+
+  _fsInFlight.set(flightKey, promise);
+  return promise.then((v) => fsClone(v));
 }
 
 // ───────────────────────── Atomic Local JSON Helpers ─────────────────────────
@@ -567,7 +744,7 @@ export async function putDevice(device) {
 export async function getDevice(bridgeId) {
   if (!bridgeId) return null;
   if (isFirestoreConfigured()) {
-    return fsGetDoc('_bridge_devices', bridgeId);
+    return fsGetDoc('_bridge_devices', bridgeId, { cacheTtlMs: 5_000 });
   }
   const state = await readLocalBridgeState();
   return state.devices[bridgeId] || null;
@@ -575,7 +752,7 @@ export async function getDevice(bridgeId) {
 
 export async function listDevices() {
   if (isFirestoreConfigured()) {
-    return fsListCollection('_bridge_devices');
+    return fsListCollection('_bridge_devices', { cacheTtlMs: 8_000 });
   }
   const state = await readLocalBridgeState();
   return Object.values(state.devices);
@@ -840,7 +1017,7 @@ export async function saveWorkspaceAiConfigDoc(workspaceId, doc) {
 
 export async function loadAiConfigDoc() {
   if (isFirestoreConfigured()) {
-    const doc = await fsGetDoc('_app_config', 'ai_routing').catch(() => null);
+    const doc = await fsGetDoc('_app_config', 'ai_routing', { cacheTtlMs: 15_000 }).catch(() => null);
     if (doc) return doc;
   }
   const local = await readJsonFile(AI_CONFIG_FILE, {});
@@ -1063,7 +1240,7 @@ export function buildMaskedKeysSummary(configDoc) {
 
 export async function loadAppDoc(docId, fallback = null) {
   if (isFirestoreConfigured()) {
-    const doc = await fsGetDoc('_app_config', docId).catch(() => null);
+    const doc = await fsGetDoc('_app_config', docId, { cacheTtlMs: 15_000 }).catch(() => null);
     if (doc && 'payload' in doc) return doc.payload;
   }
   const all = await readJsonFile(APP_DOCS_FILE, {});
@@ -1088,7 +1265,7 @@ export async function saveAppDoc(docId, payload) {
 export async function getZeroDriveConnection(workspaceId) {
   const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
   if (isFirestoreConfigured()) {
-    return fsGetDoc('_zerodrive_connections', wsId).catch(() => null);
+    return fsGetDoc('_zerodrive_connections', wsId, { cacheTtlMs: 15_000 }).catch(() => null);
   }
   const all = await readJsonFile(ZERODRIVE_CONNS_FILE, {});
   return all[wsId] && typeof all[wsId] === 'object' ? all[wsId] : null;
@@ -1326,7 +1503,7 @@ export async function getDynamicAllowedEmails(nowFn = Date.now) {
 
 export async function getZeroDriveOAuthClientDoc() {
   if (isFirestoreConfigured()) {
-    return fsGetDoc('_app_config', 'zerodrive_oauth_client').catch(() => null);
+    return fsGetDoc('_app_config', 'zerodrive_oauth_client', { cacheTtlMs: 60_000 }).catch(() => null);
   }
   if (IS_VERCEL) return null;
   const doc = await readJsonFile(ZERODRIVE_OAUTH_CLIENT_FILE, null);
@@ -1668,14 +1845,15 @@ export async function updateVideoProvider(provider, action, value = '') {
 
 const DURABLE_LOCAL_DIR = path.join(CACHE_DIR, 'durable');
 
-export async function loadDurableDoc(collection, docId, fallback = null) {
+export async function loadDurableDoc(collection, docId, fallback = null, { cacheTtlMs = 15_000, throwOnQuota = false } = {}) {
   const safeCol = safeScopeId(collection, 'app');
   const safeId = safeScopeId(docId, 'default');
   if (isFirestoreConfigured()) {
     try {
-      const doc = await fsGetDoc(safeCol, safeId);
+      const doc = await fsGetDoc(safeCol, safeId, { cacheTtlMs });
       if (doc && typeof doc === 'object') return doc;
-    } catch {
+    } catch (err) {
+      if (throwOnQuota && isFirestoreQuotaError(err)) throw err;
       // Return fallback on transient read error when non-critical
     }
     return fallback;
@@ -1701,6 +1879,185 @@ export async function saveDurableDoc(collection, docId, data) {
   const filePath = path.join(DURABLE_LOCAL_DIR, safeCol, `${safeId}.json`);
   await serializeFileOp(() => writeJsonFileAtomic(filePath, payload));
   return payload;
+}
+
+// ───────────────────────── Composio Durable Credentials & Settings Helpers ─────────────────────────
+
+const COMPOSIO_KEY_AAD = 'composio:default';
+
+export function composioKeyStorageStatus() {
+  const videoSt = videoKeyStorageStatus();
+  const cloudSt = getCloudKeyPersistenceStatus();
+  const durable = Boolean(videoSt.durable || cloudSt.durable);
+  const store = videoSt.durable ? 'video_provider_keys' : (cloudSt.durable ? 'composio_settings' : 'unavailable');
+  const persistence = videoSt.durable ? videoSt.persistence : cloudSt.persistence;
+  const reason = durable ? '' : (cloudSt.reason || videoSt.reason || 'Durable encrypted storage is not configured.');
+  return { durable, store, persistence, videoDurable: videoSt.durable, cloudDurable: cloudSt.durable, reason };
+}
+
+export async function loadComposioSettingsDoc({ throwOnQuota = false } = {}) {
+  const doc = await loadDurableDoc('_composio_settings', 'default', {}, { cacheTtlMs: 15_000, throwOnQuota });
+  return doc && typeof doc === 'object' ? doc : {};
+}
+
+export async function saveComposioSettingsPatch(patch = {}) {
+  const cur = await loadComposioSettingsDoc().catch(() => ({}));
+  const next = { ...cur, ...(patch && typeof patch === 'object' ? patch : {}) };
+  for (const [k, v] of Object.entries(next)) {
+    if (v === undefined) delete next[k];
+  }
+  return saveDurableDoc('_composio_settings', 'default', next);
+}
+
+export function decryptComposioSettingsKey(doc) {
+  const entry = doc?.encryptedApiKey;
+  if (!entry || typeof entry !== 'object') return '';
+  return decryptSecret(entry, COMPOSIO_KEY_AAD);
+}
+
+export async function saveComposioKeyDurable(rawKey, { preferVideoStore = true, accountEmail = '', userId = '' } = {}) {
+  const clean = String(rawKey || '').trim();
+  if (!clean || clean.length > 4096 || /[\r\n]/.test(clean)) {
+    throw new Error('Invalid Composio API key.');
+  }
+  const status = composioKeyStorageStatus();
+  if (!status.durable) {
+    throw new Error(status.reason || 'Composio credential storage is not configured.');
+  }
+  const metaPatch = {};
+  if (userId && String(userId).trim()) metaPatch.userId = String(userId).trim().slice(0, 120);
+  if (accountEmail && String(accountEmail).trim()) metaPatch.accountEmail = String(accountEmail).trim().slice(0, 200);
+
+  if (preferVideoStore && status.videoDurable) {
+    await updateVideoProvider('composio', 'save', clean);
+    // Clear any stale fallback ciphertext while updating optional userId/accountEmail metadata
+    const cur = await loadComposioSettingsDoc().catch(() => ({}));
+    if (cur.encryptedApiKey || Object.keys(metaPatch).length) {
+      await saveComposioSettingsPatch({ ...metaPatch, encryptedApiKey: null }).catch(() => {});
+    }
+    return {
+      ok: true,
+      store: 'video_provider_keys',
+      persistence: status.persistence,
+      source: 'saved',
+      configured: true,
+      masked: maskSecret(clean),
+    };
+  }
+
+  // Fallback encrypted storage using CONFIG_ENCRYPTION_KEY + Firestore/local when VIDEO_CREDENTIALS_ENCRYPTION_KEY is absent
+  const encryptedApiKey = encryptSecret(clean, COMPOSIO_KEY_AAD);
+  if (!encryptedApiKey) throw new Error('Failed to encrypt Composio API key.');
+  await saveComposioSettingsPatch({ ...metaPatch, encryptedApiKey });
+  return {
+    ok: true,
+    store: 'composio_settings',
+    persistence: status.persistence,
+    source: 'saved',
+    configured: true,
+    masked: maskSecret(clean),
+  };
+}
+
+export async function clearComposioKeyDurable() {
+  const status = composioKeyStorageStatus();
+  if (!status.durable) {
+    throw new Error(status.reason || 'Composio credential storage is not configured.');
+  }
+  if (status.videoDurable) {
+    await updateVideoProvider('composio', 'clear');
+  }
+  const cur = await loadComposioSettingsDoc().catch(() => ({}));
+  if (cur.encryptedApiKey || cur.accountEmail) {
+    await saveComposioSettingsPatch({ encryptedApiKey: null, accountEmail: '' }).catch(() => {});
+  }
+  const envKey = getEnvValue('COMPOSIO_API_KEY');
+  return {
+    ok: true,
+    configured: Boolean(envKey),
+    source: envKey ? 'env' : 'none',
+    masked: envKey ? maskSecret(envKey) : '',
+  };
+}
+
+export async function resolveComposioStoredCredential({ allowVideoStore = true } = {}) {
+  let storageError = '';
+  let isQuotaExceeded = false;
+
+  if (allowVideoStore) {
+    try {
+      const info = await videoProviderInfo('composio');
+      if (info?.source === 'saved' && info.key) {
+        return {
+          key: info.key,
+          masked: maskSecret(info.key),
+          configured: true,
+          source: 'saved',
+          store: 'video_provider_keys',
+          storageError: '',
+          isQuotaExceeded: false,
+        };
+      }
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        isQuotaExceeded = true;
+        storageError = 'Firestore quota temporarily reached (HTTP 429). Your saved Composio key is intact — wait a moment and retry.';
+      } else if (err instanceof FirestoreError) {
+        storageError = 'Temporary cloud storage error while reading saved Composio key. Retry in a moment.';
+      } else {
+        storageError = String(err?.message || 'Saved Composio credential could not be read.');
+      }
+    }
+  }
+
+  let settingsDoc = {};
+  try {
+    settingsDoc = await loadComposioSettingsDoc({ throwOnQuota: true });
+    const fallbackKey = decryptComposioSettingsKey(settingsDoc);
+    if (fallbackKey) {
+      return {
+        key: fallbackKey,
+        masked: maskSecret(fallbackKey),
+        configured: true,
+        source: 'saved',
+        store: 'composio_settings',
+        storageError: '',
+        isQuotaExceeded: false,
+        settingsDoc,
+      };
+    }
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      isQuotaExceeded = true;
+      storageError = storageError || 'Firestore quota temporarily reached (HTTP 429). Your saved Composio key is intact — wait a moment and retry.';
+    }
+  }
+
+  const envKey = getEnvValue('COMPOSIO_API_KEY');
+  if (envKey && !storageError) {
+    return {
+      key: envKey,
+      masked: maskSecret(envKey),
+      configured: true,
+      source: 'env',
+      store: 'env',
+      storageError: '',
+      isQuotaExceeded: false,
+      settingsDoc,
+    };
+  }
+
+  return {
+    key: '',
+    masked: '',
+    configured: false,
+    source: storageError ? 'unavailable' : 'none',
+    store: 'none',
+    storageError,
+    isQuotaExceeded,
+    transientError: Boolean(isQuotaExceeded || storageError),
+    settingsDoc,
+  };
 }
 
 export async function deleteDurableDoc(collection, docId) {
