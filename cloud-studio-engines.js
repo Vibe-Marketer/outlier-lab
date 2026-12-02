@@ -1006,50 +1006,60 @@ function normalizeApifyInstagramItem(item, query = '') {
   };
 }
 
-async function fetchApifyInstagramReels(query, { apifyToken = '', limit = 16, timeoutMs = 19_000, fetchImpl = fetch } = {}) {
+async function fetchApifyInstagramReels(query, { apifyToken = '', limit = 14, timeoutMs = 18_000, fetchImpl = fetch } = {}) {
   const token = String(apifyToken || '').trim();
   if (!token) return { ok: false, items: [], provider: 'apify_ig_reels', error: 'Apify token not configured.' };
   const q = String(query || '').trim();
-  const lim = clamp(Number(limit || 16), 4, 24);
+  const lim = clamp(Number(limit || 14), 4, 14);
   const handle = extractHandleForPlatform(q, 'instagram');
 
   if (handle) {
     const run = await runApifyActorSync(
       'apify~instagram-reel-scraper',
       { username: [handle], resultsLimit: lim, skipPinnedPosts: false },
-      { token, timeoutMs, maxTotalChargeUsd: 0.06, fetchImpl }
+      { token, timeoutMs, maxTotalChargeUsd: 0.25, fetchImpl }
     );
     const items = run.items.map((it) => normalizeApifyInstagramItem(it, q)).filter(Boolean);
     return { ok: run.ok && items.length > 0, items, provider: 'apify_ig_reels', status: run.status, error: run.error };
   }
 
-  const compactTag = buildCompactHashtag(q);
-  const words = q.replace(/^#+/, '').trim().split(/\s+/).filter(Boolean);
+  const cleanQ = q.replace(/^#+/, '').trim();
+  const rawCompact = buildCompactHashtag(cleanQ);
+  const words = cleanQ.split(/\s+/).filter(Boolean);
   const isMultiWord = words.length > 1 && !q.startsWith('#');
-  const primaryInput = isMultiWord
-    ? { hashtags: [q.replace(/^#+/, '').trim()], resultsType: 'reels', resultsLimit: lim, keywordSearch: true }
-    : { hashtags: [compactTag || q.replace(/^#+/, '').trim()], resultsType: 'reels', resultsLimit: lim, keywordSearch: false };
+  // For very long multi-word sentences (>22 chars), derive a crisp 2-keyword hashtag; for 1-2 word topics ("ai agents", "real estate"), use exact compact tag ("aiagents", "realestate") FIRST — this is the fast reliable Apify path (~6-8s).
+  let primaryTag = rawCompact;
+  if (rawCompact.length > 22) {
+    const sig = tokenizeKeywords(cleanQ);
+    if (sig.length >= 2) primaryTag = buildCompactHashtag(`${sig[0]} ${sig[1]}`);
+    else if (sig.length === 1) primaryTag = buildCompactHashtag(sig[0]);
+  }
+  primaryTag = primaryTag || rawCompact || cleanQ;
 
   const t0 = Date.now();
-  const run1 = await runApifyActorSync('apify~instagram-hashtag-scraper', primaryInput, {
-    token,
-    timeoutMs: isMultiWord ? Math.min(timeoutMs, 14_000) : timeoutMs,
-    maxTotalChargeUsd: 0.08,
-    fetchImpl,
-  });
+  const run1 = await runApifyActorSync(
+    'apify~instagram-hashtag-scraper',
+    { hashtags: [primaryTag], resultsType: 'reels', resultsLimit: lim, keywordSearch: false },
+    {
+      token,
+      timeoutMs,
+      maxTotalChargeUsd: 0.25,
+      fetchImpl,
+    }
+  );
   let items = run1.items.map((it) => normalizeApifyInstagramItem(it, q)).filter(Boolean);
   if (items.length) {
     return { ok: true, items: items.slice(0, lim), provider: 'apify_ig_reels', status: run1.status, error: '' };
   }
 
-  // If multi-word keywordSearch returned 0 without hard auth/billing failure, retry compact hashtag mode within time budget
+  // Only attempt keywordSearch fallback if compact hashtag returned 0 quickly with ample budget left
   const hardFailure = [401, 402, 403, 429].includes(Number(run1.status || 0));
   const remainingMs = timeoutMs - (Date.now() - t0);
-  if (isMultiWord && compactTag && !hardFailure && remainingMs >= 6_000) {
+  if (isMultiWord && !hardFailure && remainingMs >= 9_000) {
     const run2 = await runApifyActorSync(
       'apify~instagram-hashtag-scraper',
-      { hashtags: [compactTag], resultsType: 'reels', resultsLimit: Math.min(lim, 14), keywordSearch: false },
-      { token, timeoutMs: Math.min(remainingMs, 12_000), maxTotalChargeUsd: 0.06, fetchImpl }
+      { hashtags: [cleanQ], resultsType: 'reels', resultsLimit: Math.min(lim, 10), keywordSearch: true },
+      { token, timeoutMs: Math.min(remainingMs, 10_000), maxTotalChargeUsd: 0.25, fetchImpl }
     );
     items = run2.items.map((it) => normalizeApifyInstagramItem(it, q)).filter(Boolean);
     if (items.length) {
@@ -1060,15 +1070,15 @@ async function fetchApifyInstagramReels(query, { apifyToken = '', limit = 16, ti
   return { ok: false, items: [], provider: 'apify_ig_reels', status: run1.status, error: run1.error || '' };
 }
 
-async function fetchApifyInstagramCreators(query, { apifyToken = '', limit = 12, timeoutMs = 16_000, fetchImpl = fetch } = {}) {
+async function fetchApifyInstagramCreators(query, { apifyToken = '', limit = 12, timeoutMs = 13_000, fetchImpl = fetch } = {}) {
   const token = String(apifyToken || '').trim();
   if (!token) return { ok: false, creators: [], provider: 'apify_ig_creators', error: 'Apify token not configured.' };
   const q = String(query || '').trim().replace(/^@+/, '');
-  const lim = clamp(Number(limit || 12), 4, 20);
+  const lim = clamp(Number(limit || 12), 4, 15);
   const run = await runApifyActorSync(
     'apify~instagram-search-scraper',
     { search: q, searchType: 'user', searchLimit: lim },
-    { token, timeoutMs, maxTotalChargeUsd: 0.05, fetchImpl }
+    { token, timeoutMs, maxTotalChargeUsd: 0.25, fetchImpl }
   );
   const creators = [];
   for (const it of run.items) {
@@ -1173,19 +1183,20 @@ function normalizeApifyTikTokItem(item, query = '') {
   };
 }
 
-async function fetchApifyTikTokVideos(query, { apifyToken = '', limit = 16, timeoutMs = 19_000, fetchImpl = fetch } = {}) {
+async function fetchApifyTikTokVideos(query, { apifyToken = '', limit = 12, timeoutMs = 15_000, fetchImpl = fetch } = {}) {
   const token = String(apifyToken || '').trim();
   if (!token) return { ok: false, items: [], provider: 'apify_tiktok', error: 'Apify token not configured.' };
   const q = String(query || '').trim();
-  const lim = clamp(Number(limit || 16), 4, 24);
+  const lim = clamp(Number(limit || 12), 4, 12);
   const handle = extractHandleForPlatform(q, 'tiktok');
   const input = handle
     ? { profiles: [handle], resultsPerPage: lim, shouldDownloadVideos: false }
     : { searchQueries: [q], resultsPerPage: lim, shouldDownloadVideos: false };
+  // clockworks~tiktok-scraper enforces a $0.50 minimum maxTotalChargeUsd ceiling on Apify (actual run cost for <=12 items is ~$0.03-$0.05)
   const run = await runApifyActorSync('clockworks~tiktok-scraper', input, {
     token,
     timeoutMs,
-    maxTotalChargeUsd: 0.08,
+    maxTotalChargeUsd: 0.5,
     fetchImpl,
   });
   const items = run.items.map((it) => normalizeApifyTikTokItem(it, q)).filter(Boolean);
@@ -3183,44 +3194,56 @@ export async function discoverCreators(
 
   if (plat === 'instagram' || plat === 'all') {
     tasks.push((async () => {
-      let igCards = [];
+      const igCards = [];
+      const igSubErrors = [];
+      const igBudgetMs = plat === 'all' ? 12_000 : 13_500;
+
       if (cleanApifyToken) {
-        const apSearch = await fetchApifyInstagramCreators(primaryTerm, {
-          apifyToken: cleanApifyToken,
-          limit: plat === 'all' ? Math.min(lim, 8) : lim,
-          timeoutMs: 16_000,
-          fetchImpl,
-        });
-        providerDiag.push({ provider: 'apify_ig_creators', platform: 'instagram', ok: apSearch.ok, count: apSearch.creators.length, error: apSearch.error || '' });
-        if (apSearch.error && !apSearch.creators.length) diagErrors.push(apSearch.error);
+        // Run IG user search, IG compact-hashtag reel author aggregation, and TikWM linked `ins_id` ALL IN PARALLEL
+        // (never sequentially!) so Instagram creator discovery always completes under ~13.5s.
+        const [apSearch, reelsRun, tikRes] = await Promise.all([
+          fetchApifyInstagramCreators(primaryTerm, {
+            apifyToken: cleanApifyToken,
+            limit: plat === 'all' ? Math.min(lim, 8) : Math.min(lim, 12),
+            timeoutMs: igBudgetMs,
+            fetchImpl,
+          }).catch((err) => ({ ok: false, creators: [], error: String(err?.message || 'IG creator search failed') })),
+          fetchApifyInstagramReels(primaryTerm, {
+            apifyToken: cleanApifyToken,
+            limit: plat === 'all' ? 8 : 10,
+            timeoutMs: igBudgetMs,
+            fetchImpl,
+          }).catch((err) => ({ ok: false, items: [], error: String(err?.message || 'IG reels search failed') })),
+          fetchTikWmCreators(primaryTerm, { limit: 10, timeoutMs: 5500, fetchImpl }).catch(() => ({ ok: false, creators: [], linkedIgCreators: [] })),
+        ]);
+
+        providerDiag.push({ provider: 'apify_ig_creators', platform: 'instagram', ok: apSearch.creators.length > 0, count: apSearch.creators.length, error: apSearch.error || '' });
         if (apSearch.creators.length) {
           sourcesUsed.push(`apify_ig_creators:${apSearch.creators.length}`);
           igCards.push(...apSearch.creators);
+        } else if (apSearch.error) {
+          igSubErrors.push(apSearch.error);
         }
-        // If search-scraper returned < 4 users (and didn't fail auth/billing), also aggregate creators from live Reels
-        const hardFail = [401, 402, 403, 429].includes(Number(apSearch.status || 0));
-        if (igCards.length < 4 && !hardFail) {
-          const reelsRun = await fetchApifyInstagramReels(primaryTerm, {
-            apifyToken: cleanApifyToken,
-            limit: 12,
-            timeoutMs: 14_000,
-            fetchImpl,
-          });
-          const fromReels = aggregateCreatorsFromPublicVideos(reelsRun.items, 'instagram', primaryTerm, 'apify_ig_reels_creators', 'Live Instagram Reels');
-          if (fromReels.length) {
-            sourcesUsed.push(`apify_ig_reels_creators:${fromReels.length}`);
-            igCards.push(...fromReels);
-          } else if (reelsRun.error && !igCards.length) {
-            diagErrors.push(reelsRun.error);
-          }
-        }
-      }
 
-      // Zero-API-key live Instagram creator discovery fallback (TikWM verified linked `ins_id` + live web IG Reels creators)
-      if (igCards.length < (plat === 'all' ? 3 : 6)) {
+        const fromReels = aggregateCreatorsFromPublicVideos(reelsRun.items, 'instagram', primaryTerm, 'apify_ig_reels_creators', 'Live Instagram Reels');
+        providerDiag.push({ provider: 'apify_ig_reels_creators', platform: 'instagram', ok: fromReels.length > 0, count: fromReels.length, error: reelsRun.error || '' });
+        if (fromReels.length) {
+          sourcesUsed.push(`apify_ig_reels_creators:${fromReels.length}`);
+          igCards.push(...fromReels);
+        } else if (reelsRun.error) {
+          igSubErrors.push(reelsRun.error);
+        }
+
+        const linked = Array.isArray(tikRes.linkedIgCreators) ? tikRes.linkedIgCreators : [];
+        if (linked.length) {
+          sourcesUsed.push(`live_ig_linked:${linked.length}`);
+          igCards.push(...linked);
+        }
+      } else {
+        // Zero-API-key live Instagram creator discovery fallback (TikWM verified linked `ins_id` + live web IG Reels creators)
         const [tikRes, webReels] = await Promise.all([
-          fetchTikWmCreators(primaryTerm, { limit: 12, timeoutMs: 7000, fetchImpl }).catch(() => ({ ok: false, creators: [], linkedIgCreators: [] })),
-          searchPublicInstagramWebFallback(primaryTerm, { limit: 6, timeoutMs: 6500, fetchImpl }).catch(() => []),
+          fetchTikWmCreators(primaryTerm, { limit: 12, timeoutMs: 6500, fetchImpl }).catch(() => ({ ok: false, creators: [], linkedIgCreators: [] })),
+          searchPublicInstagramWebFallback(primaryTerm, { limit: 6, timeoutMs: 6000, fetchImpl }).catch(() => []),
         ]);
         const linked = Array.isArray(tikRes.linkedIgCreators) ? tikRes.linkedIgCreators : [];
         const webCreators = aggregateCreatorsFromPublicVideos(webReels, 'instagram', primaryTerm, 'web_ig_creators', 'Live Instagram (Web)');
@@ -3232,35 +3255,55 @@ export async function discoverCreators(
         }
       }
 
+      if (igCards.length) {
+        for (const e of igSubErrors) diagWarnings.push(e);
+      } else {
+        for (const e of igSubErrors) diagErrors.push(e);
+      }
       publicCreators.push(...igCards);
     })());
   }
 
   if (plat === 'tiktok' || plat === 'all') {
     tasks.push((async () => {
-      let ttCards = [];
-      if (cleanApifyToken) {
-        const apTt = await fetchApifyTikTokVideos(primaryTerm, {
-          apifyToken: cleanApifyToken,
-          limit: plat === 'all' ? 10 : 16,
-          timeoutMs: 17_000,
-          fetchImpl,
-        });
+      const ttCards = [];
+      const ttSubErrors = [];
+      // Run Apify TikTok (when configured) AND live TikWM creator search IN PARALLEL under ~13s
+      const [apTt, tikUsers] = await Promise.all([
+        cleanApifyToken
+          ? fetchApifyTikTokVideos(primaryTerm, {
+              apifyToken: cleanApifyToken,
+              limit: plat === 'all' ? 8 : 12,
+              timeoutMs: 13_000,
+              fetchImpl,
+            }).catch((err) => ({ ok: false, items: [], error: String(err?.message || 'TikTok Apify search failed') }))
+          : Promise.resolve(null),
+        fetchTikWmCreators(primaryTerm, { limit: plat === 'all' ? 8 : lim, timeoutMs: 6500, fetchImpl }).catch(() => ({ ok: false, creators: [], error: '' })),
+      ]);
+
+      if (apTt) {
         const agg = aggregateCreatorsFromPublicVideos(apTt.items, 'tiktok', primaryTerm, 'apify_tiktok_creators', 'Live TikTok');
         providerDiag.push({ provider: 'apify_tiktok_creators', platform: 'tiktok', ok: agg.length > 0, count: agg.length, error: apTt.error || '' });
-        if (apTt.error && !agg.length) diagErrors.push(apTt.error);
         if (agg.length) {
           sourcesUsed.push(`apify_tiktok_creators:${agg.length}`);
           ttCards.push(...agg);
+        } else if (apTt.error) {
+          ttSubErrors.push(apTt.error);
         }
       }
-      if (ttCards.length < (plat === 'all' ? 4 : lim)) {
-        const tikUsers = await fetchTikWmCreators(primaryTerm, { limit: plat === 'all' ? 8 : lim, timeoutMs: 7500, fetchImpl }).catch(() => ({ ok: false, creators: [], error: '' }));
-        providerDiag.push({ provider: 'live_tiktok_creators', platform: 'tiktok', ok: tikUsers.creators.length > 0, count: tikUsers.creators.length, error: tikUsers.error || '' });
-        if (tikUsers.creators.length) {
-          sourcesUsed.push(`live_tiktok_creators:${tikUsers.creators.length}`);
-          ttCards.push(...tikUsers.creators);
-        }
+
+      providerDiag.push({ provider: 'live_tiktok_creators', platform: 'tiktok', ok: tikUsers.creators.length > 0, count: tikUsers.creators.length, error: tikUsers.error || '' });
+      if (tikUsers.creators.length) {
+        sourcesUsed.push(`live_tiktok_creators:${tikUsers.creators.length}`);
+        ttCards.push(...tikUsers.creators);
+      } else if (tikUsers.error) {
+        ttSubErrors.push(tikUsers.error);
+      }
+
+      if (ttCards.length) {
+        for (const e of ttSubErrors) diagWarnings.push(e);
+      } else {
+        for (const e of ttSubErrors) diagErrors.push(e);
       }
       publicCreators.push(...ttCards);
     })());
@@ -3315,14 +3358,17 @@ export async function discoverCreators(
   const needsApifyKey = !cleanApifyToken && (plat === 'instagram' || plat === 'all') && !merged.some((c) => c.platform === 'instagram');
   const engineUsed = `${aiEnginePrefix}${sourcesUsed.length ? sourcesUsed.map((s) => s.split(':')[0]).join('+') : `${plat}_live`}`;
 
+  const uniqueErrors = [...new Set(diagErrors.filter(Boolean))];
+  const uniqueWarnings = [...new Set(diagWarnings.filter(Boolean))];
+
   let note = '';
   if (merged.length) {
     const wsSuffix = workspaceMatches.length ? ` (${workspaceMatches.length} matching creator${workspaceMatches.length === 1 ? '' : 's'} already in your workspace shown separately)` : '';
     note = `Discovered ${merged.length} live public creator${merged.length === 1 ? '' : 's'} via ${sourcesUsed.join(', ')}${wsSuffix}.`;
   } else if (needsApifyKey) {
     note = `No live public ${plat} creators returned via free fallback — add or verify your Apify key in Settings → Video Providers for direct live Instagram/TikTok creator search.`;
-  } else if (diagErrors.length) {
-    note = `Live public ${plat} creator search failed: ${diagErrors[0]}`;
+  } else if (uniqueErrors.length) {
+    note = `Live public ${plat} creator search failed: ${uniqueErrors[0]}`;
   } else {
     note = `No live public ${plat} creators matched "${rawQuery}" — try broader keywords or another platform.`;
   }
@@ -3347,8 +3393,8 @@ export async function discoverCreators(
       apifyCachedOnQuota: Boolean(metaApify?.cached),
       needsApifyKey,
       providers: providerDiag,
-      errors: diagErrors,
-      warnings: diagWarnings,
+      errors: uniqueErrors,
+      warnings: uniqueWarnings,
     },
     note,
   };
@@ -3533,20 +3579,23 @@ export async function findLookalikeCreators(
     );
   }
 
-  // Parallel live public discovery queries (cap to 2 queries when using paid Apify to stay fast & within Vercel timeout)
-  const queriesToRun = cleanApifyToken ? fingerprint.queries.slice(0, 2) : fingerprint.queries.slice(0, 3);
+  // Parallel live public discovery queries: use 1 high-signal query when calling Apify on IG/TikTok so lookalikes stay fast (~7-13s, never timing out Vercel!)
+  const lkStartMs = Date.now();
+  const isApifyHeavy = Boolean(cleanApifyToken) && (plat === 'instagram' || plat === 'tiktok' || plat === 'all');
+  const queriesToRun = isApifyHeavy ? fingerprint.queries.slice(0, 1) : fingerprint.queries.slice(0, 2);
   const discResults = await Promise.all(
     queriesToRun.map((q) =>
       discoverCreators(
         { query: q, platform: plat, mode: 'search', limit: Math.max(lim, 12), apifyToken: cleanApifyToken, apifyMeta: metaApify },
         { fetchImpl }
-      ).catch(() => ({ creators: [], sources: [], diagnostics: { errors: [], providers: [] } }))
+      ).catch(() => ({ creators: [], sources: [], diagnostics: { errors: [], warnings: [], providers: [] } }))
     )
   );
 
   const rawPublicCards = [];
   const allSources = new Set();
   const allErrors = new Set();
+  const allWarnings = new Set(metaApify?.transientError && metaApify?.error ? [metaApify.error] : []);
   const allProviders = [];
   for (const dr of discResults) {
     if (Array.isArray(dr?.publicCreators || dr?.creators)) {
@@ -3554,6 +3603,7 @@ export async function findLookalikeCreators(
     }
     for (const s of dr?.sources || []) allSources.add(s);
     for (const e of dr?.diagnostics?.errors || []) allErrors.add(e);
+    for (const w of dr?.diagnostics?.warnings || []) allWarnings.add(w);
     for (const p of dr?.diagnostics?.providers || []) allProviders.push(p);
   }
 
@@ -3626,7 +3676,7 @@ export async function findLookalikeCreators(
   workspaceMatches.sort((a, b) => rankScore(b) - rankScore(a));
   applyBreakout(workspaceMatches);
 
-  if (typeof aiFn === 'function' && ranked.length) {
+  if (typeof aiFn === 'function' && ranked.length && Date.now() - lkStartMs < 11_000) {
     const aiOut = await callAiJson(aiFn, {
       system: 'Return strictly valid JSON only.',
       prompt: `Given seed "${cleanSeed}" (topics: ${fingerprint.topTopics.join(', ')}) and top lookalike creators:\n${ranked.slice(0, 6).map((c) => `${c.handle}: ${c.topVideoTitle || c.description}`).join('\n')}\nReturn JSON: {"rationales": {"@handle": "1 crisp sentence explaining style & audience similarity"}}`,
@@ -3644,7 +3694,11 @@ export async function findLookalikeCreators(
   }
 
   const needsApifyKey = !cleanApifyToken && plat === 'instagram' && ranked.length === 0;
-  const errArr = [...allErrors];
+  const errArr = ranked.length ? [] : [...allErrors];
+  if (ranked.length) {
+    for (const e of allErrors) allWarnings.add(e);
+  }
+  const warnArr = [...allWarnings];
   let note = '';
   if (ranked.length) {
     const wsSuffix = workspaceMatches.length ? ` (${workspaceMatches.length} already-tracked workspace peer${workspaceMatches.length === 1 ? '' : 's'} shown separately)` : '';
@@ -3679,7 +3733,7 @@ export async function findLookalikeCreators(
       needsApifyKey,
       providers: allProviders,
       errors: errArr,
-      warnings: metaApify?.transientError && metaApify?.error ? [metaApify.error] : [],
+      warnings: warnArr,
     },
     note,
   };
@@ -5043,11 +5097,12 @@ export async function globalSearchVideos(
   const runInstagramJob = async (jobLim) => {
     const out = [];
     let primarySource = '';
+    const igErrors = [];
     if (cleanApifyToken) {
       const apRes = await fetchApifyInstagramReels(q, {
         apifyToken: cleanApifyToken,
-        limit: jobLim,
-        timeoutMs: plat === 'all' ? 16_000 : 20_000,
+        limit: Math.min(jobLim, 14),
+        timeoutMs: plat === 'all' ? 14_500 : 18_000,
         fetchImpl,
       });
       providerDiag.push({
@@ -5057,16 +5112,16 @@ export async function globalSearchVideos(
         count: apRes.items.length,
         error: apRes.error || '',
       });
-      if (apRes.error && !apRes.items.length) diagErrors.push(apRes.error);
+      if (apRes.error && !apRes.items.length) igErrors.push(apRes.error);
       if (apRes.items.length) {
         primarySource = 'apify_ig_reels';
         out.push(...apRes.items);
       }
     }
-    if (out.length < Math.min(jobLim, 4)) {
+    if (out.length < Math.min(jobLim, 3)) {
       const webRows = await searchPublicInstagramWebFallback(q, {
         limit: Math.max(6, jobLim - out.length),
-        timeoutMs: 7000,
+        timeoutMs: 5500,
         fetchImpl,
       }).catch(() => []);
       providerDiag.push({
@@ -5081,19 +5136,36 @@ export async function globalSearchVideos(
         out.push(...webRows);
       }
     }
+    if (out.length) {
+      for (const e of igErrors) diagWarnings.push(e);
+    } else {
+      for (const e of igErrors) diagErrors.push(e);
+    }
     return { sourceName: primarySource || 'web_ig_reels', rows: out };
   };
 
   const runTikTokJob = async (jobLim) => {
     const out = [];
     let primarySource = '';
-    if (cleanApifyToken) {
-      const apRes = await fetchApifyTikTokVideos(q, {
-        apifyToken: cleanApifyToken,
-        limit: jobLim,
-        timeoutMs: plat === 'all' ? 16_000 : 20_000,
+    const ttErrors = [];
+    // Run Apify TikTok ($0.50 cap) AND live zero-key TikWM/Bing fallback IN PARALLEL so TikTok stays fast & resilient against rate limits
+    const [apRes, fbRows] = await Promise.all([
+      cleanApifyToken
+        ? fetchApifyTikTokVideos(q, {
+            apifyToken: cleanApifyToken,
+            limit: Math.min(jobLim, 12),
+            timeoutMs: plat === 'all' ? 13_500 : 15_000,
+            fetchImpl,
+          }).catch((err) => ({ ok: false, items: [], error: String(err?.message || 'TikTok Apify request failed') }))
+        : Promise.resolve(null),
+      searchPublicTikTokWebFallback(q, {
+        limit: Math.min(jobLim, 14),
+        timeoutMs: 7500,
         fetchImpl,
-      });
+      }).catch(() => []),
+    ]);
+
+    if (apRes) {
       providerDiag.push({
         provider: 'apify_tiktok',
         platform: 'tiktok',
@@ -5101,30 +5173,31 @@ export async function globalSearchVideos(
         count: apRes.items.length,
         error: apRes.error || '',
       });
-      if (apRes.error && !apRes.items.length) diagErrors.push(apRes.error);
       if (apRes.items.length) {
         primarySource = 'apify_tiktok';
         out.push(...apRes.items);
+      } else if (apRes.error) {
+        ttErrors.push(apRes.error);
       }
     }
-    if (out.length < Math.min(jobLim, 6)) {
-      const fbRows = await searchPublicTikTokWebFallback(q, {
-        limit: Math.max(8, jobLim - out.length),
-        timeoutMs: 8000,
-        fetchImpl,
-      }).catch(() => []);
-      const fbSource = fbRows.some((r) => r.source === 'live_tiktok') ? 'live_tiktok' : 'web_tiktok';
-      providerDiag.push({
-        provider: fbSource,
-        platform: 'tiktok',
-        ok: fbRows.length > 0,
-        count: fbRows.length,
-        error: '',
-      });
-      if (fbRows.length) {
-        if (!primarySource) primarySource = fbSource;
-        out.push(...fbRows);
-      }
+
+    const fbSource = fbRows.some((r) => r.source === 'live_tiktok') ? 'live_tiktok' : 'web_tiktok';
+    providerDiag.push({
+      provider: fbSource,
+      platform: 'tiktok',
+      ok: fbRows.length > 0,
+      count: fbRows.length,
+      error: '',
+    });
+    if (fbRows.length) {
+      if (!primarySource) primarySource = fbSource;
+      out.push(...fbRows);
+    }
+
+    if (out.length) {
+      for (const e of ttErrors) diagWarnings.push(e);
+    } else {
+      for (const e of ttErrors) diagErrors.push(e);
     }
     return { sourceName: primarySource || 'live_tiktok', rows: out };
   };
@@ -5261,6 +5334,8 @@ export async function globalSearchVideos(
     if (!wm.band_label) wm.band_label = wm.ratio >= 5 ? 'Mega Outlier' : wm.ratio >= 2 ? 'Outlier' : 'Baseline';
   }
 
+  const uniqueErrors = [...new Set(diagErrors.filter(Boolean))];
+  const uniqueWarnings = [...new Set(diagWarnings.filter(Boolean))];
   const needsApifyKey = !cleanApifyToken && plat === 'instagram' && finalItems.length === 0;
   let note = '';
   if (finalItems.length) {
@@ -5270,8 +5345,8 @@ export async function globalSearchVideos(
     note = `Found ${finalItems.length} live public video${finalItems.length === 1 ? '' : 's'} across ${sourcesUsed.join(', ')} (Outlier score computed vs ${batchMedian.toLocaleString()} baseline)${wsHint}.`;
   } else if (needsApifyKey) {
     note = 'No live Instagram Reels returned via free web fallback — add your Apify token in Settings → Video Providers to unlock direct live Instagram Reels search.';
-  } else if (diagErrors.length) {
-    note = `Live public search failed: ${diagErrors[0]}`;
+  } else if (uniqueErrors.length) {
+    note = `Live public search failed: ${uniqueErrors[0]}`;
   } else {
     note = `No live public ${plat === 'all' ? '' : `${plat} `}videos returned for "${q}" — try broader keywords or switch platform.`;
   }
@@ -5294,8 +5369,8 @@ export async function globalSearchVideos(
       apifyCachedOnQuota: Boolean(metaApify?.cached),
       needsApifyKey,
       providers: providerDiag,
-      errors: diagErrors,
-      warnings: diagWarnings,
+      errors: uniqueErrors,
+      warnings: uniqueWarnings,
     },
     note,
   };

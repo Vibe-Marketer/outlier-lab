@@ -688,7 +688,135 @@ test('server.js public search/discover/lookalike routes resolve saved Apify keys
   }
 });
 
-/* ─────────────────────────── 6. LIVE PUBLIC NETWORK VERIFICATION ─────────────────────────── */
+/* ─────────────────────────── 6. PROD REGRESSION TESTS (#46) ─────────────────────────── */
+
+test('prod #46 regressions: IG compact-hashtag runs FIRST, TikTok Apify sends >=$0.50 cap + auto-floor retry, and IG Discover/Lookalikes run in parallel', async () => {
+  const token = 'apify_api_prod46_secret';
+  const igCalls = [];
+  const ttUrls = [];
+  let inFlightIg = 0;
+  let maxConcurrentIg = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('apify~instagram-hashtag-scraper')) {
+      inFlightIg++;
+      maxConcurrentIg = Math.max(maxConcurrentIg, inFlightIg);
+      const body = JSON.parse(init.body);
+      igCalls.push({ url: u, body });
+      await new Promise((r) => setTimeout(r, 25));
+      inFlightIg--;
+      return makeResponse([
+        {
+          shortCode: 'FAST_IG_1',
+          type: 'Video',
+          caption: 'Real estate AI agent demo #realestate',
+          ownerUsername: 'fast_ig_creator',
+          ownerFullName: 'Fast IG Creator',
+          videoPlayCount: 510000,
+          likesCount: 24000,
+          commentsCount: 890,
+          followersCount: 45000,
+        },
+      ]);
+    }
+    if (u.includes('apify~instagram-search-scraper')) {
+      inFlightIg++;
+      maxConcurrentIg = Math.max(maxConcurrentIg, inFlightIg);
+      await new Promise((r) => setTimeout(r, 25));
+      inFlightIg--;
+      return makeResponse([
+        { username: 'ig_search_user', fullName: 'IG Search User', followersCount: 88000, biography: 'Real estate Reels' },
+      ]);
+    }
+    if (u.includes('clockworks~tiktok-scraper')) {
+      ttUrls.push(u);
+      return makeResponse([
+        {
+          id: '7699001122',
+          text: 'Real estate AI agents walkthrough #realestate',
+          webVideoUrl: 'https://www.tiktok.com/@ttpro/video/7699001122',
+          playCount: 310000,
+          diggCount: 19000,
+          commentCount: 420,
+          shareCount: 1200,
+          authorMeta: { name: 'ttpro', nickName: 'TT Pro', fans: 52000 },
+          videoMeta: { duration: 35, coverUrl: 'https://cdn.example.test/ttpro.jpg' },
+        },
+      ]);
+    }
+    return makeResponse('', { status: 404 });
+  };
+
+  // 1. Single-platform IG Reels "real estate" must run compact hashtag FIRST (keywordSearch: false, hashtags: ['realestate'])
+  const igRes = await globalSearchVideos(
+    { query: 'real estate', platform: 'instagram', limit: 24, apifyToken: token },
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(igRes.ok, true);
+  assert.equal(igRes.count, 1);
+  assert.equal(igCalls.length, 1, 'should succeed on first compact-hashtag call without wasting time on keywordSearch:true');
+  assert.deepEqual(igCalls[0].body.hashtags, ['realestate']);
+  assert.equal(igCalls[0].body.keywordSearch, false);
+  assert.ok(igCalls[0].body.resultsLimit <= 14);
+  assert.match(igCalls[0].url, /maxTotalChargeUsd=0\.25/);
+
+  // 2. TikTok Apify must send maxTotalChargeUsd=0.5 (meeting Apify's $0.50 minimum!)
+  const ttRes = await globalSearchVideos(
+    { query: 'real estate', platform: 'tiktok', limit: 24, apifyToken: token },
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(ttRes.ok, true);
+  assert.equal(ttRes.count, 1);
+  assert.equal(ttUrls.length, 1);
+  assert.match(ttUrls[0], /maxTotalChargeUsd=0\.5\b/);
+
+  // 3. runApifyActorSync auto-retries once if Apify ever rejects a lower charge ceiling with HTTP 400 minimum floor
+  const retryUrls = [];
+  const retryOut = await runApifyActorSync(
+    'clockworks~tiktok-scraper',
+    { searchQueries: ['test'] },
+    {
+      token,
+      maxTotalChargeUsd: 0.1,
+      timeoutMs: 12_000,
+      fetchImpl: async (u) => {
+        retryUrls.push(String(u));
+        if (String(u).includes('maxTotalChargeUsd=0.1')) {
+          return makeResponse({ error: { message: 'Maximum cost per run is less than the allowed minimum of $0.50.' } }, { status: 400 });
+        }
+        return makeResponse([{ id: 'retried_1' }]);
+      },
+    }
+  );
+  assert.equal(retryOut.ok, true);
+  assert.equal(retryOut.items.length, 1);
+  assert.equal(retryUrls.length, 2);
+  assert.match(retryUrls[1], /maxTotalChargeUsd=0\.5\b/);
+
+  // 4. IG Discover Creators runs search-scraper AND hashtag-scraper IN PARALLEL (never sequentially!)
+  maxConcurrentIg = 0;
+  const igDisc = await discoverCreators(
+    { query: 'real estate', platform: 'instagram', mode: 'search', limit: 10, apifyToken: token },
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(igDisc.ok, true);
+  assert.ok(maxConcurrentIg >= 2, `IG discovery actors must run concurrently (observed maxConcurrent=${maxConcurrentIg})`);
+  assert.ok(igDisc.creators.some((c) => c.handle === '@ig_search_user'));
+  assert.ok(igDisc.creators.some((c) => c.handle === '@fast_ig_creator'));
+
+  // 5. IG Lookalikes runs single high-signal Apify discovery query (fast bounded execution)
+  igCalls.length = 0;
+  const lk = await findLookalikeCreators(
+    { seed: 'real estate investing', platform: 'instagram', limit: 8, apifyToken: token },
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(lk.ok, true);
+  assert.equal(igCalls.length, 1, 'Apify IG lookalikes should run 1 bounded query instead of fanning out slow duplicate actor runs');
+  assert.ok(lk.creators.some((c) => c.handle === '@fast_ig_creator' || c.handle === '@ig_search_user'));
+});
+
+/* ─────────────────────────── 7. LIVE PUBLIC NETWORK VERIFICATION ─────────────────────────── */
 
 test('live public search sanity: YouTube Shorts and TikTok return real external public results with zero API keys', async (t) => {
   let ytRes;

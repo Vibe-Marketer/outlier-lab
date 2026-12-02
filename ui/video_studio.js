@@ -3420,84 +3420,157 @@
     const platform = String(opts.platform || res?.platform || "all").toLowerCase();
     const publicCount = Number(opts.publicCount ?? 0);
     const diag = res?.diagnostics && typeof res.diagnostics === "object" ? res.diagnostics : null;
-    const providerErrors = [];
-    if (Array.isArray(res?.errors)) res.errors.forEach((e) => { const s = readableText(e, "").trim(); if (s) providerErrors.push(s); });
-    if (Array.isArray(res?.providerErrors)) res.providerErrors.forEach((e) => { const s = readableText(e, "").trim(); if (s) providerErrors.push(s); });
+    const rawMessages = [];
+    const pushMsg = (msg) => {
+      const s = readableText(msg, "").replace(/\s+/g, " ").trim();
+      if (s) rawMessages.push(s);
+    };
+
+    if (Array.isArray(res?.errors)) res.errors.forEach(pushMsg);
+    if (Array.isArray(res?.providerErrors)) res.providerErrors.forEach(pushMsg);
     if (diag) {
-      if (Array.isArray(diag.errors)) diag.errors.forEach((e) => { const s = readableText(e, "").trim(); if (s) providerErrors.push(s); });
+      if (Array.isArray(diag.errors)) diag.errors.forEach(pushMsg);
       if (Array.isArray(diag.providers)) {
         diag.providers.forEach((p) => {
           if (p && p.ok === false && p.error) {
-            providerErrors.push(`${p.provider || p.platform || "provider"}: ${readableText(p.error, "")}`);
+            const rawErr = readableText(p.error, "").replace(/\s+/g, " ").trim();
+            const prov = String(p.provider || p.platform || "").trim();
+            if (!rawErr) return;
+            // Avoid double-prefixing if the error already mentions the provider
+            const alreadyMentions = prov && rawErr.toLowerCase().includes(prov.replace(/_/g, " ").toLowerCase());
+            pushMsg(prov && !alreadyMentions ? `${prov}: ${rawErr}` : rawErr);
           }
         });
       }
-      if (diag.apifyError) providerErrors.push(`Apify: ${readableText(diag.apifyError, "")}`);
-      if (diag.error) providerErrors.push(readableText(diag.error, ""));
-      if (Array.isArray(diag.warnings)) diag.warnings.forEach((w) => { const s = readableText(w, "").trim(); if (s) providerErrors.push(s); });
+      if (diag.apifyError) pushMsg(`Apify: ${readableText(diag.apifyError, "")}`);
+      if (diag.error) pushMsg(diag.error);
+      if (Array.isArray(diag.warnings)) diag.warnings.forEach(pushMsg);
     }
-    const dedupErrors = Array.from(new Set(providerErrors.filter(Boolean)));
-    const errText = readableText(res?.error || (res?.ok === false ? res?.message : ""), "").trim();
-    const noteText = readableText(res?.note || res?.message || "", "").trim();
-    const combined = [errText, ...dedupErrors, noteText].filter(Boolean).join(" · ");
-    const apifyFlag = Boolean(
-      res?.requiresApify ||
-      res?.apifyRequired ||
-      diag?.needsApifyKey ||
-      diag?.requiresApify ||
-      diag?.apifyRequired ||
-      diag?.apifyConfigured === false ||
-      /apify|api\s*key|token\s+(missing|expired|invalid|required)|configure.*provider|settings.*video/i.test(combined)
+
+    const coreFingerprint = (s) => String(s || "")
+      .replace(/^[a-z0-9_~.-]+:\s*/i, "")
+      .replace(/^apify\s+/i, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+
+    const dedupeMessages = (list) => {
+      const kept = [];
+      for (const item of list) {
+        const clean = String(item || "").replace(/\s+/g, " ").trim();
+        if (!clean) continue;
+        const fp = coreFingerprint(clean);
+        if (!fp) continue;
+        const dupIdx = kept.findIndex((existing) => {
+          const efp = coreFingerprint(existing);
+          return efp === fp || efp.includes(fp) || fp.includes(efp);
+        });
+        if (dupIdx === -1) {
+          kept.push(clean);
+        } else if (clean.length < kept[dupIdx].length && coreFingerprint(clean) === coreFingerprint(kept[dupIdx])) {
+          // Prefer cleaner un-duplicated phrasing when fingerprints are identical
+          kept[dupIdx] = clean;
+        }
+      }
+      return kept;
+    };
+
+    const dedupErrors = dedupeMessages(rawMessages);
+    const errText = readableText(res?.error || (res?.ok === false ? res?.message : ""), "").replace(/\s+/g, " ").trim();
+    const noteText = readableText(res?.note || res?.message || "", "").replace(/\s+/g, " ").trim();
+    const combinedList = dedupeMessages([errText, ...dedupErrors]);
+    // Only include noteText if it adds genuinely new information not already in errors
+    if (noteText) {
+      const noteFp = coreFingerprint(noteText);
+      const alreadyCovered = combinedList.some((m) => {
+        const mfp = coreFingerprint(m);
+        return mfp === noteFp || noteFp.includes(mfp) || mfp.includes(noteFp);
+      });
+      if (!alreadyCovered && !combinedList.length) {
+        combinedList.push(noteText);
+      }
+    }
+    const detailText = combinedList.join(" · ");
+    const scanText = [errText, ...dedupErrors, noteText].filter(Boolean).join(" ");
+
+    const apifyConfigured = diag?.apifyConfigured === true;
+    const explicitNeedsKey = Boolean(
+      diag?.needsApifyKey === true ||
+      res?.requiresApify === true ||
+      res?.apifyRequired === true ||
+      diag?.requiresApify === true ||
+      diag?.apifyRequired === true ||
+      diag?.apifyConfigured === false
+    );
+    const needsApifyKey = !apifyConfigured && explicitNeedsKey;
+    const hasAuthOrBillingError = Boolean(
+      /\b(401|402|403)\b|unauthorized|invalid\s+(token|api\s*key|key)|token\s+(missing|expired|invalid|required)|missing\s+apify|insufficient\s+(credit|balance|quota)|payment\s+required/i.test(scanText)
     );
     const hasHardError = Boolean(opts.thrownError || res?.ok === false || errText);
-    const isSocialPlat = ["instagram", "reels", "tiktok", "facebook", "all"].includes(platform);
 
     if (opts.thrownError) {
+      const thrownMsg = readableText(opts.thrownError, "Could not reach live public search — check your connection and try again.");
+      const thrownNeedsSettings = needsApifyKey || /\b(401|402|403)\b|apify|token|api\s*key/i.test(thrownMsg);
       return {
         show: true,
         tone: "vs-tint-amber",
-        title: "Live Public Search Request Failed",
-        detail: readableText(opts.thrownError, "Could not reach live public search — check your connection or Video Providers in Settings."),
-        needsSettings: true,
+        title: "Live Public Search Issue",
+        detail: thrownMsg,
+        needsSettings: thrownNeedsSettings,
+        settingsCtaLabel: needsApifyKey ? "⚙ Open Settings → Video Providers" : "⚙ Check Video Providers",
       };
     }
     if (hasHardError) {
       return {
         show: true,
         tone: "vs-tint-amber",
-        title: apifyFlag ? "Apify / Live Search Provider Attention Required" : "Live Public Search Warning",
-        detail: combined || "Live public search returned an error.",
-        needsSettings: apifyFlag || isSocialPlat,
+        title: needsApifyKey ? "Connect Apify in Settings for Live Search" : "Live Public Search Issue",
+        detail: detailText || "Live public search returned an error.",
+        needsSettings: needsApifyKey || hasAuthOrBillingError,
+        settingsCtaLabel: needsApifyKey ? "⚙ Open Settings → Video Providers" : "⚙ Check Video Providers",
       };
     }
     if (publicCount === 0 && opts.searched) {
+      if (needsApifyKey) {
+        return {
+          show: true,
+          tone: "vs-tint-butter",
+          title: "Connect Apify in Settings for Deeper Instagram Reels & TikTok Search",
+          detail: detailText || `No live external ${platform === "all" ? "public" : platform} results matched this query. Add your Apify token in Settings → Video Providers.`,
+          needsSettings: true,
+          settingsCtaLabel: "⚙ Open Settings → Video Providers",
+        };
+      }
       return {
         show: true,
         tone: "vs-tint-butter",
-        title: apifyFlag ? "Connect Apify in Settings for Deeper Instagram Reels & TikTok Search" : "No Live Public Results Returned for This Query",
-        detail: combined || `No live external ${platform === "all" ? "public" : platform} results matched this query. Try broader keywords or verify your Apify token in Settings → Video Providers.`,
-        needsSettings: apifyFlag || isSocialPlat,
+        title: dedupErrors.length ? "Live Public Search Issue" : "No Live Public Results Returned for This Query",
+        detail: detailText || `No live external ${platform === "all" ? "public" : platform} results matched this query. Try broader keywords or switch platforms.`,
+        needsSettings: hasAuthOrBillingError,
+        settingsCtaLabel: "⚙ Check Video Providers",
       };
     }
-    if (apifyFlag && (dedupErrors.length > 0 || diag?.needsApifyKey)) {
+    if (needsApifyKey && (dedupErrors.length > 0 || diag?.needsApifyKey === true)) {
       return {
         show: true,
         tone: "vs-tint-butter",
         title: "Running on Public Web Fallback — Connect Apify for Richer Reels & TikTok Stats",
-        detail: dedupErrors.join(" · ") || "Add or verify your Apify key in Settings → Video Providers for full live views, likes, and creator metadata on Instagram Reels & TikTok.",
+        detail: dedupErrors.join(" · ") || "Add your Apify key in Settings → Video Providers for full live views, likes, and creator metadata on Instagram Reels & TikTok.",
         needsSettings: true,
+        settingsCtaLabel: "⚙ Open Settings → Video Providers",
       };
     }
     if (dedupErrors.length > 0) {
       return {
         show: true,
         tone: "vs-tint-butter",
-        title: "Partial Live Search Diagnostics",
+        title: "Live Provider Warning",
         detail: dedupErrors.join(" · "),
-        needsSettings: apifyFlag,
+        needsSettings: hasAuthOrBillingError,
+        settingsCtaLabel: "⚙ Check Video Providers",
       };
     }
-    return { show: false, tone: "", title: "", detail: "", needsSettings: false };
+    return { show: false, tone: "", title: "", detail: "", needsSettings: false, settingsCtaLabel: "" };
   }
 
   function splitPublicAndWorkspaceResults(res) {
@@ -3738,7 +3811,7 @@
                     <strong>⚠ ${esc(alertInfo.title)}</strong>
                     <div class="vs-muted-sm vs-mt-4">${esc(alertInfo.detail)}</div>
                   </div>
-                  ${alertInfo.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-gs-open-settings">⚙ Open Settings → Video Providers</button>` : ""}
+                  ${alertInfo.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-gs-open-settings">${esc(alertInfo.settingsCtaLabel || "⚙ Open Settings → Video Providers")}</button>` : ""}
                 </div>
               </div>
             ` : ""}
@@ -3826,8 +3899,8 @@
           gs.items = [];
           gs.workspaceMatches = [];
           gs.batchMedianViews = 0;
-          gs.error = readableText(err, "Global search failed — check your connection or Video Providers in Settings.");
-          gs.needsSettings = true;
+          gs.error = readableText(err, "Global search failed — check your connection and try again.");
+          gs.needsSettings = false;
           toast(gs.error, "error");
         } finally {
           gs.loading = false;
@@ -6853,7 +6926,7 @@
       chanState.lookalikeResults = [];
       chanState.lookalikeWorkspaceMatches = [];
       chanState.lookalikeError = readableText(err, "Could not reach /api/creators/lookalikes");
-      chanState.lookalikeNeedsSettings = true;
+      chanState.lookalikeNeedsSettings = false;
       toast(chanState.lookalikeError, "error");
     } finally {
       chanState.lookalikeLoading = false;
@@ -6955,7 +7028,7 @@
       chanState.results = [];
       chanState.workspaceMatches = [];
       chanState.error = readableText(err, "Could not reach /api/discover/creators");
-      chanState.needsSettings = true;
+      chanState.needsSettings = false;
     } finally {
       chanState.loading = false;
       renderChannels(container, true);
@@ -7096,7 +7169,7 @@
                           <strong>⚠ ${esc(laAlert.title)}</strong>
                           <div class="vs-muted-sm vs-mt-4">${esc(laAlert.detail)}</div>
                         </div>
-                        ${laAlert.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" data-ch-open-settings>⚙ Open Settings → Video Providers</button>` : ""}
+                        ${laAlert.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" data-ch-open-settings>${esc(laAlert.settingsCtaLabel || "⚙ Open Settings → Video Providers")}</button>` : ""}
                       </div>
                     </div>`;
                 }
@@ -7296,7 +7369,7 @@
                           <strong>⚠ ${esc(discAlert.title)}</strong>
                           <div class="vs-muted-sm vs-mt-4">${esc(discAlert.detail)}</div>
                         </div>
-                        ${discAlert.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" data-ch-open-settings>⚙ Open Settings → Video Providers</button>` : ""}
+                        ${discAlert.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" data-ch-open-settings>${esc(discAlert.settingsCtaLabel || "⚙ Open Settings → Video Providers")}</button>` : ""}
                       </div>
                     </div>`;
                 }

@@ -237,7 +237,88 @@ test('Live Public Source badges, card actions, and Apify/Settings diagnostics al
 
   assert.equal(alertInfo.show, true);
   assert.equal(alertInfo.needsSettings, true);
+  assert.match(alertInfo.title, /Connect Apify/i);
+  assert.equal(alertInfo.settingsCtaLabel, '⚙ Open Settings → Video Providers');
   assert.match(alertInfo.detail, /Apify token missing/);
+});
+
+test('Apify configured provider errors NEVER say "Connect Apify" and deduplicate repeated error strings', () => {
+  const { helpers } = loadVideoStudioInSandbox();
+
+  // Case 1: Apify IS configured (apifyConfigured: true, needsApifyKey: false), single-platform timeout with repeated error across errors/providers/note
+  const igTimeoutAlert = helpers.extractSearchAlert({
+    ok: true,
+    items: [],
+    platform: 'instagram',
+    note: 'Apify apify~instagram-hashtag-scraper timed out after 8s',
+    diagnostics: {
+      apifyConfigured: true,
+      apifySource: 'saved',
+      needsApifyKey: false,
+      providers: [
+        { provider: 'apify_ig_reels', platform: 'instagram', ok: false, count: 0, error: 'Apify apify~instagram-hashtag-scraper timed out after 8s' },
+      ],
+      errors: [
+        'Apify apify~instagram-hashtag-scraper timed out after 8s',
+        'apify_ig_reels: Apify apify~instagram-hashtag-scraper timed out after 8s',
+      ],
+      warnings: [],
+    },
+  }, { platform: 'instagram', publicCount: 0, searched: true });
+
+  assert.equal(igTimeoutAlert.show, true);
+  assert.equal(igTimeoutAlert.title, 'Live Public Search Issue');
+  assert.doesNotMatch(igTimeoutAlert.title, /Connect Apify/i);
+  assert.equal(igTimeoutAlert.needsSettings, false);
+  const timeoutOccurrences = (igTimeoutAlert.detail.match(/timed out after 8s/gi) || []).length;
+  assert.equal(timeoutOccurrences, 1, `Expected timeout message once, got ${timeoutOccurrences} in "${igTimeoutAlert.detail}"`);
+
+  // Case 2: Apify IS configured, partial results returned (e.g. live_tiktok:18) + apify_tiktok 400 error repeated
+  const partialWarning = helpers.extractSearchAlert({
+    ok: true,
+    items: [{ shortCode: 'ti_1' }],
+    platform: 'tiktok',
+    diagnostics: {
+      apifyConfigured: true,
+      apifySource: 'saved',
+      needsApifyKey: false,
+      providers: [
+        { provider: 'apify_tiktok', platform: 'tiktok', ok: false, count: 0, error: 'HTTP 400: Maximum cost per run is less than the allowed minimum of $0.50' },
+      ],
+      errors: [
+        'apify_tiktok: HTTP 400: Maximum cost per run is less than the allowed minimum of $0.50',
+      ],
+      warnings: [],
+    },
+  }, { platform: 'tiktok', publicCount: 18, searched: true });
+
+  assert.equal(partialWarning.show, true);
+  assert.equal(partialWarning.title, 'Live Provider Warning');
+  assert.doesNotMatch(partialWarning.title, /Connect Apify/i);
+  assert.equal(partialWarning.needsSettings, false);
+  const costOccurrences = (partialWarning.detail.match(/Maximum cost per run/gi) || []).length;
+  assert.equal(costOccurrences, 1, `Expected cost error once, got ${costOccurrences} in "${partialWarning.detail}"`);
+
+  // Case 3: Apify IS configured, but returns 401/402 auth/billing error -> shows "Check Video Providers" CTA without saying "Connect Apify"
+  const authAlert = helpers.extractSearchAlert({
+    ok: true,
+    items: [],
+    platform: 'instagram',
+    diagnostics: {
+      apifyConfigured: true,
+      needsApifyKey: false,
+      providers: [
+        { provider: 'apify_ig_reels', platform: 'instagram', ok: false, count: 0, error: 'HTTP 401 Unauthorized: invalid token' },
+      ],
+      errors: ['HTTP 401 Unauthorized: invalid token'],
+      warnings: [],
+    },
+  }, { platform: 'instagram', publicCount: 0, searched: true });
+
+  assert.equal(authAlert.show, true);
+  assert.equal(authAlert.title, 'Live Public Search Issue');
+  assert.equal(authAlert.needsSettings, true);
+  assert.equal(authAlert.settingsCtaLabel, '⚙ Check Video Providers');
 });
 
 test('Uninspected null dimensions render muted "— (Not Inspected)" instead of red 0/100', () => {

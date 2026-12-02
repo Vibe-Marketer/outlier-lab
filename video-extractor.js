@@ -131,7 +131,7 @@ export async function resolveVideoProviderCredential(
 export async function runApifyActorSync(
   actorId,
   input = {},
-  { token = '', timeoutMs = 19_000, maxTotalChargeUsd = 0.08, fetchImpl = fetch } = {}
+  { token = '', timeoutMs = 19_000, maxTotalChargeUsd = 0.25, fetchImpl = fetch } = {}
 ) {
   const cleanToken = String(token || '').trim();
   if (!cleanToken) {
@@ -141,14 +141,17 @@ export async function runApifyActorSync(
   if (!cleanActor) {
     return { ok: false, status: 0, items: [], error: 'Missing Apify actor ID.' };
   }
-  const actorTimeoutSec = Math.max(8, Math.min(45, Math.floor((Number(timeoutMs) || 19_000) / 1000) - 2));
-  const qs = new URLSearchParams({
-    maxTotalChargeUsd: String(Number(maxTotalChargeUsd || 0.08)),
-    timeout: String(actorTimeoutSec),
-  });
-  const endpoint = `https://api.apify.com/v2/acts/${encodeURIComponent(cleanActor)}/run-sync-get-dataset-items?${qs.toString()}`;
+  const t0 = Date.now();
+  const totalBudgetMs = Math.max(4_000, Number(timeoutMs) || 19_000);
   const scrub = (s) => (cleanToken ? String(s || '').split(cleanToken).join('[REDACTED]') : String(s || ''));
-  try {
+
+  const attempt = async (chargeUsd, remMs) => {
+    const actorTimeoutSec = Math.max(6, Math.min(45, Math.floor(remMs / 1000) - 2));
+    const qs = new URLSearchParams({
+      maxTotalChargeUsd: String(Number(chargeUsd || 0.25)),
+      timeout: String(actorTimeoutSec),
+    });
+    const endpoint = `https://api.apify.com/v2/acts/${encodeURIComponent(cleanActor)}/run-sync-get-dataset-items?${qs.toString()}`;
     const res = await fetchImpl(endpoint, {
       method: 'POST',
       headers: {
@@ -157,16 +160,33 @@ export async function runApifyActorSync(
         Authorization: `Bearer ${cleanToken}`,
       },
       body: JSON.stringify(input && typeof input === 'object' ? input : {}),
-      signal: AbortSignal.timeout(Math.max(4_000, Number(timeoutMs) || 19_000)),
+      signal: AbortSignal.timeout(Math.max(3_500, remMs)),
     });
     if (!res.ok) {
       let detail = '';
       try {
         const errBody = await res.json();
-        detail = String(errBody?.error?.message || errBody?.message || '').trim().slice(0, 140);
+        detail = String(errBody?.error?.message || errBody?.message || '').trim().slice(0, 180);
       } catch {
         detail = '';
       }
+      return { res, detail, raw: null };
+    }
+    const raw = await res.json().catch(() => []);
+    return { res, detail: '', raw };
+  };
+
+  try {
+    let { res, detail, raw } = await attempt(maxTotalChargeUsd, totalBudgetMs);
+    // If Apify rejects a too-low maxTotalChargeUsd floor (e.g. $0.50 minimum on Pay-Per-Event actors), retry once at that exact floor (capped <= $1.00).
+    if (!res.ok && res.status === 400 && /minimum of \$?(\d+(?:\.\d+)?)/i.test(detail)) {
+      const minFloor = Number.parseFloat(detail.match(/minimum of \$?(\d+(?:\.\d+)?)/i)[1]);
+      const remMs = totalBudgetMs - (Date.now() - t0);
+      if (Number.isFinite(minFloor) && minFloor > Number(maxTotalChargeUsd || 0) && minFloor <= 1.0 && remMs >= 5_000) {
+        ({ res, detail, raw } = await attempt(minFloor, remMs));
+      }
+    }
+    if (!res.ok) {
       const statusHint =
         res.status === 401
           ? 'invalid or revoked Apify API token'
@@ -186,7 +206,6 @@ export async function runApifyActorSync(
         error: scrub(`Apify ${cleanActor} HTTP ${res.status}: ${detail || statusHint}`),
       };
     }
-    const raw = await res.json().catch(() => []);
     const arr = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
     const firstErr = arr.find((it) => it && typeof it === 'object' && it.error && Object.keys(it).length <= 4);
     const valid = arr.filter((it) => it && typeof it === 'object' && !it.error);
@@ -201,7 +220,7 @@ export async function runApifyActorSync(
     return { ok: true, status: res.status, items: valid, error: '' };
   } catch (err) {
     const msg = scrub(err?.name === 'TimeoutError' || /timeout|aborted/i.test(String(err?.message || ''))
-      ? `Apify ${cleanActor} timed out after ${Math.round((Number(timeoutMs) || 19_000) / 1000)}s`
+      ? `Apify ${cleanActor} timed out after ${Math.round(totalBudgetMs / 1000)}s`
       : `Apify ${cleanActor} network error: ${String(err?.message || 'failed').slice(0, 140)}`);
     return { ok: false, status: 0, items: [], error: msg };
   }
