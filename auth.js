@@ -133,6 +133,15 @@ export function createAuthGate({ getClient, proceed, env = process.env, now = Da
         return proceed({ headers: privateHeaders });
       }
     }
+    if (request.method === 'GET' && /^\/api\/bridge\/media\/[a-zA-Z0-9_-]+$/.test(url.pathname)) {
+      if (!extractBridgeToken(request)) {
+        return new Response(JSON.stringify({ ok: false, message: 'Unauthorized bridge token.' }), {
+          status: 401,
+          headers: { ...privateHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      }
+      return proceed({ headers: privateHeaders });
+    }
     // Narrow ZeroDrive & OpenRouter OAuth callbacks (single-use server PKCE state + code)
     // and signed ZeroDrive webhook route. All other /api/* routes stay behind Clerk.
     if (

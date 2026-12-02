@@ -13,6 +13,7 @@ import {
   completeBridgeJob,
   createPairingCode,
   disconnectBridge,
+  dispatchToBridge,
   extractBridgeTokenFromHeaders,
   extractJsonFromText,
   formatBrainContext,
@@ -37,11 +38,24 @@ import {
   getPersistenceMode,
   getStorageStatus,
   loadAppDoc,
+  loadDurableDoc,
   putAccessAllowlistDoc,
   putOpenRouterOAuthState,
   saveAppDoc,
+  saveDurableDoc,
 } from './bridge-store.js';
 import { generateBridgeScript } from './bridge-script.js';
+import { buildGroundingPacket } from './niche-engine.js';
+import {
+  autoMatchSyncedOutcomes,
+  deletePrediction as deleteCoachPrediction,
+  formatCoachMemoryForPrompt,
+  getCoachState,
+  lockBlindPrediction,
+  recordActualOutcome,
+  runBlindBacktest,
+  runPostMortem,
+} from './coach-engine.js';
 import {
   ZeroDriveStorageAdapter,
   ZeroDriveStorageError,
@@ -417,6 +431,65 @@ app.post('/api/bridge/result', async (req, res) => {
   }
 });
 
+app.get('/api/bridge/media/:draftId', async (req, res) => {
+  try {
+    const bridge = await authenticateBridgeToken(req.headers);
+    if (!bridge) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized bridge token.' });
+    }
+    const draftId = safeDraftId(req.params.draftId || '');
+    const drafts = await loadDraftsIndex();
+    const draft = drafts.find((d) => d.draftId === draftId);
+    if (!draft || !Array.isArray(draft.versions) || !draft.versions.length) {
+      return res.status(404).json({ ok: false, message: 'Draft video not found.' });
+    }
+    if (bridge.workspaceId && draft.workspaceId && bridge.workspaceId !== draft.workspaceId && bridge.scope === 'workspace') {
+      return res.status(403).json({ ok: false, message: 'Bridge device does not belong to this workspace.' });
+    }
+    const latestVer = draft.versions[draft.versions.length - 1];
+    // ZeroDrive-backed drafts: mint a direct presigned download URL and redirect
+    if (latestVer.storageProvider === 'zerodrive' || latestVer.mediaRef?.path) {
+      const caller = {
+        userId: bridge.ownerUid || latestVer.createdByUid || '',
+        email: bridge.ownerEmail || '',
+        provider: 'bridge_device',
+      };
+      const adapter = new ZeroDriveStorageAdapter({ workspaceId: draft.workspaceId || 'aisimple', caller });
+      const streamInfo = await adapter.getStreamUrl(latestVer.mediaRef?.path || latestVer.objectKey || '', {
+        driveId: latestVer.mediaRef?.drive_id || '',
+      });
+      if (streamInfo?.url) {
+        res.set('Cache-Control', 'no-store');
+        return res.redirect(302, streamInfo.url);
+      }
+    }
+    // Local clip or draft file stored on server
+    let diskPath = '';
+    if (latestVer.localPath) {
+      const resolved = path.resolve(String(latestVer.localPath));
+      if (resolved.startsWith(CLIPS_DIR + path.sep) || resolved.startsWith(DRAFTS_DIR + path.sep)) {
+        diskPath = resolved;
+      }
+    } else if (typeof latestVer.videoUrl === 'string' && latestVer.videoUrl.startsWith('/clips/')) {
+      const rel = decodeURIComponent(latestVer.videoUrl.slice('/clips/'.length));
+      const resolved = path.resolve(CLIPS_DIR, rel);
+      if (resolved.startsWith(CLIPS_DIR + path.sep)) diskPath = resolved;
+    } else if (typeof latestVer.videoUrl === 'string' && latestVer.videoUrl.startsWith('/data/drafts/')) {
+      const rel = decodeURIComponent(latestVer.videoUrl.slice('/data/drafts/'.length));
+      const resolved = path.resolve(DRAFTS_DIR, rel);
+      if (resolved.startsWith(DRAFTS_DIR + path.sep)) diskPath = resolved;
+    }
+    if (!diskPath) {
+      return res.status(404).json({ ok: false, message: 'Draft video media is not accessible on this host.' });
+    }
+    await fs.access(diskPath);
+    res.set('Cache-Control', 'no-store');
+    return res.sendFile(diskPath, { dotfiles: 'allow' });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed serving bridge media') });
+  }
+});
+
 app.get('/api/bridge/devices', async (req, res) => {
   try {
     const ctx = await resolveAiRequestContext(req);
@@ -609,16 +682,15 @@ app.post('/api/video-providers', async (req, res) => {
   catch { res.status(503).json({ ok: false, message: 'Video credential storage is unavailable.' }); }
 });
 
-// ───────────────────────── Aside Browser & Media Capture Settings Routes ─────────────────────────
+// ───────────────────────── Cloud Aside Browser, Media Settings, Niche Benchmarks & Self-Calibrating Coach Routes ─────────────────────────
 
-const ASIDE_SETTINGS_FILE = path.join(__dirname, '.cache', 'aside-settings.json');
-const MEDIA_SETTINGS_FILE = path.join(__dirname, '.cache', 'media-settings.json');
 const DEFAULT_ASIDE_SETTINGS = {
   enabled: true,
   preferredBridgeId: '',
   asideHost: 'local',
   asideProfile: '',
-  aiStudioModel: 'gemini-2.5-pro',
+  aiStudioModel: 'gemini-4-neon',
+  agenticVideoUnderstanding: true,
   preferAsideOverApi: true,
   fallbackToLocalAside: true,
   timeoutSec: 240,
@@ -632,49 +704,51 @@ const DEFAULT_MEDIA_SETTINGS = {
   preferFullAudio: true,
 };
 
-async function readLocalSettingsJson(filePath, defaults) {
-  try {
-    const raw = await fs.readFile(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? { ...defaults, ...parsed } : { ...defaults };
-  } catch {
-    return { ...defaults };
+async function loadAsideSettingsDurable() {
+  const saved = await loadDurableDoc('_app_settings', 'aside_settings', null);
+  const merged = { ...DEFAULT_ASIDE_SETTINGS, ...(saved && typeof saved === 'object' ? saved : {}) };
+  if (!merged.aiStudioModel || merged.aiStudioModel === 'gemini-2.5-pro') {
+    merged.aiStudioModel = 'gemini-4-neon';
   }
+  return merged;
 }
 
-async function writeLocalSettingsJson(filePath, data) {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  return data;
-}
-
-app.get('/api/aside/settings', async (_req, res) => {
-  const settings = await readLocalSettingsJson(ASIDE_SETTINGS_FILE, DEFAULT_ASIDE_SETTINGS);
-  res.set('Cache-Control', 'no-store');
-  res.json({ ok: true, settings });
-});
-
-app.post('/api/aside/settings', async (req, res) => {
-  const cur = await readLocalSettingsJson(ASIDE_SETTINGS_FILE, DEFAULT_ASIDE_SETTINGS);
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
+async function saveAsideSettingsDurable(body = {}) {
+  const cur = await loadAsideSettingsDurable();
   const next = {
     ...cur,
     ...(body.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
     ...(body.preferredBridgeId !== undefined ? { preferredBridgeId: String(body.preferredBridgeId || '').trim().slice(0, 80) } : {}),
     ...(body.asideHost !== undefined ? { asideHost: String(body.asideHost || 'local').trim().slice(0, 120) || 'local' } : {}),
     ...(body.asideProfile !== undefined ? { asideProfile: String(body.asideProfile || '').trim().slice(0, 120) } : {}),
-    ...(body.aiStudioModel !== undefined ? { aiStudioModel: String(body.aiStudioModel || 'gemini-2.5-pro').trim().slice(0, 80) || 'gemini-2.5-pro' } : {}),
+    ...(body.aiStudioModel !== undefined ? { aiStudioModel: String(body.aiStudioModel || 'gemini-4-neon').trim().slice(0, 80) || 'gemini-4-neon' } : {}),
+    ...(body.agenticVideoUnderstanding !== undefined ? { agenticVideoUnderstanding: Boolean(body.agenticVideoUnderstanding) } : {}),
     ...(body.preferAsideOverApi !== undefined ? { preferAsideOverApi: Boolean(body.preferAsideOverApi) } : {}),
     ...(body.fallbackToLocalAside !== undefined ? { fallbackToLocalAside: Boolean(body.fallbackToLocalAside) } : {}),
   };
-  await writeLocalSettingsJson(ASIDE_SETTINGS_FILE, next);
-  res.json({ ok: true, settings: next });
+  await saveDurableDoc('_app_settings', 'aside_settings', next);
+  return next;
+}
+
+app.get('/api/aside/settings', async (_req, res) => {
+  const settings = await loadAsideSettingsDurable();
+  res.set('Cache-Control', 'no-store');
+  res.json({ ok: true, settings });
+});
+
+app.post('/api/aside/settings', async (req, res) => {
+  try {
+    const next = await saveAsideSettingsDurable(req.body && typeof req.body === 'object' ? req.body : {});
+    res.json({ ok: true, settings: next });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed saving Aside settings') });
+  }
 });
 
 app.get('/api/aside/status', async (req, res) => {
   try {
     const [settings, ctx] = await Promise.all([
-      readLocalSettingsJson(ASIDE_SETTINGS_FILE, DEFAULT_ASIDE_SETTINGS),
+      loadAsideSettingsDurable(),
       resolveAiRequestContext(req),
     ]);
     const bridges = await listConnectedBridges(ctx).catch(() => []);
@@ -687,12 +761,20 @@ app.get('/api/aside/status', async (req, res) => {
         asideHosts: b.capabilities?.asideHosts || [],
         platform: b.capabilities?.platform || '',
       }));
+    const allHosts = asideBridges.flatMap((d) => (Array.isArray(d.asideHosts) ? d.asideHosts : []));
+    const allProfiles = asideBridges.flatMap((d) => (Array.isArray(d.asideProfiles) ? d.asideProfiles : []));
     res.set('Cache-Control', 'no-store');
     res.json({
       ok: true,
       ready: Boolean(settings.enabled) && asideBridges.length > 0,
       settings,
-      local: { available: false, path: '', hosts: [], profiles: [], connectedProfileCount: 0 },
+      local: {
+        available: asideBridges.length > 0,
+        path: '',
+        hosts: allHosts.length ? allHosts : [{ id: 'local', name: '(paired bridge machine)', status: 'online' }],
+        profiles: allProfiles,
+        connectedProfileCount: allProfiles.filter((p) => p?.connected).length,
+      },
       bridgeDevices: asideBridges,
       preferredBridgeOnline: settings.preferredBridgeId
         ? asideBridges.some((d) => d.bridgeId === settings.preferredBridgeId)
@@ -706,7 +788,7 @@ app.get('/api/aside/status', async (req, res) => {
 app.post('/api/aside/test', async (req, res) => {
   try {
     const [settings, ctx] = await Promise.all([
-      readLocalSettingsJson(ASIDE_SETTINGS_FILE, DEFAULT_ASIDE_SETTINGS),
+      loadAsideSettingsDurable(),
       resolveAiRequestContext(req),
     ]);
     const bridges = await listConnectedBridges(ctx).catch(() => []);
@@ -715,7 +797,7 @@ app.post('/api/aside/test', async (req, res) => {
       return res.status(503).json({
         ok: false,
         mode: 'unavailable',
-        message: 'No paired Local CLI Bridge computer with Aside CLI is currently online. Run outlier-bridge.mjs on your machine with Aside installed.',
+        message: 'No paired 24/7 Bridge computer with Aside CLI is currently online. Install the 24/7 Menu Bar Bridge in Settings → AI Engine & Bridge on a Mac/PC with Aside installed.',
       });
     }
     const chosen = asideBridges.find((b) => b.bridgeId === settings.preferredBridgeId) || asideBridges[0];
@@ -724,8 +806,10 @@ app.post('/api/aside/test', async (req, res) => {
       mode: 'cli_bridge',
       bridgeId: chosen.bridgeId,
       deviceName: chosen.deviceName,
+      aiStudioModel: settings.aiStudioModel || 'gemini-4-neon',
+      agenticVideoUnderstanding: settings.agenticVideoUnderstanding !== false,
       profiles: chosen.capabilities?.asideProfiles || [],
-      message: `Aside Browser ready via CLI Bridge on ${chosen.deviceName} ($0 API key).`,
+      message: `Aside Browser ready via 24/7 Bridge on ${chosen.deviceName} · Model: ${settings.aiStudioModel || 'gemini-4-neon'} · Agentic Video: ${settings.agenticVideoUnderstanding !== false ? 'ON' : 'OFF'} ($0 API key).`,
     });
   } catch (err) {
     res.status(500).json({ ok: false, message: String(err?.message || 'Aside test failed') });
@@ -733,7 +817,8 @@ app.post('/api/aside/test', async (req, res) => {
 });
 
 app.get('/api/media/settings', async (_req, res) => {
-  const settings = await readLocalSettingsJson(MEDIA_SETTINGS_FILE, DEFAULT_MEDIA_SETTINGS);
+  const saved = await loadDurableDoc('_app_settings', 'media_settings', null);
+  const settings = { ...DEFAULT_MEDIA_SETTINGS, ...(saved && typeof saved === 'object' ? saved : {}) };
   const browser = settings.instagramCookiesBrowser || settings.cookieBrowser || 'auto';
   const apify = settings.allowApifyRefresh !== undefined ? Boolean(settings.allowApifyRefresh) : Boolean(settings.allowApifyFallback);
   res.set('Cache-Control', 'no-store');
@@ -741,7 +826,8 @@ app.get('/api/media/settings', async (_req, res) => {
 });
 
 app.post('/api/media/settings', async (req, res) => {
-  const cur = await readLocalSettingsJson(MEDIA_SETTINGS_FILE, DEFAULT_MEDIA_SETTINGS);
+  const saved = await loadDurableDoc('_app_settings', 'media_settings', null);
+  const cur = { ...DEFAULT_MEDIA_SETTINGS, ...(saved && typeof saved === 'object' ? saved : {}) };
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const allowedBrowsers = new Set(['auto', 'chrome', 'brave', 'arc', 'safari', 'firefox', 'edge', 'chromium', 'none']);
   const rawBrowser = body.instagramCookiesBrowser !== undefined ? body.instagramCookiesBrowser : body.cookieBrowser;
@@ -755,148 +841,133 @@ app.post('/api/media/settings', async (req, res) => {
     allowApifyRefresh: safeApify,
     preferFullAudio: body.preferFullAudio !== undefined ? Boolean(body.preferFullAudio) : (cur.preferFullAudio !== false),
   };
-  await writeLocalSettingsJson(MEDIA_SETTINGS_FILE, next);
+  await saveDurableDoc('_app_settings', 'media_settings', next);
   res.json({ ok: true, settings: { ...next, cookieBrowser: safeBrowser, allowApifyFallback: safeApify } });
 });
 
-// ───────────────────────── Self-Calibrating Predictive Coach Routes (Parity with coach_engine.py) ─────────────────────────
+// ───────────────────────── Grounded Niche & Peer-Cohort Benchmarks (Cloud-Native JS) ─────────────────────────
 
-function safeCoachWs(raw) {
-  return String(raw || 'aisimple').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'aisimple';
-}
-
-function coachDirFor(wsId) {
-  return path.join(__dirname, 'data', 'coach', safeCoachWs(wsId));
-}
-
-async function readCoachJson(wsId, name, fallback) {
+app.get('/api/niche/benchmarks', async (req, res) => {
   try {
-    const raw = await fs.readFile(path.join(coachDirFor(wsId), name), 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const pkt = await buildGroundingPacket({
+      workspaceId: wsId,
+      topicHint: String(req.query.topic || ''),
+      analysisMode: String(req.query.mode || req.query.analysisMode || 'organic'),
+      conversionGoal: String(req.query.goal || req.query.conversionGoal || 'balanced'),
+      myFollowers: Number(req.query.myFollowers || 0) || 0,
+      halfLifeDays: Number(req.query.halfLifeDays || 30) || 30,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(pkt);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed computing niche benchmarks') });
   }
-}
+});
 
-async function writeCoachJson(wsId, name, data) {
-  const target = path.join(coachDirFor(wsId), name);
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(target, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  return data;
-}
-
-function computeCoachCalMetrics(predictions) {
-  const list = Array.isArray(predictions) ? predictions : [];
-  const evals = list.filter((p) => p && p.calibration && typeof p.calibration === 'object');
-  if (!evals.length) {
-    return {
-      totalLocked: list.length,
-      totalEvaluated: 0,
-      calibrationScore: null,
-      intervalHitRatePct: null,
-      medianAbsLogError: null,
-      mapePct: null,
-      signedBiasPct: 0,
-      signedBiasLabel: 'No evaluated outcomes yet — run Day-1 Blind Backtest or log outcomes',
-    };
-  }
-  const absLogs = evals.map((p) => Number(p.calibration.absLogError || 0)).sort((a, b) => a - b);
-  const signedLogs = evals.map((p) => Number(p.calibration.logRatioError || 0));
-  const mapes = evals.map((p) => Number(p.calibration.absPctError || 0));
-  const hits = evals.filter((p) => p.calibration.inIntervalP25P75).length;
-  const medAbsLog = absLogs[Math.floor(absLogs.length / 2)];
-  const meanSigned = signedLogs.reduce((a, b) => a + b, 0) / evals.length;
-  const hitRate = (hits / evals.length) * 100;
-  const logAcc = Math.max(0, Math.min(100, (1 - Math.min(1, medAbsLog / 0.85)) * 100));
-  const signedPct = Math.round((Math.pow(10, meanSigned) - 1) * 1000) / 10;
-  return {
-    totalLocked: list.length,
-    totalEvaluated: evals.length,
-    calibrationScore: Math.round(0.65 * logAcc + 0.35 * hitRate),
-    intervalHitRatePct: Math.round(hitRate * 10) / 10,
-    medianAbsLogError: Math.round(medAbsLog * 1000) / 1000,
-    mapePct: Math.round((mapes.reduce((a, b) => a + b, 0) / evals.length) * 10) / 10,
-    signedBiasPct: signedPct,
-    signedBiasLabel: Math.abs(signedPct) < 12 ? 'Well-calibrated' : signedPct < 0 ? `Over-predicting by ${Math.abs(signedPct).toFixed(0)}%` : `Under-predicting by ${signedPct.toFixed(0)}%`,
-  };
-}
+// ───────────────────────── Self-Calibrating Predictive Coach Routes (Firestore-Backed Cloud Native) ─────────────────────────
 
 app.get('/api/coach/state', async (req, res) => {
-  const wsId = safeCoachWs(req.query.workspace || req.query.workspaceId || 'aisimple');
-  const [predictions, postMortems, coachMemory] = await Promise.all([
-    readCoachJson(wsId, 'predictions.json', []),
-    readCoachJson(wsId, 'post_mortems.json', []),
-    readCoachJson(wsId, 'coach_memory.json', {
-      workspaceId: wsId,
-      policyVersion: 0,
-      evaluatedCount: 0,
-      viewsBiasMultiplier: 1.0,
-      rubricWeights: { hook: 0.28, pacing: 0.22, audio: 0.16, visuals: 0.18, cta: 0.16 },
-      componentLifts: {},
-      learnedRules: [],
-      policyHistory: [],
-    }),
-  ]);
-  res.set('Cache-Control', 'no-store');
-  res.json({
-    ok: true,
-    workspaceId: wsId,
-    calibrationMetrics: computeCoachCalMetrics(predictions),
-    coachMemory,
-    predictions: predictions.slice(0, 60),
-    postMortems: postMortems.slice(0, 40),
-  });
+  try {
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const state = await getCoachState(wsId);
+    res.set('Cache-Control', 'no-store');
+    res.json(state);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading coach state') });
+  }
 });
 
 app.post('/api/coach/predictions/lock', async (req, res) => {
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const wsId = safeCoachWs(body.workspaceId || body.workspace || 'aisimple');
-  const predId = String(body.predictionId || `pred_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
-  const now = new Date().toISOString();
-  const pr = body.predictedViewsRange || body.analysis?.predictedViewsRange || {};
-  const p25 = Math.max(100, Math.round(Number(body.predictedMetrics?.viewsP25 || pr.low || 2000)));
-  const p75 = Math.max(p25, Math.round(Number(body.predictedMetrics?.viewsP75 || pr.high || p25 * 3)));
-  const p50 = Math.max(p25, Math.round(Number(body.predictedMetrics?.viewsP50 || Math.sqrt(p25 * p75))));
-  const rec = {
-    predictionId: predId,
-    workspaceId: wsId,
-    status: 'locked_blind',
-    blindLockedAt: now,
-    blindSnapshot: {
-      predictionId: predId,
-      blindLockedAt: now,
-      draftId: String(body.draftId || ''),
-      shortCode: String(body.shortCode || ''),
-      platform: String(body.platform || 'instagram'),
-      title: String(body.title || 'Untitled Reel').slice(0, 160),
-      version: Number(body.version || 1),
-      analysisMode: String(body.analysisMode || 'organic'),
-      conversionGoal: String(body.conversionGoal || 'balanced'),
-      overallScore: Math.round(Number(body.overallScore || body.analysis?.overallScore || 70)),
-      rubricScores: body.scores || body.analysis?.scores || {},
-      contentComponents: body.contentComponents || {},
-      predictedMetrics: { viewsP25: p25, viewsP50: p50, viewsP75: p75, engRatePct: Number(body.predictedMetrics?.engRatePct || 4.5) },
-      keyHypotheses: Array.isArray(body.keyHypotheses) ? body.keyHypotheses : [],
-      policyVersion: 0,
-    },
-    outcomes: [],
-    latestOutcome: null,
-    calibration: null,
-    postMortemId: null,
-    updatedAt: now,
-  };
-  const preds = await readCoachJson(wsId, 'predictions.json', []);
-  const next = [rec, ...preds.filter((p) => p.predictionId !== predId)].slice(0, 250);
-  await writeCoachJson(wsId, 'predictions.json', next);
-  res.json({ ok: true, prediction: rec, calibrationMetrics: computeCoachCalMetrics(next) });
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const result = await lockBlindPrediction(wsId, body);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, message: String(err?.message || 'Failed locking blind prediction') });
+  }
+});
+
+app.post('/api/coach/predictions/outcome', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const predId = String(body.predictionId || '').trim();
+    if (!predId) return res.status(400).json({ ok: false, message: 'Provide a predictionId.' });
+    let callLlmJsonFn = null;
+    if (body.useLlm) {
+      const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
+      callLlmJsonFn = async (prompt) => {
+        const out = await runTextCompletion({ provider: 'auto', routingConfig: config.aiRouting, prompt, jsonMode: true, ...ctx });
+        return { engine: out.engine, parsed: extractJsonFromText(out.text) };
+      };
+    }
+    const result = await recordActualOutcome(wsId, predId, body.actuals || body, {
+      horizon: String(body.horizon || '7d'),
+      autoPostMortem: body.autoPostMortem !== false,
+      callLlmJsonFn,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, message: String(err?.message || 'Failed recording actual outcome') });
+  }
+});
+
+app.post('/api/coach/predictions/auto-match', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const result = await autoMatchSyncedOutcomes(wsId, Array.isArray(body.ownedVideos) ? body.ownedVideos : null);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed auto-matching outcomes') });
+  }
+});
+
+app.post('/api/coach/post-mortem', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const predId = String(body.predictionId || '').trim();
+    if (!predId) return res.status(400).json({ ok: false, message: 'Provide a predictionId.' });
+    let callLlmJsonFn = null;
+    if (body.useLlm !== false) {
+      const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
+      callLlmJsonFn = async (prompt) => {
+        const out = await runTextCompletion({ provider: 'auto', routingConfig: config.aiRouting, prompt, jsonMode: true, ...ctx });
+        return { engine: out.engine, parsed: extractJsonFromText(out.text) };
+      };
+    }
+    const result = await runPostMortem(wsId, predId, { callLlmJsonFn });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, message: String(err?.message || 'Failed running causal post-mortem') });
+  }
+});
+
+app.post('/api/coach/backtest', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const result = await runBlindBacktest(wsId, {
+      rows: Array.isArray(body.rows) ? body.rows : null,
+      maxVideos: Number(body.maxVideos || 12) || 12,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Blind backtest failed') });
+  }
 });
 
 app.delete('/api/coach/predictions/:id', async (req, res) => {
-  const wsId = safeCoachWs(req.query.workspace || req.query.workspaceId || 'aisimple');
-  const preds = await readCoachJson(wsId, 'predictions.json', []);
-  const next = preds.filter((p) => p.predictionId !== req.params.id);
-  await writeCoachJson(wsId, 'predictions.json', next);
-  res.json({ ok: next.length !== preds.length, predictionId: req.params.id });
+  try {
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const removed = await deleteCoachPrediction(wsId, req.params.id);
+    res.json({ ok: removed, predictionId: req.params.id });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed deleting prediction') });
+  }
 });
 
 // ───────────────────────── AI Router & Configuration Routes ─────────────────────────
@@ -1005,11 +1076,18 @@ app.post('/api/ai/chat', async (req, res) => {
   }
 
   const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+  const chatWs = safeWorkspaceId(data.workspaceId || data.workspace || 'aisimple');
   let brain = data.brain && typeof data.brain === 'object' ? data.brain : null;
-  if (!brain && data.workspaceId) {
-    brain = await loadBrain(data.workspaceId);
+  if (!brain && chatWs) {
+    brain = await loadBrain(chatWs);
   }
-  const brainText = formatBrainContext(brain);
+  const coachChat = await formatCoachMemoryForPrompt(chatWs).catch(() => ({ promptText: '' }));
+  const brainText = [
+    formatBrainContext(brain),
+    coachChat?.promptText ? `\nSelf-Calibrating Creator Coach Policy:\n${coachChat.promptText}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
   const mode = String(data.mode || 'chief_of_staff').trim();
   const system = [
     `You are Outlier Lab's ${mode.replace(/_/g, ' ')} strategist.`,
@@ -1727,8 +1805,8 @@ app.post('/api/media/watch-frames', async (req, res) => {
       frames: [],
       visionInspected: false,
       mediaInspected: false,
-      visionError: 'Frame extraction requires Local Studio (:4747) or an online paired Local Bridge device with ffmpeg.',
-      message: 'No extracted keyframes available on serverless cloud host. Connect Local Bridge or open Local Studio (:4747) to extract and inspect real video frames.',
+      visionError: 'No pre-extracted keyframes stored for this clip. Pair your 24/7 Bridge (with Aside Browser or ffmpeg) in Settings for full Watch+Listen.',
+      message: 'No extracted keyframes stored on cloud host yet. Connect your 24/7 Bridge in Settings to watch and listen to the full video directly.',
     });
   }
 
@@ -2250,117 +2328,292 @@ app.post('/api/analyzer/run', async (req, res) => {
   const latestVer = draft.versions[draft.versions.length - 1];
   const title = String(data.title || draft.title || 'Untitled Draft').trim().slice(0, 160);
   const scriptHint = String(data.scriptHint || '').trim().slice(0, 6000);
+  const analysisMode = ['ad', 'ads', 'paid', 'ads_only'].includes(String(data.analysisMode || data.mode || 'organic').trim().toLowerCase()) ? 'ad' : 'organic';
+  const conversionGoal = String(data.conversionGoal || data.goal || (analysisMode === 'ad' ? 'purchases_roas' : 'balanced')).trim().slice(0, 60);
+  const twoPass = Boolean(data.twoPass);
+  const halfLifeDays = Number(data.halfLifeDays || 30) || 30;
+  const myFollowers = Number(data.myFollowers || 0) || 0;
   draft.title = title;
 
-  const analysisMode = String(data.analysisMode || data.mode || 'organic').trim().toLowerCase() === 'ad' ? 'ad' : 'organic';
-  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
+  const [config, ctx, asideSettings, nichePkt, coachPkt] = await Promise.all([
+    loadConfig(),
+    resolveAiRequestContext(req, wsId),
+    loadAsideSettingsDurable(),
+    buildGroundingPacket({
+      workspaceId: wsId,
+      topicHint: `${title} ${scriptHint.slice(0, 240)}`.trim(),
+      analysisMode,
+      conversionGoal,
+      myFollowers,
+      halfLifeDays,
+    }).catch(() => null),
+    formatCoachMemoryForPrompt(wsId, analysisMode, conversionGoal).catch(() => null),
+  ]);
   const brain = (data.workspaceBrain && typeof data.workspaceBrain === 'object' ? data.workspaceBrain : null) || (await loadBrain(wsId));
   const brainText = formatBrainContext(brain);
 
-  // Refuse to fabricate frame-by-frame or audio telemetry scores when running media-blind without a script/transcript
-  if (!scriptHint && !latestVer.transcript) {
+  // Check if a paired 24/7 Bridge device with Aside Browser is online for genuine Watch+Listen
+  const bridges = await listConnectedBridges(ctx).catch(() => []);
+  const asideBridges = bridges.filter((b) => Boolean(b.capabilities?.aside));
+  const canUseAsideBridge = Boolean(asideSettings.enabled && asideBridges.length > 0);
+
+  // Resolve a downloadable URL for the paired 24/7 Bridge computer:
+  // 1) ZeroDrive drafts -> mint a fresh direct 15-min presigned download URL
+  // 2) Direct external HTTPS URL -> use as-is
+  // 3) Server-hosted /clips/* or /data/drafts/* -> route through bridge-token-authenticated /api/bridge/media/:draftId
+  let videoDownloadUrl = '';
+  const origin = resolveRequestOrigin(req);
+  if (latestVer.storageProvider === 'zerodrive' || latestVer.mediaRef?.path) {
+    try {
+      const zdAdapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller: ctx.caller });
+      const streamInfo = await zdAdapter.getStreamUrl(latestVer.mediaRef?.path || latestVer.objectKey || '', {
+        driveId: latestVer.mediaRef?.drive_id || '',
+      });
+      if (streamInfo?.url && /^https?:\/\//i.test(String(streamInfo.url))) {
+        videoDownloadUrl = String(streamInfo.url);
+      }
+    } catch {}
+  }
+  if (!videoDownloadUrl && latestVer.videoUrl && /^https?:\/\//i.test(String(latestVer.videoUrl))) {
+    videoDownloadUrl = String(latestVer.videoUrl);
+  }
+  if (!videoDownloadUrl && latestVer.videoUrl && String(latestVer.videoUrl).startsWith('/')) {
+    videoDownloadUrl = `${origin}/api/bridge/media/${encodeURIComponent(draft.draftId)}`;
+  }
+
+  const modeSchema =
+    analysisMode === 'ad'
+      ? '"adRubric": { "thumbstop": number, "hold": number, "offerClarity": number, "proofStack": number, "directCta": number, "complianceRisk": "low"|"medium"|"high", "safeZoneRisk": "low"|"medium"|"high", "funnelStage": "cold_prospecting"|"warm_retargeting"|"bofu_offer", "estimatedCtrTier": "below_avg"|"average"|"strong"|"top_decile", "roasReadiness": "ready_to_test"|"needs_hook_variants"|"needs_offer_fix" }, '
+      : '"conversionSignals": { "stopRatePotential": number, "rewatchPotential": number, "shareability": number, "saveability": number, "followConversion": number, "primaryGoalFit": "strong"|"moderate"|"weak" }, ';
+
+  const groundingBlocks = [
+    brainText ? `ACTIVE WORKSPACE BRAND CONTEXT:\n${brainText}` : '',
+    nichePkt?.promptText ? `GROUNDED NICHE BENCHMARKS (RECENCY & PEER-COHORT WEIGHTED):\n${nichePkt.promptText}` : '',
+    coachPkt?.promptText ? `PERSONALIZED SELF-CALIBRATING COACH MEMORY:\n${coachPkt.promptText}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const canonicalSchema = `{ "overallScore": number (0-100), "summary": string, "scores": { "hook": number, "pacing": number, "audio": number, "visuals": number, "cta": number }, ${modeSchema}"predictedViewsRange": { "low": number, "high": number, "confidence": "low"|"medium"|"high", "rationale": string }, "timeline": [{ "sec": number, "timeLabel": string, "score": number, "status": "strong"|"watch"|"dip", "note": string }], "fixesBeforePosting": [{ "priority": number, "timestamp": string, "issue": string, "fix": string }], "rewrittenHooks": [string, string, string], "rewrittenCtas": [string, string], "onScreenTextDetected": [string] }`;
+
+  // Refuse media-blind score fabrication if neither Aside Watch+Listen Bridge nor a script/transcript is available
+  if (!canUseAsideBridge && !scriptHint && !latestVer.transcript) {
     return res.status(422).json({
       ok: false,
       mediaInspected: false,
       visionInspected: false,
       message:
-        'Media-blind analysis blocked: the serverless Node endpoint cannot decode raw MP4 video/audio streams directly. Connect your Local Bridge (with Aside Browser / ffmpeg) or open Local Studio (:4747) to watch & listen to the real video file, or provide a script/transcript brief for script-only review.',
+        'Connect your 24/7 Bridge (with Aside Browser) in Settings → AI Engine & Bridge to Watch + Listen to the actual video + audio on Google AI Studio ($0 API key), or paste a script/transcript brief for script-only review.',
     });
   }
 
-  const system = [
-    `You are Outlier Lab ${analysisMode === 'ad' ? 'Ads-Only Creative Analyzer' : 'Organic Reel Analyzer'}.`,
-    'IMPORTANT: You are auditing the provided script/brief ONLY (video/audio pixels were NOT decoded on this serverless node). State clearly that visual/audio telemetry requires Local Studio or Local Bridge + Aside Browser. Return STRICTLY VALID JSON with canonical keys:',
-    '{ "overallScore": number (0-100), "summary": string, "scores": { "hook": number, "pacing": number, "audio": number, "visuals": number, "cta": number }, "predictedViewsRange": { "low": number, "high": number, "confidence": "low"|"medium"|"high", "rationale": string }, "timeline": [{ "sec": number, "timeLabel": string, "score": number, "status": "strong"|"watch"|"dip", "note": string }], "fixesBeforePosting": [{ "priority": number, "timestamp": string, "issue": string, "fix": string }], "rewrittenHooks": [string, string, string], "rewrittenCtas": [string, string], "onScreenTextDetected": [string] }',
-    brainText ? `\nWorkspace Context:\n${brainText}` : '',
+  let parsed = null;
+  let engineUsed = '';
+  let watchedVideo = false;
+  let listenedAudio = false;
+  let visionInspected = false;
+  let twoPassUsed = false;
+  let perceptualLedger = null;
+  let visionError = '';
+
+  const fullAuditPrompt = [
+    analysisMode === 'ad'
+      ? `You are a senior direct-response PAID ADS creative strategist auditing a PAID AD creative (Goal: ${conversionGoal}). Evaluate strictly on paid-media thumbstop, hold, offer clarity, visual proof, compliance/safe-zones, and direct-response CTA.`
+      : `You are a senior ORGANIC short-form creator coach auditing an ORGANIC REEL (Primary Conversion Goal: ${conversionGoal}). Evaluate strictly on organic stop rate, retention pacing, rewatch loop, vocal/audio energy, native authenticity, and shares/saves/comments/follows.`,
+    `Video Title: "${title}" (v${latestVer.version}, file "${latestVer.originalName || latestVer.filename}").`,
+    scriptHint || latestVer.transcript ? `Script / Transcript Notes:\n${scriptHint || latestVer.transcript}` : '',
+    groundingBlocks,
+    `Return ONLY STRICTLY VALID JSON (no markdown fences, no commentary) matching:\n${canonicalSchema}`,
   ]
     .filter(Boolean)
-    .join('\n');
+    .join('\n\n');
 
-  const sizeMb = ((Number(latestVer.fileSize) || 0) / (1024 * 1024)).toFixed(1);
-  const prompt = `Analyze ${analysisMode === 'ad' ? 'PAID AD' : 'ORGANIC REEL'} script/brief "${title}" (v${latestVer.version}, file "${latestVer.originalName || latestVer.filename}", ${sizeMb} MB).\nScript / Transcript:\n${scriptHint || latestVer.transcript}`;
+  // Path 1 (Primary Cloud Watch+Listen): Dispatch directly to user's paired 24/7 Bridge -> Aside Browser (Gemini 4 Neon + Agentic Video Understanding)
+  if (canUseAsideBridge && (videoDownloadUrl || latestVer.localPath)) {
+    const aiStudioModel = asideSettings.aiStudioModel || 'gemini-4-neon';
+    const agenticVideo = asideSettings.agenticVideoUnderstanding !== false;
+    try {
+      if (twoPass) {
+        const ledgerPrompt = `Watch the entire uploaded video and listen carefully to its audio track. Record ONLY objective, timestamped observations (do NOT score yet). Return strictly valid JSON:\n{"opening3sVisual":"...","vocalToneAndDelivery":"...","musicAndSfx":"...","audioVisualSync":"...","onScreenTextDetected":["..."],"visualProof":["..."],"sceneBeats":[{"timeLabel":"0:00","visual":"...","audio":"...","patternInterrupt":"..."}],"frictionMoments":["..."]}`;
+        const p1 = await dispatchToBridge('bridge:aside_gemini', {
+          jobType: 'aside_video_analyze',
+          model: aiStudioModel,
+          prompt: ledgerPrompt,
+          payload: {
+            videoPath: latestVer.localPath || '',
+            videoDownloadUrl,
+            asideHost: asideSettings.asideHost || 'local',
+            asideProfile: asideSettings.asideProfile || '',
+            aiStudioModel,
+            agenticVideoUnderstanding: agenticVideo,
+          },
+          accessCtx: ctx,
+          targetBridgeId: asideSettings.preferredBridgeId || '',
+          timeoutMs: IS_VERCEL ? 55_000 : 180_000,
+        });
+        perceptualLedger = extractJsonFromText(p1.text) || { opening3sVisual: String(p1.text || '').slice(0, 600) };
+        watchedVideo = true;
+        listenedAudio = true;
+        visionInspected = true;
 
-  try {
-    const out = await runTextCompletion({
-      provider: String(data.provider || 'auto'),
-      routingConfig: config.aiRouting,
-      system,
-      prompt,
-      jsonMode: true,
-      ...ctx,
-    });
-    const parsed = extractJsonFromText(out.text);
-    const rawScores = (parsed && (parsed.scores || parsed.dimensions)) || {};
-    const normScores = {
-      hook: Number(rawScores.hook ?? 70),
-      pacing: Number(rawScores.pacing ?? 70),
-      audio: Number(rawScores.audio ?? 0),
-      visuals: Number(rawScores.visuals ?? 0),
-      cta: Number(rawScores.cta ?? 70),
-    };
-    const analysis = {
-      overallScore: Number(parsed?.overallScore ?? 70),
-      scores: normScores,
-      summary: String(parsed?.summary || out.text || '').slice(0, 600),
-      predictedViewsRange: parsed?.predictedViewsRange || {
-        low: 1000,
-        high: 5000,
-        confidence: 'low',
-        rationale: 'Script-only serverless estimate — run via Local Studio or Bridge + Aside for real Watch+Listen calibration.',
-      },
-      timeline: Array.isArray(parsed?.timeline) ? parsed.timeline : [],
-      fixesBeforePosting: Array.isArray(parsed?.fixesBeforePosting)
-        ? parsed.fixesBeforePosting
-        : Array.isArray(parsed?.fixBeforePosting)
-          ? parsed.fixBeforePosting
-          : [],
-      rewrittenHooks: Array.isArray(parsed?.rewrittenHooks) ? parsed.rewrittenHooks : [],
-      rewrittenCtas: Array.isArray(parsed?.rewrittenCtas) ? parsed.rewrittenCtas : [],
-      onScreenTextDetected: Array.isArray(parsed?.onScreenTextDetected)
-        ? parsed.onScreenTextDetected
-        : Array.isArray(parsed?.onScreenText)
-          ? parsed.onScreenText
-          : [],
-      analysisMode,
-    };
-
-    const nowIso = new Date().toISOString();
-    latestVer.analysis = analysis;
-    latestVer.analyzedAt = nowIso;
-    latestVer.engine = `${out.engine} (script-only)`;
-    latestVer.visionInspected = false;
-    latestVer.mediaInspected = false;
-    draft.overallScore = analysis.overallScore ?? draft.overallScore;
-    draft.analysisMode = analysisMode;
-    draft.updatedAt = nowIso;
-    await saveDraftsIndex(drafts);
-
-    res.json({
-      ok: true,
-      draftId: draft.draftId,
-      version: latestVer.version,
-      analysisMode,
-      engine: latestVer.engine,
-      visionInspected: false,
-      mediaInspected: false,
-      modalityCoverage: {
-        watchedVideo: false,
-        listenedAudio: false,
-        visionInspected: false,
-        framesInspected: 0,
-        hasAudio: false,
-        engine: latestVer.engine,
-        visionError: 'Serverless script-only pass (connect Local Bridge + Aside Browser for full video+audio Watch+Listen).',
-      },
-      draft,
-      analysis,
-    });
-  } catch (err) {
-    res.status(503).json({
-      ok: false,
-      message: String(err?.message || 'Draft analysis failed — connect Local Bridge or configure an AI provider in Settings.'),
-    });
+        const p2Prompt = `${fullAuditPrompt}\n\nPASS-1 VERIFIED WATCH+LISTEN PERCEPTUAL LEDGER (observed by ${p1.engine}):\n${JSON.stringify(perceptualLedger).slice(0, 4000)}`;
+        const p2 = await runTextCompletion({
+          provider: String(data.provider || 'auto'),
+          routingConfig: config.aiRouting,
+          prompt: p2Prompt,
+          jsonMode: true,
+          ...ctx,
+        });
+        parsed = extractJsonFromText(p2.text);
+        engineUsed = `${p1.engine} -> ${p2.engine} (2-pass)`;
+        twoPassUsed = true;
+      } else {
+        const asideOut = await dispatchToBridge('bridge:aside_gemini', {
+          jobType: 'aside_video_analyze',
+          model: aiStudioModel,
+          prompt: `Watch the entire uploaded video and listen closely to its audio track (vocal tone, pacing, music/SFX, captions, cuts, visual proof).\n\n${fullAuditPrompt}`,
+          payload: {
+            videoPath: latestVer.localPath || '',
+            videoDownloadUrl,
+            asideHost: asideSettings.asideHost || 'local',
+            asideProfile: asideSettings.asideProfile || '',
+            aiStudioModel,
+            agenticVideoUnderstanding: agenticVideo,
+          },
+          accessCtx: ctx,
+          targetBridgeId: asideSettings.preferredBridgeId || '',
+          timeoutMs: IS_VERCEL ? 55_000 : 180_000,
+        });
+        parsed = extractJsonFromText(asideOut.text);
+        engineUsed = asideOut.engine || `bridge:aside_gemini (${aiStudioModel})`;
+        watchedVideo = true;
+        listenedAudio = true;
+        visionInspected = true;
+      }
+    } catch (asideErr) {
+      visionError = String(asideErr?.message || 'Aside Bridge watch+listen failed').slice(0, 280);
+      if (!scriptHint && !latestVer.transcript) {
+        return res.status(503).json({
+          ok: false,
+          visionInspected: false,
+          message: `Aside Watch+Listen failed: ${visionError}`,
+        });
+      }
+    }
   }
+
+  // Path 2: Script/transcript fallback when Aside Bridge is offline or failed (only when real script/transcript exists)
+  if (!parsed) {
+    try {
+      const out = await runTextCompletion({
+        provider: String(data.provider || 'auto'),
+        routingConfig: config.aiRouting,
+        system: `You are Outlier Lab ${analysisMode === 'ad' ? 'Ads-Only Creative Analyzer' : 'Organic Reel Analyzer'}. IMPORTANT: You are auditing the provided script/transcript ONLY (video pixels & audio were not inspected). Return STRICTLY VALID JSON matching: ${canonicalSchema}`,
+        prompt: fullAuditPrompt,
+        jsonMode: true,
+        ...ctx,
+      });
+      parsed = extractJsonFromText(out.text);
+      engineUsed = `${out.engine} (script-only)`;
+    } catch (err) {
+      return res.status(503).json({
+        ok: false,
+        message: String(err?.message || 'Draft analysis failed — connect your 24/7 Bridge or configure an AI provider in Settings.'),
+      });
+    }
+  }
+
+  const rawScores = (parsed && (parsed.scores || parsed.dimensions)) || {};
+  const normScores = {
+    hook: Number(rawScores.hook ?? 70),
+    pacing: Number(rawScores.pacing ?? 70),
+    audio: Number(rawScores.audio ?? (listenedAudio ? 70 : 0)),
+    visuals: Number(rawScores.visuals ?? (watchedVideo ? 70 : 0)),
+    cta: Number(rawScores.cta ?? 70),
+  };
+  const analysis = {
+    analysisMode,
+    conversionGoal,
+    overallScore: Number(parsed?.overallScore ?? 70),
+    scores: normScores,
+    adRubric: analysisMode === 'ad' ? (parsed?.adRubric || null) : null,
+    conversionSignals: analysisMode === 'organic' ? (parsed?.conversionSignals || null) : null,
+    summary: String(parsed?.summary || '').slice(0, 600),
+    predictedViewsRange: parsed?.predictedViewsRange || {
+      low: nichePkt?.summary?.peerAnchors?.p25Views || 1500,
+      high: nichePkt?.summary?.peerAnchors?.p75Views || 8500,
+      confidence: watchedVideo ? 'medium' : 'low',
+      rationale: watchedVideo
+        ? 'Anchored in Watch+Listen inspection and recency-weighted peer-cohort benchmarks.'
+        : 'Script-only estimate — pair your 24/7 Bridge with Aside Browser for full Watch+Listen calibration.',
+    },
+    timeline: Array.isArray(parsed?.timeline) ? parsed.timeline : [],
+    fixesBeforePosting: Array.isArray(parsed?.fixesBeforePosting)
+      ? parsed.fixesBeforePosting
+      : Array.isArray(parsed?.fixBeforePosting)
+        ? parsed.fixBeforePosting
+        : [],
+    rewrittenHooks: Array.isArray(parsed?.rewrittenHooks) ? parsed.rewrittenHooks : [],
+    rewrittenCtas: Array.isArray(parsed?.rewrittenCtas) ? parsed.rewrittenCtas : [],
+    onScreenTextDetected: Array.isArray(parsed?.onScreenTextDetected)
+      ? parsed.onScreenTextDetected
+      : Array.isArray(perceptualLedger?.onScreenTextDetected)
+        ? perceptualLedger.onScreenTextDetected
+        : [],
+  };
+
+  const modalityCoverage = {
+    watchedVideo,
+    listenedAudio,
+    visionInspected,
+    twoPassUsed,
+    agenticVideo: watchedVideo && asideSettings.agenticVideoUnderstanding !== false,
+    framesInspected: watchedVideo ? 1 : 0,
+    hasAudio: listenedAudio,
+    engine: engineUsed,
+    visionError,
+  };
+
+  const nowIso = new Date().toISOString();
+  latestVer.analysis = analysis;
+  latestVer.analyzedAt = nowIso;
+  latestVer.engine = engineUsed;
+  latestVer.visionInspected = visionInspected;
+  latestVer.watchedVideo = watchedVideo;
+  latestVer.listenedAudio = listenedAudio;
+  latestVer.twoPassUsed = twoPassUsed;
+  latestVer.modalityCoverage = modalityCoverage;
+  latestVer.perceptualLedger = perceptualLedger;
+  latestVer.mediaInspected = watchedVideo;
+  draft.overallScore = analysis.overallScore ?? draft.overallScore;
+  draft.analysisMode = analysisMode;
+  draft.conversionGoal = conversionGoal;
+  draft.nicheBenchmarks = nichePkt?.summary || null;
+  draft.coachMemoryMeta = coachPkt?.meta || null;
+  draft.modalityCoverage = modalityCoverage;
+  draft.perceptualLedger = perceptualLedger;
+  draft.updatedAt = nowIso;
+  await saveDraftsIndex(drafts);
+
+  res.json({
+    ok: true,
+    draftId: draft.draftId,
+    version: latestVer.version,
+    analysisMode,
+    conversionGoal,
+    engine: engineUsed,
+    visionInspected,
+    watchedVideo,
+    listenedAudio,
+    twoPassUsed,
+    mediaInspected: watchedVideo,
+    modalityCoverage,
+    perceptualLedger,
+    nicheBenchmarks: draft.nicheBenchmarks,
+    coachMemoryMeta: draft.coachMemoryMeta,
+    draft,
+    analysis,
+  });
 });
 
 app.get('/api/mcp/servers', (_req, res) => {

@@ -87,13 +87,13 @@ export const PROVIDER_CATALOG = [
     shortLabel: 'Bridge · Aside AI Studio',
     tier: 'bridge',
     capabilityKey: 'aside',
-    description: 'Uses your signed-in Aside browser on a computer of your choosing to run full video + audio Gemini analysis on aistudio.google.com ($0 API key).',
-    defaultModel: 'gemini-2.5-pro',
-    models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    description: 'Uses your signed-in Aside browser on a computer of your choosing to run full video + audio Gemini 4 analysis (with Agentic Video Understanding) on aistudio.google.com ($0 API key).',
+    defaultModel: 'gemini-4-neon',
+    models: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash'],
     modalities: ['text', 'vision'],
     modelsByModality: {
-      text: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-      vision: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+      text: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash'],
+      vision: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash'],
     },
     allowCustomModel: true,
   },
@@ -971,7 +971,7 @@ async function findBridgeForProvider(providerId, cachedDevices = null, accessCtx
 
 export async function dispatchToBridge(
   providerId,
-  { prompt = '', system = '', model = '', jobType = 'text', payload = null, accessCtx = null, targetBridgeId = '' }
+  { prompt = '', system = '', model = '', jobType = 'text', payload = null, accessCtx = null, targetBridgeId = '', timeoutMs = 0 }
 ) {
   const canon = canonicalProviderId(providerId);
   const bridge = await findBridgeForProvider(canon, null, accessCtx, targetBridgeId);
@@ -979,6 +979,7 @@ export async function dispatchToBridge(
     throw new Error(`No connected Local Bridge reporting "${canon || providerId}" online.`);
   }
 
+  const effectiveTimeout = Math.max(15_000, Number(timeoutMs || JOB_TIMEOUT_MS));
   const jobId = `job_${crypto.randomBytes(8).toString('hex')}`;
   const now = Date.now();
   const job = {
@@ -992,13 +993,13 @@ export async function dispatchToBridge(
     payload,
     status: 'queued',
     createdAt: now,
-    expiresAt: now + JOB_TIMEOUT_MS + 15_000,
+    expiresAt: now + effectiveTimeout + 15_000,
   };
 
   await putJob(job);
   bridgeEvents.emit(`job:${bridge.bridgeId}`, jobId);
 
-  const deadline = Date.now() + JOB_TIMEOUT_MS;
+  const deadline = Date.now() + effectiveTimeout;
   while (Date.now() < deadline) {
     await new Promise((resolve) => {
       const waitMs = Math.min(400, Math.max(50, deadline - Date.now()));

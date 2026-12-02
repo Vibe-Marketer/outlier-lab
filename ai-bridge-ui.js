@@ -68,14 +68,14 @@
       shortLabel: 'Bridge · Aside AI Studio',
       tier: 'bridge',
       capabilityKey: 'aside',
-      description: 'Runs full video + audio Gemini analysis in your signed-in Aside browser on a computer of your choosing ($0 API key).',
-      defaultModel: 'gemini-2.5-pro',
-      model: 'gemini-2.5-pro',
-      models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+      description: 'Runs full video + audio Gemini 4 analysis (with Agentic Video Understanding ON) in your signed-in Aside browser on a computer of your choosing ($0 API key).',
+      defaultModel: 'gemini-4-neon',
+      model: 'gemini-4-neon',
+      models: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash'],
       modalities: ['text', 'vision'],
       modelsByModality: {
-        text: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-        vision: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+        text: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash'],
+        vision: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash'],
       },
       allowCustomModel: true,
       enabled: true,
@@ -1989,7 +1989,7 @@
           ${!serverReachable ? `
             <div class="olb-card olb-card--soft" style="padding:12px 14px;margin-top:12px;">
               <strong style="font-size:13px;">Offline / Static Preview Mode</strong>
-              <div class="olb-muted" style="margin-top:3px;">Live AI Bridge and API key persistence require the Outlier Lab server (<code>outlier.aisimple.co</code> or local <code>127.0.0.1:4747</code>). You can still review your configuration layout below.</div>
+              <div class="olb-muted" style="margin-top:3px;">Live AI Bridge and cloud persistence require an active Outlier Lab API connection (<code>outlier.aisimple.co</code>). You can still review your configuration layout below.</div>
             </div>
           ` : ''}
 
@@ -2120,11 +2120,13 @@
             preferredBridgeId: '',
             asideHost: 'local',
             asideProfile: '',
-            aiStudioModel: 'gemini-2.5-pro',
+            aiStudioModel: 'gemini-4-neon',
+            agenticVideoUnderstanding: true,
             preferAsideOverApi: true,
             fallbackToLocalAside: true,
             ...(ast.settings || {}),
           };
+          if (!aset.aiStudioModel || aset.aiStudioModel === 'gemini-2.5-pro') aset.aiStudioModel = 'gemini-4-neon';
           const aBridgeDevs = Array.isArray(ast.bridgeDevices) ? ast.bridgeDevices : [];
           const aHosts = Array.isArray(ast.local && ast.local.hosts) && ast.local.hosts.length
             ? ast.local.hosts
@@ -2189,11 +2191,18 @@
             </div>
 
             <div class="olb-card olb-card--soft" style="padding:12px 14px;">
-              <label class="olb-eyebrow" style="display:block;margin-bottom:5px;">Google AI Studio Model</label>
+              <label class="olb-eyebrow" style="display:block;margin-bottom:5px;">Google AI Studio Model (Newest Frontier Models)</label>
               <select class="olb-select" id="ol-aside-model-sel" style="width:100%;">
-                ${['gemini-2.5-pro', 'gemini-2.5-flash'].map((m) => `<option value="${esc(m)}" ${aset.aiStudioModel === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+                ${[
+                  { v: 'gemini-4-neon', l: 'Gemini 4 Neon (Newest · Recommended)' },
+                  { v: 'gemini-4-hydrogen', l: 'Gemini 4 Hydrogen (Fast Frontier)' },
+                  { v: 'gemini-4-carbon', l: 'Gemini 4 Carbon (Deep Frontier)' },
+                  { v: 'gemini-4-argon', l: 'Gemini 4 Argon' },
+                  { v: 'gemini-3.8-flash', l: 'Gemini 3.8 Flash' },
+                ].map((m) => `<option value="${esc(m.v)}" ${aset.aiStudioModel === m.v ? 'selected' : ''}>${esc(m.l)}</option>`).join('')}
               </select>
               <div class="olb-row-start" style="margin-top:8px;">
+                <label class="olb-toggle-lbl"><input type="checkbox" id="ol-aside-agentic-chk" ${aset.agenticVideoUnderstanding !== false ? 'checked' : ''}><span>Agentic Video Understanding (ON)</span></label>
                 <label class="olb-toggle-lbl"><input type="checkbox" id="ol-aside-enabled-chk" ${aset.enabled ? 'checked' : ''}><span>Enable Aside Watch+Listen</span></label>
                 <label class="olb-toggle-lbl"><input type="checkbox" id="ol-aside-prefer-chk" ${aset.preferAsideOverApi ? 'checked' : ''}><span>Prefer Aside over API Key</span></label>
               </div>
@@ -2684,6 +2693,9 @@
     });
     panelEl.querySelector('#ol-aside-model-sel')?.addEventListener('change', (e) => {
       saveAsidePatch({ aiStudioModel: e.target.value }, 'Google AI Studio model updated');
+    });
+    panelEl.querySelector('#ol-aside-agentic-chk')?.addEventListener('change', (e) => {
+      saveAsidePatch({ agenticVideoUnderstanding: Boolean(e.target.checked) }, e.target.checked ? 'Agentic Video Understanding enabled' : 'Agentic Video Understanding disabled');
     });
     panelEl.querySelector('#ol-aside-enabled-chk')?.addEventListener('change', (e) => {
       saveAsidePatch({ enabled: Boolean(e.target.checked) }, e.target.checked ? 'Aside Watch+Listen enabled' : 'Aside Watch+Listen paused');

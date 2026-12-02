@@ -45,7 +45,8 @@ DEFAULT_ASIDE_SETTINGS = {
     "preferredBridgeId": "",        # Empty = auto-pick best online Aside-capable bridge device
     "asideHost": "local",           # "local" or "remote:<uuid>" from `aside host list`
     "asideProfile": "",             # Empty = default connected profile from `aside host profiles`
-    "aiStudioModel": "gemini-2.5-pro",
+    "aiStudioModel": "gemini-4-neon",
+    "agenticVideoUnderstanding": True,
     "preferAsideOverApi": True,
     "fallbackToLocalAside": True,
     "timeoutSec": 240,
@@ -83,8 +84,11 @@ def load_aside_settings() -> dict:
                 cfg["preferredBridgeId"] = str(raw.get("preferredBridgeId") or "").strip()[:80]
                 cfg["asideHost"] = str(raw.get("asideHost") or "local").strip()[:120] or "local"
                 cfg["asideProfile"] = str(raw.get("asideProfile") or "").strip()[:120]
-                mdl = str(raw.get("aiStudioModel") or "gemini-2.5-pro").strip()[:80]
-                cfg["aiStudioModel"] = mdl or "gemini-2.5-pro"
+                mdl = str(raw.get("aiStudioModel") or "gemini-4-neon").strip()[:80]
+                if not mdl or mdl == "gemini-2.5-pro":
+                    mdl = "gemini-4-neon"
+                cfg["aiStudioModel"] = mdl
+                cfg["agenticVideoUnderstanding"] = bool(raw.get("agenticVideoUnderstanding", True))
                 cfg["preferAsideOverApi"] = bool(raw.get("preferAsideOverApi", True))
                 cfg["fallbackToLocalAside"] = bool(raw.get("fallbackToLocalAside", True))
                 try:
@@ -112,6 +116,8 @@ def save_aside_settings(patch: dict) -> dict:
             mdl = str(patch["aiStudioModel"] or "").strip()[:80]
             if mdl:
                 cur["aiStudioModel"] = mdl
+        if "agenticVideoUnderstanding" in patch:
+            cur["agenticVideoUnderstanding"] = bool(patch["agenticVideoUnderstanding"])
         if "preferAsideOverApi" in patch:
             cur["preferAsideOverApi"] = bool(patch["preferAsideOverApi"])
         if "fallbackToLocalAside" in patch:
@@ -282,24 +288,34 @@ def get_aside_status() -> dict:
     }
 
 
-def build_aistudio_video_instruction(analysis_prompt: str, video_path: str, model_name: str = "gemini-2.5-pro") -> str:
+def build_aistudio_video_instruction(
+    analysis_prompt: str,
+    video_path: str,
+    model_name: str = "gemini-4-neon",
+    agentic_video: bool = True,
+) -> str:
     """
     Build the Aside browser instruction for running Watch+Listen video analysis
     in the user's own signed-in Google AI Studio session (`aistudio.google.com`).
     """
-    model_hint = str(model_name or "gemini-2.5-pro").strip() or "gemini-2.5-pro"
+    model_hint = str(model_name or "gemini-4-neon").strip() or "gemini-4-neon"
+    agentic_step = (
+        "4. Open 'Edit video options' (Video settings), tick ON 'Agentic video understanding', and click Save.\n"
+        if agentic_video
+        else "4. Leave default video settings unless needed.\n"
+    )
     return (
         "You are operating the user's signed-in Aside browser to run a genuine Watch + Listen video analysis "
-        "in Google AI Studio (https://aistudio.google.com/prompts/new_chat) with ZERO API key.\n"
+        f"in Google AI Studio (https://aistudio.google.com/prompts/new_chat?model={model_hint}) with ZERO API key.\n"
         "FOLLOW THESE STEPS EXACTLY:\n"
-        "1. Open a new tab to https://aistudio.google.com/prompts/new_chat (or reuse an idle AI Studio new-prompt tab).\n"
+        f"1. Open a new tab to https://aistudio.google.com/prompts/new_chat?model={model_hint}.\n"
         "2. AUTH / ACCESS CHECK: If Google prompts you to sign in, verify 2FA, or displays a CAPTCHA / anti-bot check, "
         "STOP IMMEDIATELY — do NOT attempt to bypass or solve any login or CAPTCHA. Return strictly:\n"
         '   {"error": "LOGIN_OR_VERIFICATION_REQUIRED", "message": "Sign in to aistudio.google.com in your Aside browser profile and retry."}\n'
-        f"3. If a model selector is visible, select a model matching '{model_hint}' (or the strongest available Gemini 2.5 Pro/Flash model).\n"
-        f"4. Attach/upload the local video file at this exact path: {video_path}\n"
-        "   Wait until Google AI Studio finishes uploading and processing the video+audio file (no active upload/processing spinner).\n"
-        "5. Paste the exact analysis prompt below into the prompt input, submit/run it, and wait until Gemini completely finishes generating its reply.\n"
+        f"3. Upload the local video file at this exact path: {video_path}\n"
+        "   Wait until Google AI Studio finishes processing the video and 'Edit video options' is enabled.\n"
+        f"{agentic_step}"
+        "5. Paste the exact analysis prompt below into the prompt input, click Run, and wait until Gemini finishes generating its complete reply.\n"
         "6. Extract the COMPLETE raw JSON object returned by Gemini and output ONLY that raw JSON object (no markdown fences, no commentary).\n\n"
         "=== ANALYSIS PROMPT TO SEND TO GOOGLE AI STUDIO ===\n"
         f"{analysis_prompt}\n"
@@ -402,12 +418,14 @@ def dispatch_aside_via_bridge(
     job_id = f"job_{secrets.token_hex(8)}"
     now_ms = int(time.time() * 1000)
 
+    model_sel = cfg.get("aiStudioModel") or "gemini-4-neon"
+    agentic_on = bool(cfg.get("agenticVideoUnderstanding", True))
     job = {
         "jobId": job_id,
         "bridgeId": bid,
         "jobType": "aside_video_analyze",
         "provider": "bridge:aside_gemini",
-        "model": cfg.get("aiStudioModel") or "gemini-2.5-pro",
+        "model": model_sel,
         "prompt": analysis_prompt,
         "system": "",
         "payload": {
@@ -415,9 +433,10 @@ def dispatch_aside_via_bridge(
             "videoDownloadUrl": video_download_url,
             "asideHost": cfg.get("asideHost") or "local",
             "asideProfile": cfg.get("asideProfile") or "",
-            "aiStudioModel": cfg.get("aiStudioModel") or "gemini-2.5-pro",
+            "aiStudioModel": model_sel,
+            "agenticVideoUnderstanding": agentic_on,
             "instruction": build_aistudio_video_instruction(
-                analysis_prompt, str(Path(video_path).resolve()), cfg.get("aiStudioModel") or "gemini-2.5-pro"
+                analysis_prompt, str(Path(video_path).resolve()), model_sel, agentic_video=agentic_on
             ),
         },
         "status": "queued",
@@ -458,7 +477,8 @@ def dispatch_aside_via_bridge(
                 "deviceName": dev_name,
                 "asideHost": cfg.get("asideHost") or "local",
                 "asideProfile": cfg.get("asideProfile") or "",
-                "model": cfg.get("aiStudioModel") or "gemini-2.5-pro",
+                "model": cfg.get("aiStudioModel") or "gemini-4-neon",
+                "agenticVideoUnderstanding": bool(cfg.get("agenticVideoUnderstanding", True)),
                 "watchedVideo": True,
                 "listenedAudio": True,
             }
@@ -492,7 +512,7 @@ def run_aside_aistudio_video_json(
         raise FileNotFoundError(f"Video file not found for Aside upload: {vp}")
 
     t_sec = int(timeout or cfg.get("timeoutSec") or 240)
-    model_name = cfg.get("aiStudioModel") or "gemini-2.5-pro"
+    model_name = cfg.get("aiStudioModel") or "gemini-4-neon"
     host = str(cfg.get("asideHost") or "local").strip()
     profile = str(cfg.get("asideProfile") or "").strip()
 

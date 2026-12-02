@@ -4679,7 +4679,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
 
       if (state.tab === 'health') {
         const cards = [
-          { name: 'Local Studio Server', ok: !!state.aiStatus, detail: state.aiStatus ? 'Online & responding on localhost' : 'Checking server…' },
+          { name: 'Outlier Lab Cloud API', ok: !!state.aiStatus, detail: state.aiStatus ? 'Online & responding' : 'Checking API status…' },
           { name: 'Claude CLI (Sonnet)', ok: !!(ai.claude || ai.claudeCli || ai.anthropic_api), detail: (ai.claude || ai.claudeCli) ? 'Claude CLI detected & ready' : (ai.anthropic_api ? 'Anthropic API key detected' : 'Not detected — install claude CLI or set ANTHROPIC_API_KEY') },
           { name: 'Codex CLI', ok: !!(ai.codex || ai.codexCli || ai.openai_api), detail: (ai.codex || ai.codexCli) ? 'Codex CLI detected & ready' : (ai.openai_api ? 'OpenAI API key detected' : 'Not detected — install codex CLI or set OPENAI_API_KEY') },
           { name: 'Live Social Scraper (yt-dlp)', ok: !!ai.ytdlp, detail: ai.ytdlp ? 'yt-dlp binary available for live channel/video sync' : 'yt-dlp not found in PATH' },

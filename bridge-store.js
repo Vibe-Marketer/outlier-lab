@@ -1660,3 +1660,57 @@ export async function updateVideoProvider(provider, action, value = '') {
   const { key: _key, ...info } = await videoProviderInfo(provider);
   return info;
 }
+
+// ───────────────────────── Generic Durable Cloud/Firestore Document Store ─────────────────────────
+
+const DURABLE_LOCAL_DIR = path.join(CACHE_DIR, 'durable');
+
+export async function loadDurableDoc(collection, docId, fallback = null) {
+  const safeCol = safeScopeId(collection, 'app');
+  const safeId = safeScopeId(docId, 'default');
+  if (isFirestoreConfigured()) {
+    try {
+      const doc = await fsGetDoc(safeCol, safeId);
+      if (doc && typeof doc === 'object') return doc;
+    } catch {
+      // Return fallback on transient read error when non-critical
+    }
+    return fallback;
+  }
+  const filePath = path.join(DURABLE_LOCAL_DIR, safeCol, `${safeId}.json`);
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function saveDurableDoc(collection, docId, data) {
+  const safeCol = safeScopeId(collection, 'app');
+  const safeId = safeScopeId(docId, 'default');
+  const payload = { ...(data && typeof data === 'object' ? data : {}), updatedAt: new Date().toISOString() };
+  if (isFirestoreConfigured()) {
+    await fsSetDoc(safeCol, safeId, payload);
+    return payload;
+  }
+  const filePath = path.join(DURABLE_LOCAL_DIR, safeCol, `${safeId}.json`);
+  await serializeFileOp(() => writeJsonFileAtomic(filePath, payload));
+  return payload;
+}
+
+export async function deleteDurableDoc(collection, docId) {
+  const safeCol = safeScopeId(collection, 'app');
+  const safeId = safeScopeId(docId, 'default');
+  if (isFirestoreConfigured()) {
+    return fsDeleteDoc(safeCol, safeId).catch(() => false);
+  }
+  const filePath = path.join(DURABLE_LOCAL_DIR, safeCol, `${safeId}.json`);
+  try {
+    await fs.unlink(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}

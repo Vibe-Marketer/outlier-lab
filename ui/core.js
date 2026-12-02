@@ -1033,8 +1033,10 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     if (!res.ok) {
       const isRemoteStatic = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "");
       let serverMsg = extractMessage(data && (data.message != null ? data.message : data.error), "HTTP " + res.status + " from " + path);
-      if (isRemoteStatic && (res.status === 404 || res.status === 405 || res.status === 413) && String(path || "").startsWith("/api/")) {
-        serverMsg = "Live AI & video uploads run on your local Studio server (http://127.0.0.1:4747). Open your local Studio URL to upload and analyze videos up to 2 GB.";
+      if (isRemoteStatic && res.status === 413 && String(path || "").startsWith("/api/")) {
+        serverMsg = "Upload exceeded direct request limit (413) — connect ZeroDrive in Settings → Storage for unlimited multipart video uploads.";
+      } else if (isRemoteStatic && (res.status === 404 || res.status === 405) && String(path || "").startsWith("/api/")) {
+        serverMsg = extractMessage(data && (data.message != null ? data.message : data.error), `Cloud API route ${path} returned HTTP ${res.status}.`);
       }
       const err = new Error(serverMsg);
       err.status = res.status;

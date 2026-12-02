@@ -116,6 +116,7 @@ final class OutlierBridgeMenuApp: NSObject, NSApplicationDelegate {
 
         let caps = (status["capabilities"] as? [String: Any]) ?? [:]
         var cliNames: [String] = []
+        if (caps["aside"] as? Bool) == true { cliNames.append("Aside") }
         if (caps["codex"] as? Bool) == true { cliNames.append("Codex") }
         if (caps["claude"] as? Bool) == true { cliNames.append("Claude") }
         if (caps["gemini_cli"] as? Bool) == true { cliNames.append("Gemini") }
@@ -712,7 +713,7 @@ try {
         const nodes = Array.from(lastModel.querySelectorAll('ms-cmark-node')).filter(
           (el) => !el.closest('ms-thought-chunk, .thought-container, mat-expansion-panel') && !el.parentElement?.closest('ms-cmark-node')
         );
-        txt = nodes.map((el) => (el.innerText || '').trim()).filter(Boolean).join('\\n').trim();
+        txt = nodes.map((el) => (el.innerText || '').trim()).filter(Boolean).join(String.fromCharCode(10)).trim();
       }
       return { running, txt };
     });
@@ -765,7 +766,7 @@ function serveOneShotLoopbackFile(filePath) {
   });
 }
 
-async function executeAsideJob(job, capabilities) {
+async function executeAsideJob(job, capabilities, conn = {}) {
   const started = Date.now();
   const asideInfo = await detectAside();
   if (!asideInfo.available || !asideInfo.bin) {
@@ -786,6 +787,18 @@ async function executeAsideJob(job, capabilities) {
         videoPath = '';
       }
     }
+    // If videoDownloadUrl points to our Outlier Lab cloud server (/api/bridge/media/*),
+    // fetch it with bridge token auth and serve it via 1-shot loopback to Aside REPL
+    if (!videoPath && videoFetchUrl && conn?.server && conn?.token && videoFetchUrl.startsWith(conn.server)) {
+      const dlRes = await fetch(videoFetchUrl, { headers: authHeaders(conn.token), redirect: 'follow' });
+      if (!dlRes.ok) {
+        throw new Error(\`Failed downloading cloud video media (HTTP \${dlRes.status})\`);
+      }
+      tempVideo = path.join(os.tmpdir(), \`outlier-aside-cloud-\${Date.now()}.mp4\`);
+      await fs.writeFile(tempVideo, Buffer.from(await dlRes.arrayBuffer()));
+      videoPath = tempVideo;
+      videoFetchUrl = '';
+    }
     if (!videoFetchUrl && videoPath) {
       loopbackSrv = await serveOneShotLoopbackFile(videoPath);
       videoFetchUrl = loopbackSrv.url;
@@ -797,12 +810,13 @@ async function executeAsideJob(job, capabilities) {
     const enableAgentic = p.agenticVideoUnderstanding !== false;
     const promptText = String(job.prompt || p.prompt || 'Confirm Google AI Studio is online in under 10 words.').trim();
     const hasVideo = Boolean(videoFetchUrl || videoPath);
+    const safeVideoFilename = (videoPath ? path.basename(videoPath) : 'video.mp4').replace(/[^a-zA-Z0-9._-]+/g, '_') || 'video.mp4';
 
     // Path A (Primary): Deterministic battle-tested Aside REPL script (Gemini 4 Neon + Agentic video understanding)
     const replScript = buildDeterministicAiStudioReplScript({
       modelSlug: aiModel,
       videoFetchUrl,
-      videoFilename: videoPath ? path.basename(videoPath) : 'video.mp4',
+      videoFilename: safeVideoFilename,
       promptText,
       enableAgenticVideo: enableAgentic,
       videoFps: p.videoFps || '',
@@ -894,12 +908,12 @@ async function executeAsideJob(job, capabilities) {
   }
 }
 
-async function executeJob(job, capabilities, ollamaUrl) {
+async function executeJob(job, capabilities, ollamaUrl, conn = {}) {
   if (job?.jobType === 'zerodrive_upload') {
     return executeZeroDriveUpload(job, capabilities);
   }
   if (job?.jobType === 'aside_video_analyze' || job?.provider === 'bridge:aside_gemini') {
-    return executeAsideJob(job, capabilities);
+    return executeAsideJob(job, capabilities, conn);
   }
 
   const started = Date.now();
@@ -1479,7 +1493,7 @@ async function runPollLoop({ server, bridgeId, token, deviceName, ollamaUrl, dae
         console.log(\`▶ [\${new Date().toLocaleTimeString()}] Running \${job.provider || job.jobType} job \${job.jobId}...\`);
         let payload;
         try {
-          const result = await executeJob(job, capabilities, ollamaUrl);
+          const result = await executeJob(job, capabilities, ollamaUrl, { server, token });
           jobsCompleted += 1;
           lastJobAt = Date.now();
           console.log(\`✓ [\${new Date().toLocaleTimeString()}] Completed via \${result.engine} in \${result.latencyMs}ms\`);

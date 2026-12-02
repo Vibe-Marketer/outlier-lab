@@ -168,11 +168,11 @@
 
   function extractHttpErr(data, status, path) {
     const isRemoteStatic = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "");
-    if (isRemoteStatic && (status === 404 || status === 405 || status === 413) && String(path || "").startsWith("/api/")) {
-      return "Live AI & video uploads run on your local Studio server (http://127.0.0.1:4747). Open your local Studio URL to upload and analyze videos up to 2 GB.";
-    }
     if (status === 413) {
-      return readableText(data && (data.message != null ? data.message : data.error), "Upload payload rejected as too large (413) — try on http://127.0.0.1:4747 or check file size (max 2 GB).");
+      return readableText(data && (data.message != null ? data.message : data.error), "Upload payload exceeded direct request limit (413) — connect ZeroDrive in Settings for unlimited direct multipart video uploads.");
+    }
+    if (isRemoteStatic && (status === 404 || status === 405) && String(path || "").startsWith("/api/")) {
+      return readableText(data && (data.message != null ? data.message : data.error), `Cloud API route ${path} returned HTTP ${status}.`);
     }
     return readableText(data && (data.message != null ? data.message : data.error), `Request failed (${status})`);
   }
@@ -1349,7 +1349,7 @@
               });
             }
           } catch (err) {
-            status.innerHTML = `<span class="vs-err">${esc(readableText(err, "Could not analyze URL. Is the local server running on :4747?"))}</span>`;
+            status.innerHTML = `<span class="vs-err">${esc(readableText(err, "Could not analyze URL — check your connection or AI provider in Settings."))}</span>`;
             btn.disabled = false;
             btn.textContent = "Analyze & Add Video";
           }
@@ -1832,7 +1832,7 @@
             renderOverlay();
           }
         } catch (err) {
-          toast(err.message || "Capture failed — confirm local server is running on :4747", "error");
+          toast(err.message || "Capture failed — check Media Capture settings or 24/7 Bridge status.", "error");
           renderOverlay();
         }
       };
@@ -2938,7 +2938,7 @@
           gs.sources = Array.isArray(res?.sources) ? res.sources : [];
           gs.note = res?.note || `Found ${gs.items.length} public videos.`;
         } catch (err) {
-          gs.note = err.message || "Global search failed — verify local server is running on :4747.";
+          gs.note = err.message || "Global search failed — check your connection and try again.";
           toast(gs.note, "error");
         } finally {
           gs.loading = false;
@@ -5511,7 +5511,7 @@
         persistDraft(d);
         renderScriptBuilder(container, { id: d.id });
       } catch (err) {
-        toast(err.message || "AI generation failed — verify local server on :4747", "error");
+        toast(err.message || "AI generation failed — check your 24/7 Bridge or AI provider in Settings.", "error");
         btnEl.disabled = false;
         btnEl.textContent = orig;
       }
@@ -6456,7 +6456,7 @@
               throw new Error("No account summary returned");
             }
           } catch (err) {
-            errEl.innerHTML = `<span class="vs-err">${esc(err.message || "Sync failed — verify handle and local server on :4747")}</span>`;
+            errEl.innerHTML = `<span class="vs-err">${esc(err.message || "Sync failed — verify the handle and try again.")}</span>`;
             btn.disabled = false;
             btn.textContent = "Connect & Sync Now";
           }
@@ -7340,10 +7340,10 @@
         ${isStaticCloudHost ? `
           <div class="vs-card-box vs-tint-butter vs-row-between vs-wrap">
             <div>
-              <strong>Connect ZeroDrive (${esc(zdRootFolder)}) or Local Studio for large video uploads</strong>
-              <div class="vs-muted-sm vs-mt-4">Connect your ZeroDrive workspace in Settings for $0-egress multipart uploads (zero 100 MB limit) and instant picking of videos dropped into <code>${esc(zdRootFolder)}</code>.</div>
+              <strong>Connect ZeroDrive (${esc(zdRootFolder)}) for cloud video uploads</strong>
+              <div class="vs-muted-sm vs-mt-4">Connect your ZeroDrive workspace in Settings for $0-egress multipart uploads (up to 2 GB) and instant picking of videos already in your vault.</div>
             </div>
-            <a href="http://127.0.0.1:4747/#/analyzer" class="vs-btn vs-btn-primary vs-btn-sm">Open Local Studio (:4747) →</a>
+            <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" onclick="window.location.hash='#/settings'">Connect ZeroDrive in Settings →</button>
           </div>
         ` : ""}
         <div class="vs-subcard vs-row-between vs-wrap" id="vs-az-storage-bar" style="gap:8px;">
