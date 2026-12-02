@@ -566,9 +566,209 @@
       .olb-chat-pill--ok { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); border-color: transparent; }
       .olb-chat-pill--warn { background: var(--amber-soft, rgba(180,83,9,0.12)); color: var(--amber, #b45309); border-color: transparent; }
       .olb-dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; background: currentColor; }
+
+      /* ZeroDrive Picker & Quota/Read-Only Upgrade Modals */
+      .olb-modal-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(10, 10, 14, 0.56);
+        backdrop-filter: blur(4px);
+        z-index: 9800;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+      }
+      .olb-modal {
+        width: min(880px, 100%);
+        max-height: 88vh;
+        display: flex;
+        flex-direction: column;
+        background: var(--surface, #ffffff);
+        color: var(--ink, #18181b);
+        border: 1px solid var(--border-strong, #d4d1c7);
+        border-radius: 18px;
+        box-shadow: var(--shadow-lg, 0 24px 60px rgba(0,0,0,0.28));
+        overflow: hidden;
+      }
+      .olb-modal--sm { width: min(500px, 100%); }
+      .olb-modal-head {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 16px 20px;
+        border-bottom: 1px solid var(--border, #e7e5df);
+      }
+      .olb-modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; }
+      .olb-modal-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 12px 20px;
+        border-top: 1px solid var(--border, #e7e5df);
+        background: var(--surface-2, #f2f0ea);
+      }
+      .olb-picker-split {
+        display: grid;
+        grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+        gap: 14px;
+        min-height: 320px;
+      }
+      @media (max-width: 780px) { .olb-picker-split { grid-template-columns: 1fr; } }
+      .olb-picker-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 360px;
+        overflow-y: auto;
+        padding-right: 4px;
+      }
+      .olb-picker-row {
+        width: 100%;
+        text-align: left;
+        padding: 10px 12px;
+        border-radius: 11px;
+        border: 1px solid var(--border, #e7e5df);
+        background: var(--surface, #ffffff);
+        color: var(--ink, #18181b);
+        cursor: pointer;
+        transition: border-color 0.14s ease, background 0.14s ease;
+      }
+      .olb-picker-row:hover { border-color: var(--border-strong, #d4d1c7); background: var(--surface-2, #f2f0ea); }
+      .olb-picker-row.is-selected { border-color: var(--gold, #ffc71d); background: var(--gold-soft, rgba(255,199,29,0.16)); }
+      .olb-picker-preview {
+        border-radius: 12px;
+        border: 1px solid var(--border, #e7e5df);
+        background: var(--surface-2, #f2f0ea);
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        justify-content: center;
+      }
+      .olb-picker-preview video {
+        width: 100%;
+        max-height: 240px;
+        border-radius: 9px;
+        background: #0d0d10;
+      }
+      .olb-billing-banner {
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: var(--red-soft, rgba(185,28,28,0.1));
+        border: 1px solid var(--red, #b91c1c);
+        color: var(--ink, #18181b);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
     `;
     document.head.appendChild(style);
   }
+
+  const DEFAULT_ZD_ROOT = '_APPS/OutlierLab';
+  const DEFAULT_ZD_BILLING_URL = 'https://app.zerodrive.dev/#billing';
+
+  function getActiveWorkspaceId() {
+    if (window.OL && typeof window.OL.activeWorkspace === 'function') {
+      const ws = window.OL.activeWorkspace();
+      if (ws && ws.id) return ws.id;
+    }
+    if (window.OL && window.OL.activeWorkspaceId) return window.OL.activeWorkspaceId;
+    return 'aisimple';
+  }
+
+  function isZeroDriveBillingError(payload, statusCode) {
+    if (!payload && !statusCode) return false;
+    const code = String((payload && (payload.code || payload.storageState)) || '').toLowerCase();
+    const st = Number((payload && payload.status) || statusCode || 0);
+    return (
+      st === 507 ||
+      code === 'quota_exceeded' ||
+      code === 'read_only' ||
+      (st === 403 && code === 'read_only')
+    );
+  }
+
+  // ───────── Reusable ZeroDrive Quota / Read-Only Upgrade Modal ─────────
+  // Drop-in interface compatible with @zerodrive/widget <ZeroDriveUpgradeModal />
+
+  function closeUpgradeModal() {
+    const existing = document.getElementById('ol-zd-upgrade-modal');
+    if (existing) existing.remove();
+  }
+
+  function showUpgradeModal(payload = {}) {
+    ensureStyles();
+    closeUpgradeModal();
+    const code = String(payload.code || payload.storageState || (Number(payload.status) === 507 ? 'quota_exceeded' : 'read_only')).toLowerCase();
+    const isQuota = code === 'quota_exceeded' || Number(payload.status) === 507;
+    const billingUrl = payload.billingUrl || DEFAULT_ZD_BILLING_URL;
+    const actionLabel = payload.actionLabel || (isQuota ? 'Upgrade / Manage Storage' : 'Manage Billing');
+    const title = isQuota ? 'ZeroDrive Storage Full (507)' : 'ZeroDrive Workspace Read-Only (403)';
+    const message = extractMsg(
+      payload.message,
+      isQuota
+        ? 'Your ZeroDrive vault has reached its storage limit. Upgrade your plan or free up space to continue uploading videos and assets.'
+        : 'Your ZeroDrive workspace is currently read-only because billing lapsed. Renew your subscription to restore uploads and SQL writes.'
+    );
+
+    const wrap = document.createElement('div');
+    wrap.id = 'ol-zd-upgrade-modal';
+    wrap.className = 'olb-modal-backdrop';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.innerHTML = `
+      <div class="olb-modal olb-modal--sm">
+        <div class="olb-modal-head">
+          <div>
+            <div class="olb-row-start" style="margin-bottom:6px;">
+              <span class="olb-pill olb-pill--err">${isQuota ? '507 quota_exceeded' : '403 read_only'}</span>
+              <span class="olb-pill">ZeroDrive Primary Storage</span>
+            </div>
+            <h3 class="olb-title" style="margin:0;">${esc(title)}</h3>
+          </div>
+          <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-zd-upg-close" aria-label="Close">✕</button>
+        </div>
+        <div class="olb-modal-body">
+          <p class="olb-sub" style="margin-bottom:12px;">${esc(message)}</p>
+          <div class="olb-card olb-card--soft" style="padding:12px 14px;">
+            <div class="olb-muted">Existing files in <code>${esc((latestZeroDriveStatus && latestZeroDriveStatus.rootFolder) || DEFAULT_ZD_ROOT)}</code> remain safely readable while you update storage or billing at ZeroDrive.</div>
+          </div>
+        </div>
+        <div class="olb-modal-foot">
+          <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-zd-upg-dismiss">Dismiss</button>
+          <a class="cos-btn cos-btn--primary cos-btn--sm" href="${esc(billingUrl)}" target="_blank" rel="noopener noreferrer">${esc(actionLabel)} →</a>
+        </div>
+      </div>
+    `;
+    wrap.addEventListener('click', (e) => {
+      if (e.target === wrap) closeUpgradeModal();
+    });
+    document.body.appendChild(wrap);
+    wrap.querySelector('#ol-zd-upg-close')?.addEventListener('click', closeUpgradeModal);
+    wrap.querySelector('#ol-zd-upg-dismiss')?.addEventListener('click', closeUpgradeModal);
+  }
+
+  function maybeHandleZeroDriveError(errOrPayload, httpStatus) {
+    const p = (errOrPayload && errOrPayload.payload) || errOrPayload;
+    const st = (errOrPayload && errOrPayload.status) || httpStatus || (p && p.status);
+    if (isZeroDriveBillingError(p, st)) {
+      showUpgradeModal(typeof p === 'object' && p ? p : { status: st });
+      return true;
+    }
+    return false;
+  }
+
+  window.OL_ZERODRIVE_UPGRADE_MODAL = {
+    show: showUpgradeModal,
+    close: closeUpgradeModal,
+    maybeHandleError: maybeHandleZeroDriveError,
+  };
 
   async function apiJson(url, body, methodOverride) {
     const method = methodOverride || (body !== undefined ? 'POST' : 'GET');
@@ -579,8 +779,19 @@
     }
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
+    if (isZeroDriveBillingError(data, res.status)) {
+      showUpgradeModal({ ...data, status: res.status });
+      const err = new Error(extractMsg(data.message || data.error, `HTTP ${res.status}`));
+      err.status = res.status;
+      err.code = data.code || data.storageState;
+      err.payload = data;
+      throw err;
+    }
     if (!res.ok && data.ok !== false) {
-      throw new Error(extractMsg(data.message != null ? data.message : data.error, `HTTP ${res.status}`));
+      const err = new Error(extractMsg(data.message != null ? data.message : data.error, `HTTP ${res.status}`));
+      err.status = res.status;
+      err.payload = data;
+      throw err;
     }
     return data;
   }
@@ -612,7 +823,424 @@
   let latestAiStatus = null;
   let latestAiConfig = null;
   let latestStorageStatus = null;
+  let latestZeroDriveStatus = null;
   let serverReachable = true;
+
+  // ───────── ZeroDrive Connect & Reusable Picker Helpers ─────────
+  // Structured as drop-in adapters for @zerodrive/widget (<ConnectZeroDrive />, <ZeroDrivePicker />)
+
+  async function fetchZeroDriveStatus(workspaceId) {
+    const wsId = workspaceId || getActiveWorkspaceId();
+    try {
+      const res = await apiJson(`/api/zerodrive/status?workspace=${encodeURIComponent(wsId)}`);
+      if (res && typeof res === 'object') {
+        latestZeroDriveStatus = res;
+        return res;
+      }
+    } catch (_) {}
+    return latestZeroDriveStatus;
+  }
+
+  async function authorizeZeroDrive(workspaceId, returnTo) {
+    const wsId = workspaceId || getActiveWorkspaceId();
+    const res = await apiJson('/api/zerodrive/authorize', {
+      workspaceId: wsId,
+      returnTo: returnTo || `${window.location.pathname || '/'}#/settings`,
+    });
+    if (res && res.ok && res.authorizeUrl) {
+      window.location.assign(res.authorizeUrl);
+      return res;
+    }
+    throw new Error(extractMsg(res && (res.message || res.error), 'ZeroDrive OAuth authorization is not configured on this server yet.'));
+  }
+
+  async function disconnectZeroDrive(workspaceId) {
+    const wsId = workspaceId || getActiveWorkspaceId();
+    const res = await apiJson('/api/zerodrive/disconnect', { workspaceId: wsId });
+    await fetchZeroDriveStatus(wsId);
+    return res;
+  }
+
+  async function syncZeroDrive(workspaceId) {
+    const wsId = workspaceId || getActiveWorkspaceId();
+    const res = await apiJson('/api/zerodrive/sync', { workspaceId: wsId });
+    await fetchZeroDriveStatus(wsId);
+    return res;
+  }
+
+  window.OL_ZERODRIVE_CONNECT = {
+    getStatus: fetchZeroDriveStatus,
+    authorize: authorizeZeroDrive,
+    disconnect: disconnectZeroDrive,
+    sync: syncZeroDrive,
+    getDefaultRootFolder: () => (latestZeroDriveStatus && latestZeroDriveStatus.rootFolder) || DEFAULT_ZD_ROOT,
+  };
+
+  async function listZeroDriveFiles(workspaceId, opts = {}) {
+    const wsId = workspaceId || getActiveWorkspaceId();
+    const qs = new URLSearchParams({
+      workspace: wsId,
+      kind: opts.kind || 'video',
+    });
+    if (opts.prefix) qs.set('prefix', opts.prefix);
+    if (opts.sync) qs.set('sync', '1');
+    return apiJson(`/api/zerodrive/files?${qs.toString()}`);
+  }
+
+  async function getZeroDriveStreamUrl(workspaceId, filePath) {
+    const wsId = workspaceId || getActiveWorkspaceId();
+    const qs = new URLSearchParams({ workspace: wsId, path: filePath });
+    return apiJson(`/api/zerodrive/stream-url?${qs.toString()}`);
+  }
+
+  function xhrPutBlob(url, blob, headers, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', url, true);
+      const hdrs = headers && typeof headers === 'object' ? headers : {};
+      Object.keys(hdrs).forEach((k) => {
+        try { xhr.setRequestHeader(k, hdrs[k]); } catch (_) {}
+      });
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && typeof onProgress === 'function') {
+          onProgress(ev.loaded, ev.total);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          let etag = '';
+          try { etag = (xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag') || '').replace(/"/g, ''); } catch (_) {}
+          resolve({ status: xhr.status, etag });
+        } else {
+          const err = new Error(`ZeroDrive upload failed (HTTP ${xhr.status})`);
+          err.status = xhr.status;
+          reject(err);
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error during ZeroDrive direct upload'));
+      xhr.send(blob);
+    });
+  }
+
+  async function uploadFileToZeroDrive(file, opts = {}) {
+    const wsId = opts.workspaceId || getActiveWorkspaceId();
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+    const init = await apiJson('/api/zerodrive/upload/init', {
+      workspaceId: wsId,
+      filename: file.name || 'video.mp4',
+      size: file.size,
+      contentType: file.type || 'video/mp4',
+      folder: opts.folder || undefined,
+    });
+    if (!init || !init.ok) {
+      throw new Error(extractMsg(init && (init.message || init.error), 'Could not initialize ZeroDrive upload'));
+    }
+
+    if (init.mode === 'single' && init.uploadUrl) {
+      await xhrPutBlob(
+        init.uploadUrl,
+        file,
+        init.headers || { 'Content-Type': file.type || 'video/mp4' },
+        (loaded, total) => onProgress(Math.min(99, Math.round((loaded / Math.max(1, total)) * 100)), loaded, total)
+      );
+      const done = await apiJson('/api/zerodrive/upload/complete', {
+        workspaceId: wsId,
+        path: init.path,
+        size: file.size,
+      });
+      onProgress(100, file.size, file.size);
+      return done.ref || { storage: 'zerodrive', path: init.path, item_id: done.item_id || '', revision: done.revision || '', size: file.size };
+    }
+
+    const partSize = Math.max(5 * 1024 * 1024, Number(init.partSize || 16 * 1024 * 1024));
+    const totalParts = Math.max(1, Math.ceil(file.size / partSize));
+    const parts = [];
+    let uploadedBase = 0;
+
+    try {
+      for (let partNumber = 1; partNumber <= totalParts; partNumber += 1) {
+        const start = (partNumber - 1) * partSize;
+        const end = Math.min(file.size, start + partSize);
+        const chunk = file.slice(start, end);
+        const partMeta = await apiJson('/api/zerodrive/upload/part-url', {
+          workspaceId: wsId,
+          uploadId: init.uploadId,
+          path: init.path,
+          partNumber,
+        });
+        if (!partMeta || !partMeta.ok || !partMeta.uploadUrl) {
+          throw new Error(extractMsg(partMeta && partMeta.message, `Failed to get upload URL for part ${partNumber}`));
+        }
+        const putRes = await xhrPutBlob(
+          partMeta.uploadUrl,
+          chunk,
+          partMeta.headers || {},
+          (loaded) => {
+            const totalLoaded = Math.min(file.size, uploadedBase + loaded);
+            onProgress(Math.min(99, Math.round((totalLoaded / Math.max(1, file.size)) * 100)), totalLoaded, file.size);
+          }
+        );
+        uploadedBase = end;
+        parts.push({ partNumber, etag: putRes.etag || '' });
+      }
+
+      const done = await apiJson('/api/zerodrive/upload/complete', {
+        workspaceId: wsId,
+        uploadId: init.uploadId,
+        path: init.path,
+        parts,
+        size: file.size,
+      });
+      onProgress(100, file.size, file.size);
+      return done.ref || { storage: 'zerodrive', path: init.path, item_id: done.item_id || '', revision: done.revision || '', size: file.size };
+    } catch (err) {
+      if (init.uploadId) {
+        apiJson('/api/zerodrive/upload/abort', {
+          workspaceId: wsId,
+          uploadId: init.uploadId,
+          path: init.path,
+        }).catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  function closeZeroDrivePicker() {
+    const existing = document.getElementById('ol-zd-picker-modal');
+    if (existing) existing.remove();
+  }
+
+  function openZeroDrivePicker(options = {}) {
+    ensureStyles();
+    closeZeroDrivePicker();
+
+    const wsId = options.workspaceId || getActiveWorkspaceId();
+    let kind = options.kind || 'video';
+    let filterText = '';
+    let loading = true;
+    let syncing = false;
+    let items = [];
+    let rootFolder = (latestZeroDriveStatus && latestZeroDriveStatus.rootFolder) || DEFAULT_ZD_ROOT;
+    let selectedPath = '';
+    let previewUrl = '';
+    let previewLoading = false;
+    let errorMsg = '';
+
+    const wrap = document.createElement('div');
+    wrap.id = 'ol-zd-picker-modal';
+    wrap.className = 'olb-modal-backdrop';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.addEventListener('click', (e) => {
+      if (e.target === wrap) closeZeroDrivePicker();
+    });
+    document.body.appendChild(wrap);
+
+    const loadList = async (doSync) => {
+      if (doSync) syncing = true;
+      else loading = true;
+      errorMsg = '';
+      render();
+      try {
+        const res = await listZeroDriveFiles(wsId, { kind, sync: Boolean(doSync) });
+        if (res && res.rootFolder) rootFolder = res.rootFolder;
+        items = Array.isArray(res && res.items) ? res.items : [];
+        if (selectedPath && !items.some((i) => i.path === selectedPath)) {
+          selectedPath = '';
+          previewUrl = '';
+        }
+        if (doSync) toast(`Synced ZeroDrive (${items.length} file${items.length === 1 ? '' : 's'} in ${rootFolder})`, 'success');
+      } catch (err) {
+        errorMsg = extractMsg(err, 'Could not list ZeroDrive files');
+      } finally {
+        loading = false;
+        syncing = false;
+        render();
+      }
+    };
+
+    const selectItem = async (item) => {
+      if (!item) return;
+      selectedPath = item.path;
+      previewUrl = '';
+      previewLoading = Boolean(item.isVideo);
+      render();
+      if (item.isVideo) {
+        try {
+          const stRes = await getZeroDriveStreamUrl(wsId, item.path);
+          if (selectedPath === item.path && stRes && stRes.ok && stRes.url) {
+            previewUrl = stRes.url;
+          }
+        } catch (_) {}
+        previewLoading = false;
+        render();
+      }
+    };
+
+    const render = () => {
+      const q = filterText.trim().toLowerCase();
+      const filtered = q
+        ? items.filter((it) => `${it.name || ''} ${it.path || ''}`.toLowerCase().includes(q))
+        : items;
+      const selectedItem = items.find((i) => i.path === selectedPath) || null;
+      const zdConnected = Boolean(latestZeroDriveStatus && latestZeroDriveStatus.connected);
+
+      wrap.innerHTML = `
+        <div class="olb-modal">
+          <div class="olb-modal-head">
+            <div>
+              <div class="olb-row-start" style="margin-bottom:4px;">
+                <span class="olb-pill olb-pill--gold">ZeroDrive Picker</span>
+                <span class="olb-pill cos-mono">${esc(rootFolder)}</span>
+                <span class="olb-pill ${zdConnected ? 'olb-pill--ok' : 'olb-pill--blue'}">${zdConnected ? 'ZeroDrive OAuth Connected' : 'Local / Vault Folder'}</span>
+              </div>
+              <h3 class="olb-title" style="margin:0;">${esc(options.title || 'Pick a Video from ZeroDrive')}</h3>
+              <div class="olb-muted">${esc(options.subtitle || `Drop videos directly into ${rootFolder} via Finder, Explorer, or ZeroDrive web and select them here with zero re-upload.`)}</div>
+            </div>
+            <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-zdp-close" aria-label="Close">✕</button>
+          </div>
+
+          <div class="olb-modal-body">
+            <div class="olb-row" style="margin-bottom:12px;">
+              <input type="search" class="olb-input" id="ol-zdp-search" value="${esc(filterText)}" placeholder="Filter files in ${esc(rootFolder)}…" style="flex:1;min-width:200px;" />
+              <div class="olb-row-start">
+                <button type="button" class="cos-btn cos-btn--sm ${kind === 'video' ? 'cos-btn--primary' : ''}" data-zdp-kind="video">Videos</button>
+                <button type="button" class="cos-btn cos-btn--sm ${kind === 'all' ? 'cos-btn--primary' : ''}" data-zdp-kind="all">All Files</button>
+                <button type="button" class="cos-btn cos-btn--sm" id="ol-zdp-sync" ${syncing ? 'disabled' : ''}>${syncing ? 'Syncing…' : '↻ Sync Drive'}</button>
+              </div>
+            </div>
+
+            ${errorMsg ? `
+              <div class="olb-card" style="padding:10px 12px;margin-bottom:12px;background:var(--red-soft,rgba(185,28,28,0.1));border-color:transparent;color:var(--red,#b91c1c);font-size:12.5px;">
+                ${esc(errorMsg)}
+              </div>
+            ` : ''}
+
+            <div class="olb-picker-split">
+              <div class="olb-picker-list">
+                ${loading ? `
+                  <div class="olb-card olb-card--soft" style="padding:18px;text-align:center;">
+                    <div class="olb-muted">Scanning <code>${esc(rootFolder)}</code>…</div>
+                  </div>
+                ` : filtered.length ? filtered.map((it) => `
+                  <button type="button" class="olb-picker-row ${it.path === selectedPath ? 'is-selected' : ''}" data-zdp-item="${esc(it.path)}">
+                    <div class="olb-row" style="gap:6px;">
+                      <strong style="font-size:13px;word-break:break-word;">${it.isVideo ? '🎬 ' : '📄 '}${esc(it.name || it.path)}</strong>
+                      <span class="olb-pill cos-mono" style="font-size:10.5px;">${esc(formatBytes(it.size || 0))}</span>
+                    </div>
+                    <div class="cos-mono olb-muted" style="font-size:11px;margin-top:3px;word-break:break-all;">${esc(it.path)}</div>
+                  </button>
+                `).join('') : `
+                  <div class="olb-card olb-card--soft" style="padding:20px;text-align:center;">
+                    <strong style="display:block;margin-bottom:6px;font-size:13.5px;">No ${kind === 'video' ? 'videos' : 'files'} found in <code>${esc(rootFolder)}</code></strong>
+                    <div class="olb-muted" style="margin-bottom:12px;">Drop an <code>.mp4</code>, <code>.mov</code>, <code>.m4v</code>, or <code>.webm</code> into <code>${esc(rootFolder)}</code> via Finder or ZeroDrive web, then click <strong>↻ Sync Drive</strong>.</div>
+                    ${!zdConnected ? `<button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zdp-connect">Connect ZeroDrive (${esc(rootFolder)})</button>` : ''}
+                  </div>
+                `}
+              </div>
+
+              <div class="olb-picker-preview">
+                ${selectedItem ? `
+                  <div class="olb-row-start">
+                    <span class="olb-pill olb-pill--ok">Zero Re-Upload Reference</span>
+                    <span class="olb-pill cos-mono">${esc(formatBytes(selectedItem.size || 0))}</span>
+                  </div>
+                  <strong style="font-size:13.5px;word-break:break-word;">${esc(selectedItem.name || selectedItem.path)}</strong>
+                  <div class="cos-mono olb-muted" style="font-size:11px;word-break:break-all;">${esc(selectedItem.path)}</div>
+                  ${selectedItem.isVideo ? (
+                    previewLoading
+                      ? '<div class="olb-muted" style="padding:24px 0;text-align:center;">Loading stream preview…</div>'
+                      : previewUrl
+                        ? `<video controls playsinline preload="metadata" src="${esc(previewUrl)}"></video>`
+                        : '<div class="olb-muted" style="padding:18px 0;text-align:center;">Stream preview unavailable until connected — reference import still works.</div>'
+                  ) : '<div class="olb-muted">Non-video file reference ready.</div>'}
+                ` : `
+                  <div style="text-align:center;padding:28px 12px;">
+                    <div style="font-size:26px;margin-bottom:6px;">📂</div>
+                    <strong style="display:block;font-size:13.5px;margin-bottom:4px;">Select a file to preview</strong>
+                    <div class="olb-muted">Videos stream directly from ZeroDrive via byte-range URLs — no re-upload needed.</div>
+                  </div>
+                `}
+              </div>
+            </div>
+          </div>
+
+          <div class="olb-modal-foot">
+            <span class="olb-muted">${filtered.length} item${filtered.length === 1 ? '' : 's'} shown</span>
+            <div class="olb-row-start">
+              <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-zdp-cancel">Cancel</button>
+              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zdp-confirm" ${selectedItem ? '' : 'disabled'}>
+                ${esc(options.actionLabel || 'Select & Import (Zero Re-Upload)')}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      wrap.querySelector('#ol-zdp-close')?.addEventListener('click', closeZeroDrivePicker);
+      wrap.querySelector('#ol-zdp-cancel')?.addEventListener('click', closeZeroDrivePicker);
+      const searchEl = wrap.querySelector('#ol-zdp-search');
+      if (searchEl) {
+        searchEl.addEventListener('input', () => {
+          filterText = searchEl.value;
+          render();
+          const nextSearch = wrap.querySelector('#ol-zdp-search');
+          if (nextSearch) {
+            nextSearch.focus();
+            nextSearch.setSelectionRange(filterText.length, filterText.length);
+          }
+        });
+      }
+      wrap.querySelectorAll('[data-zdp-kind]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextKind = btn.getAttribute('data-zdp-kind');
+          if (nextKind && nextKind !== kind) {
+            kind = nextKind;
+            loadList(false);
+          }
+        });
+      });
+      wrap.querySelector('#ol-zdp-sync')?.addEventListener('click', () => loadList(true));
+      wrap.querySelector('#ol-zdp-connect')?.addEventListener('click', async () => {
+        try {
+          await authorizeZeroDrive(wsId);
+        } catch (err) {
+          toast(extractMsg(err), 'error');
+        }
+      });
+      wrap.querySelectorAll('[data-zdp-item]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const path = btn.getAttribute('data-zdp-item');
+          const found = items.find((i) => i.path === path);
+          if (found) selectItem(found);
+        });
+      });
+      wrap.querySelector('#ol-zdp-confirm')?.addEventListener('click', () => {
+        if (!selectedItem) return;
+        const ref = {
+          storage: 'zerodrive',
+          path: selectedItem.path,
+          item_id: selectedItem.item_id || '',
+          revision: selectedItem.revision || '',
+          size: Number(selectedItem.size || 0),
+        };
+        closeZeroDrivePicker();
+        if (typeof options.onSelect === 'function') {
+          options.onSelect(ref, selectedItem, previewUrl);
+        }
+      });
+    };
+
+    loadList(false);
+  }
+
+  window.OL_ZERODRIVE_PICKER = {
+    open: openZeroDrivePicker,
+    close: closeZeroDrivePicker,
+    listFiles: listZeroDriveFiles,
+    getStreamUrl: getZeroDriveStreamUrl,
+    uploadFile: uploadFileToZeroDrive,
+  };
 
   const uiState = {
     activeInSettings: false,
@@ -687,11 +1315,13 @@
   }
 
   async function refreshAllStatus() {
+    const wsId = getActiveWorkspaceId();
     try {
-      const [st, cfg, storage] = await Promise.all([
+      const [st, cfg, storage, zdSt] = await Promise.all([
         apiJson('/api/ai/status').catch(() => null),
         apiJson('/api/ai/config').catch(() => null),
-        apiJson('/api/storage/status').catch(() => null),
+        apiJson(`/api/storage/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+        apiJson(`/api/zerodrive/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
       ]);
       if (st) {
         serverReachable = true;
@@ -702,6 +1332,7 @@
       }
       if (cfg && cfg.ok !== false) latestAiConfig = cfg;
       if (storage && typeof storage === 'object') latestStorageStatus = storage;
+      if (zdSt && typeof zdSt === 'object') latestZeroDriveStatus = zdSt;
       if (latestAiStatus) updateSidebarBadge(latestAiStatus);
       else syncChatEngineControls();
       return latestAiStatus;
@@ -1002,12 +1633,20 @@
     const fbAssets = fb && Array.isArray(fb.assets) ? fb.assets : [];
     const fbWorkspaces = fb && Array.isArray(fb.workspaces) ? fb.workspaces : [];
 
-    const storageMode = (storage && storage.mode) || 'local_disk';
-    const storageModeLabel = storageMode === 'r2_presign'
-      ? 'Cloudflare R2 Direct Presign'
+    const zdSt = latestZeroDriveStatus || null;
+    const zdRootFolder = (zdSt && zdSt.rootFolder) || DEFAULT_ZD_ROOT;
+    const zdConnected = Boolean(zdSt && zdSt.connected);
+    const zdStateCode = (zdSt && zdSt.status) || (zdConnected ? 'connected' : 'disconnected');
+    const zdIsBillingBlocked = zdStateCode === 'quota_exceeded' || zdStateCode === 'read_only';
+
+    const storageMode = (storage && storage.mode) || (zdConnected ? 'zerodrive_oauth' : 'local_disk');
+    const storageModeLabel = storageMode === 'zerodrive_oauth'
+      ? `ZeroDrive OAuth (${zdRootFolder})`
       : storageMode === 'zerodrive_cli'
-        ? 'ZeroDrive R2 CLI Vault'
-        : 'Local Disk (2 MB Chunked)';
+        ? `ZeroDrive CLI (${zdRootFolder})`
+        : storageMode === 'r2_presign'
+          ? 'Cloudflare R2 Fallback'
+          : 'Local Disk (2 MB Chunked)';
     const maxUploadLabel = formatBytes((storage && storage.maxChunkedUploadBytes) || 2 * 1024 * 1024 * 1024);
 
     panelEl.innerHTML = `
@@ -1257,34 +1896,53 @@
           ${cloudProviders.map(renderProviderCard).join('')}
         </div>
 
-        <!-- 4. Storage & Cloud Sync Status (Cloudflare R2 / ZeroDrive + Firebase Firestore) -->
-        <div class="olb-card">
+        <!-- 4. ZeroDrive Primary App Storage & Firebase Realtime Sync -->
+        <div class="olb-card" id="ol-zerodrive-storage-card">
           <div class="olb-row" style="margin-bottom:14px;">
             <div>
-              <h4 class="olb-title">4. Cloud Sync &amp; Large-Video Storage</h4>
-              <p class="olb-sub">Hybrid architecture: <strong>Cloudflare R2 / ZeroDrive</strong> handles large video binaries up to 2 GB at $0 egress, while <strong>Firebase Firestore</strong> syncs workspace metadata, AI routing, and asset pointers in real time.</p>
+              <h4 class="olb-title">4. ZeroDrive Primary App Storage &amp; Firebase Cloud Sync</h4>
+              <p class="olb-sub">Hybrid Small-Team Architecture (up to 20 teammates/workspace): <strong>ZeroDrive (<code>${esc(zdRootFolder)}</code> + Workspace SQL)</strong> owns all heavy media at $0 egress, while <strong>Firebase Firestore</strong> syncs workspace metadata, AI routing, and reference-only pointers.</p>
             </div>
             <button type="button" class="cos-btn cos-btn--sm" id="ol-open-reel-analyzer">Open Reel Analyzer →</button>
           </div>
 
+          ${zdIsBillingBlocked ? `
+            <div class="olb-billing-banner" style="margin-bottom:14px;">
+              <div>
+                <strong style="font-size:13.5px;">${zdStateCode === 'quota_exceeded' ? 'ZeroDrive Storage Full (507)' : 'ZeroDrive Workspace Read-Only (403)'}</strong>
+                <div class="olb-muted" style="margin-top:2px;">
+                  ${zdStateCode === 'quota_exceeded'
+                    ? 'Upgrade your ZeroDrive plan or free space to resume video uploads.'
+                    : 'ZeroDrive subscription lapsed — renew billing to restore uploads and SQL writes.'}
+                </div>
+              </div>
+              <a class="cos-btn cos-btn--primary cos-btn--sm" href="${esc(DEFAULT_ZD_BILLING_URL)}" target="_blank" rel="noopener noreferrer">${zdStateCode === 'quota_exceeded' ? 'Upgrade / Manage Storage →' : 'Manage Billing →'}</a>
+            </div>
+          ` : ''}
+
           <div class="olb-grid-2" style="margin-bottom:14px;">
-            <!-- Cloudflare R2 / ZeroDrive Tile -->
+            <!-- ZeroDrive Primary Storage Tile -->
             <div class="olb-card olb-card--soft" style="padding:14px;">
               <div class="olb-row-start" style="margin-bottom:8px;">
-                <span class="olb-pill ${storage && (storage.r2Configured || storage.zerodriveConnected) ? 'olb-pill--ok' : 'olb-pill--blue'}">${esc(storageModeLabel)}</span>
+                <span class="olb-pill ${zdIsBillingBlocked ? 'olb-pill--err' : (zdConnected || (storage && storage.zerodriveConnected) ? 'olb-pill--ok' : 'olb-pill--blue')}">${esc(storageModeLabel)}</span>
                 <span class="olb-pill">Max ${esc(maxUploadLabel)}</span>
+                ${zdSt && zdSt.memberCount != null ? `<span class="olb-pill">Team ${esc(zdSt.memberCount)}/${esc(zdSt.maxMembers || 20)}</span>` : ''}
               </div>
-              <strong style="font-size:14px;display:block;margin-bottom:4px;">Cloudflare R2 / ZeroDrive Video Storage</strong>
+              <strong style="font-size:14px;display:block;margin-bottom:4px;">ZeroDrive Primary Storage &amp; Small-Team SQL</strong>
               <div class="olb-muted" style="margin-bottom:10px;">
-                ${storage && storage.r2Configured
-                  ? `Direct-to-R2 presigned uploads enabled${storage.r2Bucket ? ` (bucket: <code>${esc(storage.r2Bucket)}</code>)` : ''}. Large cuts stream straight to R2 without hitting serverless body limits.`
-                  : storage && storage.zerodriveConnected
-                    ? 'ZeroDrive R2 vault connected alongside local 2 MB chunked streaming uploads.'
-                    : 'Local 2 MB chunked streaming active (up to 2 GB). Add R2 credentials on Vercel to enable direct cloud video uploads from anywhere.'}
+                ${zdConnected
+                  ? `Connected as <strong>${esc(zdSt.accountEmail || 'ZeroDrive Account')}</strong> · Root: <code>${esc(zdRootFolder)}</code> · AI/MCP Access: <strong>${zdSt.aiAccessEnabled !== false ? 'On' : 'Off'}</strong>${zdSt.changesCursor ? ` · Cursor: <code>${esc(String(zdSt.changesCursor).slice(0, 14))}</code>` : ''}.`
+                  : `Connect ZeroDrive (OAuth 2.0 + PKCE) to store large videos (>45 MB multipart, zero 100 MB ceiling, $0 egress) inside <code>${esc(zdRootFolder)}</code> and pick videos dropped via Finder, Explorer, or ZeroDrive web with zero re-upload.`}
               </div>
               <div class="olb-row-start">
-                <span class="olb-pill ${storage && storage.r2Configured ? 'olb-pill--ok' : ''}">R2 Presign: ${storage && storage.r2Configured ? 'Active' : 'Not set'}</span>
-                <span class="olb-pill ${storage && storage.zerodriveConnected ? 'olb-pill--ok' : ''}">ZeroDrive CLI: ${storage && storage.zerodriveConnected ? 'Connected' : (storage && storage.zerodriveCliAvailable ? 'Installed' : 'Local Disk')}</span>
+                ${zdConnected ? `
+                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zd-browse-btn">Browse ${esc(zdRootFolder)}</button>
+                  <button type="button" class="cos-btn cos-btn--sm" id="ol-zd-sync-btn">↻ Sync Drive</button>
+                  <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" id="ol-zd-disconnect-btn">Disconnect</button>
+                ` : `
+                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-zd-connect-btn">Connect ZeroDrive (${esc(zdRootFolder)})</button>
+                  <button type="button" class="cos-btn cos-btn--sm" id="ol-zd-browse-btn">Browse Videos</button>
+                `}
               </div>
             </div>
 
@@ -1300,7 +1958,7 @@
               <div class="olb-muted" style="margin-bottom:10px;">
                 ${fbUser
                   ? `Signed in as <strong>${esc(fbUser.email || fbUser.displayName)}</strong> · ${fbWorkspaces.length} workspace(s) · ${fbAssets.length} synced asset(s).`
-                  : 'Optional Google sign-in syncs workspaces, AI routing preferences, and Cloudflare R2 / ZeroDrive upload pointers across devices.'}
+                  : `Optional Google sign-in syncs workspaces, AI routing preferences, and reference-only ZeroDrive pointers (<code>${esc(zdRootFolder)}</code>) across devices.`}
               </div>
               <div class="olb-row-start">
                 ${fb ? (fbUser ? `
@@ -1325,7 +1983,7 @@
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-bottom:8px;">
                 <input type="text" class="olb-input" id="ol-fb-asset-title" placeholder="Title (e.g. Hook Breakdown or Draft Cut URL)" maxlength="160">
                 <select class="olb-select" id="ol-fb-asset-type">
-                  <option value="upload_ref">Upload Pointer (Cloudflare R2 / ZeroDrive)</option>
+                  <option value="upload_ref">Upload Pointer (ZeroDrive _APPS/OutlierLab)</option>
                   <option value="script">Script</option>
                   <option value="breakdown">Video Breakdown</option>
                   <option value="framework">Framework</option>
@@ -1333,14 +1991,14 @@
                   <option value="hook">Viral Hook</option>
                 </select>
                 <select class="olb-select" id="ol-fb-asset-storage">
-                  <option value="cloudflare_r2">Cloudflare R2</option>
-                  <option value="zerodrive">ZeroDrive</option>
+                  <option value="zerodrive">ZeroDrive (_APPS/OutlierLab)</option>
+                  <option value="cloudflare_r2">Cloudflare R2 (Legacy)</option>
                   <option value="firestore">Firestore Text</option>
                   <option value="external_url">External URL</option>
                 </select>
               </div>
               <div style="display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:10px;">
-                <input type="url" class="olb-input" id="ol-fb-asset-url" placeholder="Optional Cloudflare R2 / ZeroDrive URL (keep raw video binaries in R2)" maxlength="1000">
+                <input type="url" class="olb-input" id="ol-fb-asset-url" placeholder="Optional ZeroDrive path or external URL (keep raw video binaries in ZeroDrive)" maxlength="1000">
                 <textarea class="olb-input" id="ol-fb-asset-content" rows="2" placeholder="Optional notes, script text, or metadata summary…" maxlength="20000" style="resize:vertical;"></textarea>
               </div>
               <div class="olb-row">
@@ -1435,6 +2093,56 @@
 
     panelEl.querySelector('#ol-open-reel-analyzer')?.addEventListener('click', () => {
       if (window.OL && typeof window.OL.navigate === 'function') window.OL.navigate('analyzer');
+    });
+
+    panelEl.querySelector('#ol-zd-connect-btn')?.addEventListener('click', async () => {
+      try {
+        await authorizeZeroDrive(getActiveWorkspaceId());
+      } catch (err) {
+        toast(extractMsg(err), 'error');
+      }
+    });
+
+    panelEl.querySelector('#ol-zd-sync-btn')?.addEventListener('click', async () => {
+      try {
+        await syncZeroDrive(getActiveWorkspaceId());
+        const refreshed = await refreshAllStatus();
+        renderBridgePanel(panelEl, refreshed);
+        toast(`Synced ZeroDrive (${zdRootFolder})`, 'success');
+      } catch (err) {
+        toast(`ZeroDrive sync failed: ${extractMsg(err)}`, 'error');
+      }
+    });
+
+    panelEl.querySelector('#ol-zd-disconnect-btn')?.addEventListener('click', async () => {
+      try {
+        await disconnectZeroDrive(getActiveWorkspaceId());
+        const refreshed = await refreshAllStatus();
+        renderBridgePanel(panelEl, refreshed);
+        toast('ZeroDrive disconnected for this workspace', 'info');
+      } catch (err) {
+        toast(`Disconnect failed: ${extractMsg(err)}`, 'error');
+      }
+    });
+
+    panelEl.querySelector('#ol-zd-browse-btn')?.addEventListener('click', () => {
+      const wsId = getActiveWorkspaceId();
+      openZeroDrivePicker({
+        workspaceId: wsId,
+        kind: 'video',
+        title: `ZeroDrive Videos (${zdRootFolder})`,
+        actionLabel: 'Import to Reel Analyzer',
+        onSelect: async (ref, item) => {
+          try {
+            const title = (item && item.name ? item.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ') : 'ZeroDrive Video');
+            await apiJson('/api/zerodrive/import-video', { ...ref, workspaceId: wsId, title });
+            toast(`Imported "${title}" from ZeroDrive (zero re-upload)`, 'success');
+            if (window.OL && typeof window.OL.navigate === 'function') window.OL.navigate('analyzer');
+          } catch (err) {
+            toast(`Import failed: ${extractMsg(err)}`, 'error');
+          }
+        },
+      });
     });
 
     const devLabelInp = panelEl.querySelector('#ol-bridge-device-label');
@@ -1941,6 +2649,32 @@
         }
       });
     }
+    // Check ZeroDrive OAuth callback query params on boot
+    try {
+      const sp = new URLSearchParams(window.location.search || '');
+      if (sp.get('zd_connected') === '1') {
+        toast('ZeroDrive connected! Your workspace now stores media in _APPS/OutlierLab.', 'success');
+        sp.delete('zd_connected');
+        sp.delete('workspace');
+        const nextUrl = `${window.location.pathname}${sp.toString() ? `?${sp.toString()}` : ''}${window.location.hash || ''}`;
+        window.history.replaceState({}, '', nextUrl);
+      } else if (sp.get('zd_error')) {
+        toast(`ZeroDrive connection error: ${sp.get('zd_error')}`, 'error');
+        sp.delete('zd_error');
+        const nextUrl = `${window.location.pathname}${sp.toString() ? `?${sp.toString()}` : ''}${window.location.hash || ''}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    } catch (_) {}
+
+    if (window.OL && typeof window.OL.on === 'function') {
+      window.OL.on('workspace:change', () => {
+        refreshAllStatus().then((st) => {
+          const panel = document.getElementById('ol-ai-bridge-panel');
+          if (panel && !panel.hidden) renderBridgePanel(panel, st);
+        });
+      });
+    }
+
     refreshAllStatus();
   }
 

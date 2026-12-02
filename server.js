@@ -1,9 +1,11 @@
 import express from 'express';
+import { createClerkClient } from '@clerk/backend';
 import crypto from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CANONICAL_ORIGIN, CLERK_FRONTEND } from './auth.js';
 import {
   authenticateBridgeToken,
   buildAiStatus,
@@ -31,6 +33,19 @@ import {
   saveAppDoc,
 } from './bridge-store.js';
 import { generateBridgeScript } from './bridge-script.js';
+import {
+  ZeroDriveStorageAdapter,
+  ZeroDriveStorageError,
+  addWorkspaceMember,
+  completeZeroDriveOAuthCallback,
+  createZeroDriveAuthorizeUrl,
+  disconnectZeroDriveWorkspace,
+  ensureWorkspaceMember,
+  handleZeroDriveWebhook,
+  normalizeMediaRef,
+  removeWorkspaceMember,
+  sanitizeZeroDrivePath,
+} from './zerodrive-adapter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,7 +67,122 @@ const MAX_VIDEO_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB streaming video l
 const ALLOWED_VIDEO_EXTS = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv']);
 
 const app = express();
-app.use(express.json({ limit: '50mb' }));
+app.use(
+  express.json({
+    limit: '50mb',
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+
+let _clerkBackendClient = null;
+const _clerkEmailCache = new Map();
+
+function getClerkBackendClient() {
+  const secretKey = getEnvValue('CLERK_SECRET_KEY');
+  const publishableKey = getEnvValue('CLERK_PUBLISHABLE_KEY');
+  if (!secretKey || !publishableKey) return null;
+  if (!_clerkBackendClient) {
+    _clerkBackendClient = createClerkClient({ secretKey, publishableKey });
+  }
+  return _clerkBackendClient;
+}
+
+async function resolveClerkEmail(client, userId) {
+  const hit = _clerkEmailCache.get(userId);
+  if (hit && hit.expires > Date.now()) return hit.email;
+  try {
+    const user = await client.users.getUser(userId);
+    const primary = user.emailAddresses.find((e) => e.id === user.primaryEmailAddressId);
+    const email = String(primary?.emailAddress || '').trim().toLowerCase();
+    if (_clerkEmailCache.size > 128) _clerkEmailCache.clear();
+    _clerkEmailCache.set(userId, { email, expires: Date.now() + 60_000 });
+    return email;
+  } catch {
+    return '';
+  }
+}
+
+async function verifyFirebaseIdToken(idToken) {
+  const clean = String(idToken || '').trim();
+  if (!clean || clean.length < 40) return null;
+  try {
+    const rawCfg = await fs.readFile(path.join(__dirname, 'firebase-applet-config.json'), 'utf8');
+    const apiKey = JSON.parse(rawCfg)?.apiKey;
+    if (!apiKey) return null;
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: clean }),
+      }
+    );
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => ({}));
+    const user = Array.isArray(data.users) ? data.users[0] : null;
+    if (!user?.localId) return null;
+    return {
+      userId: String(user.localId),
+      email: String(user.email || '').trim().toLowerCase(),
+      provider: 'firebase',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAuthenticatedCaller(req) {
+  // 1. Clerk session verification when Clerk production keys are configured
+  const clerk = getClerkBackendClient();
+  if (clerk) {
+    try {
+      const origin = resolveRequestOrigin(req);
+      const webReq = new Request(`${origin}${req.originalUrl || req.url}`, {
+        method: req.method,
+        headers: Object.entries(req.headers).reduce((acc, [k, v]) => {
+          if (v !== undefined) acc[k] = Array.isArray(v) ? v.join(', ') : String(v);
+          return acc;
+        }, {}),
+      });
+      const state = await clerk.authenticateRequest(webReq, {
+        authorizedParties: [CANONICAL_ORIGIN, 'https://life.aisimple.co', origin],
+        issuer: CLERK_FRONTEND,
+        acceptsToken: 'session_token',
+      });
+      const auth = state.toAuth();
+      if (state.isAuthenticated && auth?.userId) {
+        const email = await resolveClerkEmail(clerk, auth.userId);
+        return { userId: auth.userId, email, provider: 'clerk' };
+      }
+    } catch {}
+  }
+
+  // 2. Optional verified Firebase ID token header (never trusts raw client x-user-id headers)
+  const fbToken = req.headers['x-firebase-id-token'];
+  if (fbToken) {
+    const fbCaller = await verifyFirebaseIdToken(fbToken);
+    if (fbCaller) return fbCaller;
+  }
+
+  // 3. Localhost development fallback when Clerk env is unset
+  if (!IS_VERCEL && !clerk) {
+    return { userId: 'local_owner', email: 'local@outlier.lab', provider: 'local' };
+  }
+  return null;
+}
+
+function sendZeroDriveError(res, err) {
+  if (err instanceof ZeroDriveStorageError) {
+    return res.status(err.status || 500).json(err.payload);
+  }
+  return res.status(500).json({
+    ok: false,
+    code: 'zerodrive_error',
+    message: String(err?.message || 'ZeroDrive operation failed.'),
+  });
+}
 
 function safeWorkspaceId(raw) {
   return (
@@ -512,9 +642,10 @@ app.get('/api/ai/batch', (_req, res) => {
 
 // ───────────────────────── Storage (Cloudflare R2 / ZeroDrive / Local) ─────────────────────────
 
-app.get('/api/storage/status', async (_req, res) => {
+app.get('/api/storage/status', async (req, res) => {
   try {
-    const status = await getStorageStatus();
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const status = await getStorageStatus(wsId);
     res.set('Cache-Control', 'no-store');
     res.json(status);
   } catch (err) {
@@ -813,7 +944,91 @@ app.post('/api/analyzer/upload', async (req, res) => {
     const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
     const parentId = req.body?.parentDraftId ? safeDraftId(req.body.parentDraftId) : '';
 
-    // 1a. Direct-to-R2 / ZeroDrive remote upload registration (bypasses Vercel 4.5 MB limit)
+    // 1a. ZeroDrive reference-only draft registration (zero re-upload — video already in _APPS/OutlierLab/)
+    if (
+      req.body?.storage === 'zerodrive' ||
+      req.body?.storageProvider === 'zerodrive' ||
+      (req.body?.path && (req.body?.item_id || req.body?.revision !== undefined))
+    ) {
+      const caller = await resolveAuthenticatedCaller(req);
+      try {
+        await ensureWorkspaceMember(wsId, caller);
+      } catch (err) {
+        return sendZeroDriveError(res, err);
+      }
+      const rawPath = String(req.body?.path || req.body?.objectKey || '').trim();
+      const rawName = String(req.body?.filename || req.body?.name || path.basename(rawPath) || 'draft.mp4').trim().slice(0, 160);
+      const ext = path.extname(rawName).toLowerCase() || '.mp4';
+      if (!ALLOWED_VIDEO_EXTS.has(ext)) {
+        return res.status(400).json({ ok: false, message: `Unsupported video format "${ext}". Use .mp4, .mov, .m4v, .webm, or .mkv.` });
+      }
+      let safePath = rawPath;
+      try {
+        safePath = sanitizeZeroDrivePath(rawPath);
+      } catch (err) {
+        return sendZeroDriveError(res, err);
+      }
+      const mediaRef = normalizeMediaRef(
+        {
+          path: safePath,
+          item_id: req.body?.item_id || req.body?.itemId,
+          revision: req.body?.revision,
+          size: req.body?.size || req.body?.fileSize,
+        },
+        safePath
+      );
+      const title =
+        String(req.body?.title || '').trim().slice(0, 160) ||
+        path.basename(rawName, ext).replace(/[_-]+/g, ' ').trim().slice(0, 160) ||
+        'Untitled Draft';
+
+      const drafts = await loadDraftsIndex();
+      let draft = parentId ? drafts.find((d) => d.draftId === parentId) : null;
+      const nowIso = new Date().toISOString();
+      if (!draft) {
+        draft = {
+          draftId: safeDraftId(req.body?.draftId || `draft_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`),
+          workspaceId: wsId,
+          title,
+          latestVersion: 1,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          versions: [],
+        };
+        drafts.unshift(draft);
+      }
+      const nextVer = (draft.versions?.length || 0) + 1;
+      const streamUrlEndpoint = `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}`;
+      draft.versions.push({
+        version: nextVer,
+        filename: rawName,
+        originalName: rawName,
+        fileSize: mediaRef.size,
+        storageProvider: 'zerodrive',
+        mediaRef,
+        objectKey: mediaRef.path,
+        videoUrl: streamUrlEndpoint,
+        createdAt: nowIso,
+        createdByUid: caller?.userId || '',
+      });
+      draft.latestVersion = nextVer;
+      draft.updatedAt = nowIso;
+      await saveDraftsIndex(drafts);
+      return res.json({
+        ok: true,
+        draftId: draft.draftId,
+        version: nextVer,
+        fileSize: mediaRef.size,
+        storageProvider: 'zerodrive',
+        mediaRef,
+        ref: mediaRef,
+        streamUrlEndpoint,
+        maxUploadBytes: MAX_VIDEO_UPLOAD_BYTES,
+        draft,
+      });
+    }
+
+    // 1b. Direct-to-R2 remote upload registration (legacy env fallback)
     if (req.body?.objectKey || req.body?.remoteUrl || req.body?.storageProvider) {
       const storageProvider = String(req.body?.storageProvider || 'cloudflare_r2').slice(0, 32);
       const rawName = String(req.body?.filename || 'draft.mp4').trim().slice(0, 160);
@@ -1245,20 +1460,346 @@ app.get('/api/mcp/servers', (_req, res) => {
   res.json({ ok: true, servers: [] });
 });
 
-app.get('/api/zerodrive/status', async (_req, res) => {
-  const storage = await getStorageStatus();
-  res.json({
-    ok: true,
-    connected: storage.zerodriveConnected || storage.r2Configured,
-    configured: storage.r2Configured || storage.zerodriveCliAvailable,
-    r2Configured: storage.r2Configured,
-    vaultRoot: storage.r2Prefix || 'OutlierLab',
-    mode: storage.mode,
-  });
+// ───────────────────────── ZeroDrive Primary Storage & Small-Team SQL Routes ─────────────────────────
+
+app.post('/api/zerodrive/authorize', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const origin = resolveRequestOrigin(req);
+    const result = await createZeroDriveAuthorizeUrl({
+      workspaceId: wsId,
+      caller,
+      origin,
+      returnTo: req.body?.returnTo || '/#/settings',
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
 });
 
-app.get('/api/zerodrive/files', (_req, res) => {
-  res.json({ ok: true, files: [] });
+app.get('/api/zerodrive/callback', async (req, res) => {
+  const code = String(req.query.code || '').trim();
+  const state = String(req.query.state || '').trim();
+  const oauthErr = String(req.query.error || '').trim();
+  if (oauthErr) {
+    const desc = String(req.query.error_description || oauthErr).slice(0, 180);
+    return res.redirect(302, `/?zd_error=${encodeURIComponent(desc)}#/settings`);
+  }
+  try {
+    const result = await completeZeroDriveOAuthCallback({ code, state });
+    const returnHash = result.returnTo && result.returnTo.includes('#') ? result.returnTo.slice(result.returnTo.indexOf('#')) : '#/settings';
+    return res.redirect(
+      302,
+      `/?zd_connected=1&workspace=${encodeURIComponent(result.workspaceId)}${returnHash}`
+    );
+  } catch (err) {
+    const msg = String(err?.payload?.message || err?.message || 'ZeroDrive connection failed').slice(0, 180);
+    return res.redirect(302, `/?zd_error=${encodeURIComponent(msg)}#/settings`);
+  }
+});
+
+app.post('/api/zerodrive/disconnect', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const result = await disconnectZeroDriveWorkspace(wsId, caller);
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.get('/api/zerodrive/status', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const status = await adapter.getStatus();
+    res.set('Cache-Control', 'no-store');
+    res.json(status);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.get('/api/zerodrive/files', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const prefix = String(req.query.prefix || '').trim();
+    const kind = String(req.query.kind || 'all').trim().toLowerCase() === 'video' ? 'video' : 'all';
+    const sync = ['1', 'true', 'yes'].includes(String(req.query.sync || '').trim().toLowerCase());
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.listFiles(prefix, { kind, sync });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.delete('/api/zerodrive/files', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || req.body?.workspaceId || 'aisimple');
+    const filePath = String(req.query.path || req.body?.path || '').trim();
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.deleteFile(filePath);
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/upload/init', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.initUpload({
+      filename: req.body?.filename,
+      size: req.body?.size || req.body?.fileSize,
+      contentType: req.body?.contentType,
+      folder: req.body?.folder,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/upload/part-url', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.getUploadPartUrl({
+      uploadId: req.body?.uploadId,
+      path: req.body?.path,
+      partNumber: req.body?.partNumber,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/upload/complete', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.completeUpload({
+      uploadId: req.body?.uploadId,
+      path: req.body?.path,
+      parts: Array.isArray(req.body?.parts) ? req.body.parts : [],
+      size: req.body?.size || req.body?.fileSize || 0,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/upload/abort', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.abortUpload({
+      uploadId: req.body?.uploadId,
+      path: req.body?.path,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.get('/api/zerodrive/stream-url', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const filePath = String(req.query.path || '').trim();
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.getStreamUrl(filePath);
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/sync', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.syncChanges(req.body?.cursor !== undefined ? req.body.cursor : null);
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/sql', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.queryWorkspaceSql(req.body?.sql, req.body?.params || [], {
+      userId: caller?.userId || '',
+      recordAudit: req.body?.recordAudit !== false,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/webhook', async (req, res) => {
+  try {
+    const sig = String(req.headers['x-zerodrive-signature'] || '').trim();
+    const rawBody = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
+    const result = await handleZeroDriveWebhook({
+      rawBody,
+      signatureHeader: sig,
+      body: req.body || {},
+    });
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/import-video', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    await ensureWorkspaceMember(wsId, caller);
+
+    const rawPath = String(req.body?.path || '').trim();
+    if (!rawPath) {
+      return res.status(400).json({ ok: false, message: 'Provide a ZeroDrive video path.' });
+    }
+    const safePath = sanitizeZeroDrivePath(rawPath);
+    const rawName = String(req.body?.filename || req.body?.name || path.basename(safePath) || 'draft.mp4').trim().slice(0, 160);
+    const ext = path.extname(rawName).toLowerCase() || '.mp4';
+    if (!ALLOWED_VIDEO_EXTS.has(ext)) {
+      return res.status(400).json({ ok: false, message: `Unsupported video format "${ext}". Use .mp4, .mov, .m4v, .webm, or .mkv.` });
+    }
+    const mediaRef = normalizeMediaRef(
+      {
+        path: safePath,
+        item_id: req.body?.item_id || req.body?.itemId,
+        revision: req.body?.revision,
+        size: req.body?.size || req.body?.fileSize,
+      },
+      safePath
+    );
+    const title =
+      String(req.body?.title || '').trim().slice(0, 160) ||
+      path.basename(rawName, ext).replace(/[_-]+/g, ' ').trim().slice(0, 160) ||
+      'Untitled Draft';
+    const parentId = req.body?.parentDraftId ? safeDraftId(req.body.parentDraftId) : '';
+    const drafts = await loadDraftsIndex();
+    let draft = parentId ? drafts.find((d) => d.draftId === parentId) : null;
+    const nowIso = new Date().toISOString();
+    if (!draft) {
+      draft = {
+        draftId: safeDraftId(req.body?.draftId || `draft_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`),
+        workspaceId: wsId,
+        title,
+        latestVersion: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        versions: [],
+      };
+      drafts.unshift(draft);
+    }
+    const nextVer = (draft.versions?.length || 0) + 1;
+    const streamUrlEndpoint = `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}`;
+    draft.versions.push({
+      version: nextVer,
+      filename: rawName,
+      originalName: rawName,
+      fileSize: mediaRef.size,
+      storageProvider: 'zerodrive',
+      mediaRef,
+      objectKey: mediaRef.path,
+      videoUrl: streamUrlEndpoint,
+      createdAt: nowIso,
+      createdByUid: caller?.userId || '',
+    });
+    draft.latestVersion = nextVer;
+    draft.updatedAt = nowIso;
+    await saveDraftsIndex(drafts);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      draftId: draft.draftId,
+      version: nextVer,
+      fileSize: mediaRef.size,
+      storageProvider: 'zerodrive',
+      mediaRef,
+      ref: mediaRef,
+      streamUrlEndpoint,
+      draft,
+    });
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.get('/api/zerodrive/members', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const membership = await ensureWorkspaceMember(wsId, caller);
+    res.set('Cache-Control', 'no-store');
+    res.json(membership);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/members', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const result = await addWorkspaceMember(wsId, caller, {
+      email: req.body?.email,
+      uid: req.body?.uid,
+      role: req.body?.role,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.delete('/api/zerodrive/members/:target', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const result = await removeWorkspaceMember(wsId, caller, decodeURIComponent(req.params.target || ''));
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
 });
 
 app.get('/api/composio/status', (_req, res) => {

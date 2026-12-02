@@ -914,13 +914,20 @@
             <textarea id="vs-url-transcript" rows="4" placeholder="Paste spoken transcript if the video has no captions..."></textarea>
           </label>
           <div id="vs-url-status" class="vs-muted-sm"></div>
-          <div class="vs-modal-actions">
-            <button type="button" class="vs-btn vs-btn-ghost" data-vs-cancel>Cancel</button>
-            <button type="submit" class="vs-btn vs-btn-primary" id="vs-url-submit">Analyze &amp; Add Video</button>
+          <div class="vs-modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-url-pick-zd">📂 Pick from ZeroDrive (_APPS/OutlierLab)</button>
+            <div class="vs-row-gap-xs">
+              <button type="button" class="vs-btn vs-btn-ghost" data-vs-cancel>Cancel</button>
+              <button type="submit" class="vs-btn vs-btn-primary" id="vs-url-submit">Analyze &amp; Add Video</button>
+            </div>
           </div>
         </form>`,
       onMount: (modal) => {
         modal.querySelector("[data-vs-cancel]")?.addEventListener("click", closeModal);
+        modal.querySelector("#vs-url-pick-zd")?.addEventListener("click", () => {
+          closeModal();
+          openZeroDriveImportPicker(ws);
+        });
         modal.querySelector("#vs-add-url-form")?.addEventListener("submit", async (e) => {
           e.preventDefault();
           const url = modal.querySelector("#vs-url-input").value.trim();
@@ -1759,6 +1766,42 @@
       </div>`;
   }
 
+  function openZeroDriveImportPicker(wsObj) {
+    const ws = wsObj || activeWorkspace();
+    if (!window.OL_ZERODRIVE_PICKER || typeof window.OL_ZERODRIVE_PICKER.open !== "function") {
+      toast("ZeroDrive Picker is loading — refresh or open Settings → AI Engine & Bridge", "info");
+      return;
+    }
+    const rootLabel = (window.OL_ZERODRIVE_CONNECT && window.OL_ZERODRIVE_CONNECT.getDefaultRootFolder && window.OL_ZERODRIVE_CONNECT.getDefaultRootFolder()) || "_APPS/OutlierLab";
+    window.OL_ZERODRIVE_PICKER.open({
+      workspaceId: ws.id,
+      kind: "video",
+      title: `Pick Video from ZeroDrive (${rootLabel})`,
+      subtitle: `Browse videos dropped into ${rootLabel} via Finder, Explorer, or ZeroDrive web and import directly with zero re-upload.`,
+      actionLabel: "Import & Open in Reel Analyzer",
+      onSelect: async (ref, item) => {
+        try {
+          const title = (item && item.name ? item.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ") : "ZeroDrive Video");
+          const res = await apiPost("/api/zerodrive/import-video", {
+            ...ref,
+            workspaceId: ws.id,
+            title,
+          });
+          if (res && res.draftId) {
+            analyzerState.loadedOnce = false;
+            analyzerState.selectedDraftId = res.draftId;
+            analyzerState.mode = "report";
+          }
+          toast(`Imported "${title}" from ZeroDrive (zero re-upload)`, "success");
+          OL.navigate("analyzer");
+        } catch (err) {
+          if (window.OL_ZERODRIVE_UPGRADE_MODAL && window.OL_ZERODRIVE_UPGRADE_MODAL.maybeHandleError(err)) return;
+          toast(readableText(err, "Could not import ZeroDrive video"), "error");
+        }
+      },
+    });
+  }
+
   OL.openVideoBreakdown = openVideoBreakdown;
   OL.openAddVideoModal = openAddVideoUrlModal;
 
@@ -2041,6 +2084,7 @@
               </div>
             </div>
             <div class="vs-head-controls">
+              <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-import-zd">📂 Pick from ZeroDrive</button>
               <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-add-url">+ Add Video URL</button>
               <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-channels">Discover Channels</button>
             </div>
@@ -2111,6 +2155,7 @@
         gs.mode = b.getAttribute("data-vid-mode");
         renderVideos(container);
       }));
+      container.querySelector("#vs-vid-import-zd")?.addEventListener("click", () => openZeroDriveImportPicker(activeWorkspace()));
       container.querySelector("#vs-vid-add-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderVideos(container)));
       container.querySelector("#vs-vid-channels")?.addEventListener("click", () => navigate("channels"));
       container.querySelectorAll("[data-gs-plat]").forEach((b) => b.addEventListener("click", () => {
@@ -2191,6 +2236,7 @@
             <span class="vs-pill vs-pill-neutral" id="vs-vid-count">Showing ${filtered.length} of ${allRows.length} videos</span>
           </div>
           <div class="vs-head-controls">
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-import-zd" title="Pick a video dropped into ZeroDrive (_APPS/OutlierLab) without re-uploading">📂 Pick from ZeroDrive</button>
             <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-vid-add-url">+ Add Video URL</button>
             <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-capture-thumbs" title="Download any missing local video thumbnails">↻ Capture Previews</button>
             <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-vid-channels">Manage Channels</button>
@@ -2308,6 +2354,7 @@
       globalSearchState.mode = b.getAttribute("data-vid-mode");
       renderVideos(container);
     }));
+    container.querySelector("#vs-vid-import-zd")?.addEventListener("click", () => openZeroDriveImportPicker(activeWorkspace()));
     container.querySelector("#vs-vid-add-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderVideos(container)));
     container.querySelector("#vs-vid-capture-thumbs")?.addEventListener("click", async (e) => {
       const b = e.currentTarget;
@@ -5695,12 +5742,23 @@
     analyzerState.loadedOnce = true;
     renderAnalyzer(container, true);
     try {
-      const [res, storageRes] = await Promise.all([
+      const [res, storageRes, zdStatusRes, zdFilesRes] = await Promise.all([
         apiGet(`/api/analyzer/drafts?workspace=${encodeURIComponent(ws.id)}`).catch(() => null),
-        apiGet("/api/storage/status").catch(() => null),
+        apiGet(`/api/storage/status?workspace=${encodeURIComponent(ws.id)}`).catch(() => null),
+        apiGet(`/api/zerodrive/status?workspace=${encodeURIComponent(ws.id)}`).catch(() => null),
+        apiGet(`/api/zerodrive/files?workspace=${encodeURIComponent(ws.id)}&kind=video`).catch(() => null),
       ]);
       if (storageRes && typeof storageRes === "object") {
         analyzerState.storageStatus = storageRes;
+      }
+      if (zdStatusRes && typeof zdStatusRes === "object") {
+        analyzerState.zdStatus = zdStatusRes;
+      }
+      if (zdFilesRes && Array.isArray(zdFilesRes.items)) {
+        analyzerState.zdVideos = zdFilesRes.items;
+        if (zdFilesRes.rootFolder) analyzerState.zdRootFolder = zdFilesRes.rootFolder;
+      } else {
+        analyzerState.zdVideos = analyzerState.zdVideos || [];
       }
       const list = Array.isArray(res?.drafts) ? res.drafts : [];
       analyzerState.drafts = list;
@@ -6052,18 +6110,24 @@
     };
 
     const storageSt = analyzerState.storageStatus || (OL.aiStatus && OL.aiStatus.storage) || null;
+    const zdSt = analyzerState.zdStatus || null;
+    const zdRootFolder = analyzerState.zdRootFolder || (zdSt && zdSt.rootFolder) || "_APPS/OutlierLab";
+    const zdVideos = Array.isArray(analyzerState.zdVideos) ? analyzerState.zdVideos : [];
+    const isZeroDriveOAuth = Boolean((zdSt && zdSt.connected && zdSt.mode === "zerodrive_oauth") || (storageSt && storageSt.mode === "zerodrive_oauth"));
     const isR2Direct = Boolean(storageSt && storageSt.mode === "r2_presign" && storageSt.r2Configured);
     const isLiveStudio = Boolean(OL.aiStatus && (OL.aiStatus.online || OL.aiStatus.live));
-    const isStaticCloudHost = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "") && !isLiveStudio && !isR2Direct;
+    const isStaticCloudHost = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "") && !isLiveStudio && !isR2Direct && !isZeroDriveOAuth;
     const fbState = window.OL_FIREBASE && typeof window.OL_FIREBASE.getState === "function" ? window.OL_FIREBASE.getState() : null;
-    const storagePillText = isR2Direct
-      ? `Cloudflare R2 Direct · up to 2 GB${storageSt.r2Bucket ? ` (${storageSt.r2Bucket})` : ""}`
+    const storagePillText = isZeroDriveOAuth
+      ? `ZeroDrive Primary (${zdRootFolder}) · $0 Egress · up to 2 GB`
       : storageSt && storageSt.zerodriveConnected
-        ? "ZeroDrive R2 Vault + 2 MB Chunked · up to 2 GB"
-        : storageSt && storageSt.isServerless
-          ? "Serverless Host · Configure Cloudflare R2 for >4 MB videos"
-          : "Local 2 MB Chunked Streaming · up to 2 GB";
-    const storagePillCls = isR2Direct || (storageSt && storageSt.zerodriveConnected)
+        ? `ZeroDrive CLI (${zdRootFolder}) + 2 MB Chunked · up to 2 GB`
+        : isR2Direct
+          ? `Cloudflare R2 Direct · up to 2 GB${storageSt.r2Bucket ? ` (${storageSt.r2Bucket})` : ""}`
+          : storageSt && storageSt.isServerless
+            ? `Serverless Host · Connect ZeroDrive (${zdRootFolder}) for >4 MB videos`
+            : "Local 2 MB Chunked Streaming · up to 2 GB";
+    const storagePillCls = isZeroDriveOAuth || isR2Direct || (storageSt && storageSt.zerodriveConnected)
       ? "vs-pill-green"
       : storageSt && storageSt.isServerless
         ? "vs-pill-amber"
@@ -6074,14 +6138,15 @@
         ? "Firebase Sync Ready"
         : "Local Metadata";
     const fbSyncCls = fbState && fbState.user ? "vs-pill-green" : "vs-pill-neutral";
+    const selectedZdRef = analyzerState.selectedZeroDriveRef || null;
 
     const renderUploadCard = () => `
       <section class="vs-card-box vs-stack-md">
         ${isStaticCloudHost ? `
           <div class="vs-card-box vs-tint-butter vs-row-between vs-wrap">
             <div>
-              <strong>Local Studio or Cloudflare R2 required for large video uploads</strong>
-              <div class="vs-muted-sm vs-mt-4">You're viewing the cloud snapshot. Open your local Studio server or configure Cloudflare R2 direct uploads in Settings to analyze videos up to 2 GB.</div>
+              <strong>Connect ZeroDrive (${esc(zdRootFolder)}) or Local Studio for large video uploads</strong>
+              <div class="vs-muted-sm vs-mt-4">Connect your ZeroDrive workspace in Settings for $0-egress multipart uploads (zero 100 MB limit) and instant picking of videos dropped into <code>${esc(zdRootFolder)}</code>.</div>
             </div>
             <a href="http://127.0.0.1:4747/#/analyzer" class="vs-btn vs-btn-primary vs-btn-sm">Open Local Studio (:4747) →</a>
           </div>
@@ -6097,7 +6162,7 @@
           <div>
             <div class="vs-eyebrow">${parentDraft ? `Compare New Version · ${esc(parentDraft.title || "Draft")}` : "Pre-Post Draft Audit"}</div>
             <h2 class="vs-h2 vs-mt-4">${parentDraft ? `Upload Draft v${(parentDraft.versions?.length || 1) + 1} to Compare` : "Audit an Unposted Cut Before Publishing"}</h2>
-            <p class="vs-muted-sm vs-mt-4">Drop any <code>.mp4</code>, <code>.mov</code>, <code>.m4v</code>, or <code>.webm</code> draft (up to 2 GB · automatic 2 MB chunked upload) for second-by-second keyframe scoring, audio dip detection, and fix-before-posting priorities.</p>
+            <p class="vs-muted-sm vs-mt-4">Drop any <code>.mp4</code>, <code>.mov</code>, <code>.m4v</code>, or <code>.webm</code> draft (up to 2 GB · ZeroDrive direct multipart or 2 MB chunked upload), or pick a video already dropped into <code>${esc(zdRootFolder)}</code> with zero re-upload.</p>
           </div>
           ${parentDraft ? `<button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-az-cancel-v2">← Back to v${parentDraft.versions?.length || 1} Report</button>` : ""}
         </div>
@@ -6119,6 +6184,49 @@
                 <span class="vs-muted-sm">or click to browse from your computer (up to 2 GB)</span>
               </div>
             `}
+          </div>
+
+          <div class="vs-az-or-divider"><span>OR pick a video dropped directly into ZeroDrive (${esc(zdRootFolder)}) — zero re-upload</span></div>
+
+          <div class="vs-subcard vs-stack-sm" id="vs-az-zd-picker-card">
+            <div class="vs-row-between vs-wrap" style="gap:8px;">
+              <div>
+                <strong style="font-size:13.5px;">Pick a Video from ZeroDrive (<code>${esc(zdRootFolder)}</code>)</strong>
+                <div class="vs-muted-xs">Drop videos via Finder, Explorer, or ZeroDrive web and select them directly here without re-uploading.</div>
+              </div>
+              <div class="vs-row-gap-xs vs-wrap">
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" id="vs-az-zd-sync" ${analyzerState.zdSyncing ? "disabled" : ""}>${analyzerState.zdSyncing ? "Syncing…" : "↻ Sync Drive"}</button>
+                <button type="button" class="vs-btn vs-btn-primary vs-btn-xs" id="vs-az-zd-browse">Browse ZeroDrive Drive…</button>
+              </div>
+            </div>
+
+            <select id="vs-az-zd-select" class="vs-select" aria-label="Pick a video from ZeroDrive">
+              <option value="">— ${zdVideos.length ? `Choose from ${zdVideos.length} video${zdVideos.length === 1 ? "" : "s"} in ${zdRootFolder}` : `No videos detected yet in ${zdRootFolder} (click ↻ Sync Drive or Browse)`} —</option>
+              ${zdVideos.map((v) => `
+                <option value="${esc(v.path)}" ${selectedZdRef && selectedZdRef.path === v.path ? "selected" : ""}>
+                  🎬 ${esc(v.name || v.path)} · ${esc(formatBytes(v.size || 0))} (${esc(v.path)})
+                </option>
+              `).join("")}
+            </select>
+
+            ${selectedZdRef ? `
+              <div class="vs-card-box vs-stack-xs" id="vs-az-zd-selected">
+                <div class="vs-row-between vs-wrap">
+                  <div class="vs-row-gap-xs vs-wrap">
+                    <span class="vs-pill vs-pill-green">✓ ZeroDrive Reference Ready (Zero Re-Upload)</span>
+                    <strong>${esc(selectedZdRef.name || selectedZdRef.path)}</strong>
+                    <span class="vs-muted-xs">${esc(formatBytes(selectedZdRef.size || 0))}</span>
+                  </div>
+                  <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" id="vs-az-clear-zd">Remove</button>
+                </div>
+                <div class="vs-muted-xs mono" style="word-break:break-all;">${esc(selectedZdRef.path)}</div>
+                ${analyzerState.zdPreviewUrl ? `
+                  <div class="vs-az-video-wrap vs-mt-6" id="vs-az-zd-preview">
+                    <video controls playsinline preload="metadata" src="${esc(analyzerState.zdPreviewUrl)}"></video>
+                  </div>
+                ` : ""}
+              </div>
+            ` : ""}
           </div>
 
           <div class="vs-az-or-divider"><span>OR audit an already-captured local clip from ${esc(ws.name)}</span></div>
@@ -6262,6 +6370,8 @@
       }
       analyzerState.selectedFile = file;
       analyzerState.selectedClipCode = "";
+      analyzerState.selectedZeroDriveRef = null;
+      analyzerState.zdPreviewUrl = "";
       if (!analyzerState.title.trim()) {
         analyzerState.title = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ");
       }
@@ -6303,10 +6413,94 @@
       renderAnalyzer(container, true);
     });
 
+    const applyZeroDriveSelection = async (ref, item, existingPreviewUrl) => {
+      analyzerState.selectedZeroDriveRef = {
+        storage: "zerodrive",
+        path: ref.path,
+        item_id: ref.item_id || "",
+        revision: ref.revision || "",
+        size: Number(ref.size || 0),
+        name: (item && item.name) || ref.name || String(ref.path || "").split("/").pop(),
+      };
+      analyzerState.selectedFile = null;
+      analyzerState.selectedClipCode = "";
+      analyzerState.zdPreviewUrl = existingPreviewUrl || "";
+      if (!analyzerState.title.trim()) {
+        analyzerState.title = (analyzerState.selectedZeroDriveRef.name || "ZeroDrive Draft").replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ");
+      }
+      analyzerState.errorText = "";
+      renderAnalyzer(container, true);
+      if (!analyzerState.zdPreviewUrl && ref.path) {
+        try {
+          const stRes = await apiGet(`/api/zerodrive/stream-url?workspace=${encodeURIComponent(ws.id)}&path=${encodeURIComponent(ref.path)}`);
+          if (stRes && stRes.ok && stRes.url && analyzerState.selectedZeroDriveRef && analyzerState.selectedZeroDriveRef.path === ref.path) {
+            analyzerState.zdPreviewUrl = stRes.url;
+            renderAnalyzer(container, true);
+          }
+        } catch (_) {}
+      }
+    };
+
+    container.querySelector("#vs-az-zd-sync")?.addEventListener("click", async () => {
+      analyzerState.zdSyncing = true;
+      renderAnalyzer(container, true);
+      try {
+        const res = await apiGet(`/api/zerodrive/files?workspace=${encodeURIComponent(ws.id)}&kind=video&sync=1`);
+        if (res && Array.isArray(res.items)) {
+          analyzerState.zdVideos = res.items;
+          if (res.rootFolder) analyzerState.zdRootFolder = res.rootFolder;
+          toast(`Synced ZeroDrive (${res.items.length} video${res.items.length === 1 ? "" : "s"} in ${res.rootFolder || zdRootFolder})`, "success");
+        }
+      } catch (err) {
+        if (!(window.OL_ZERODRIVE_UPGRADE_MODAL && window.OL_ZERODRIVE_UPGRADE_MODAL.maybeHandleError(err))) {
+          toast(readableText(err, "ZeroDrive sync failed"), "error");
+        }
+      } finally {
+        analyzerState.zdSyncing = false;
+        renderAnalyzer(container, true);
+      }
+    });
+
+    container.querySelector("#vs-az-zd-browse")?.addEventListener("click", () => {
+      if (!window.OL_ZERODRIVE_PICKER || typeof window.OL_ZERODRIVE_PICKER.open !== "function") {
+        toast("ZeroDrive Picker is loading — refresh and retry", "info");
+        return;
+      }
+      window.OL_ZERODRIVE_PICKER.open({
+        workspaceId: ws.id,
+        kind: "video",
+        title: `Pick Video from ZeroDrive (${zdRootFolder})`,
+        actionLabel: "Use in Reel Analyzer (Zero Re-Upload)",
+        onSelect: (ref, item, prevUrl) => {
+          applyZeroDriveSelection(ref, item, prevUrl);
+        },
+      });
+    });
+
+    container.querySelector("#vs-az-zd-select")?.addEventListener("change", (e) => {
+      const path = e.target.value;
+      if (!path) {
+        analyzerState.selectedZeroDriveRef = null;
+        analyzerState.zdPreviewUrl = "";
+        renderAnalyzer(container, true);
+        return;
+      }
+      const found = zdVideos.find((v) => v.path === path);
+      if (found) applyZeroDriveSelection(found, found, "");
+    });
+
+    container.querySelector("#vs-az-clear-zd")?.addEventListener("click", () => {
+      analyzerState.selectedZeroDriveRef = null;
+      analyzerState.zdPreviewUrl = "";
+      renderAnalyzer(container, true);
+    });
+
     container.querySelector("#vs-az-clip-select")?.addEventListener("change", (e) => {
       analyzerState.selectedClipCode = e.target.value;
       if (e.target.value) {
         analyzerState.selectedFile = null;
+        analyzerState.selectedZeroDriveRef = null;
+        analyzerState.zdPreviewUrl = "";
         const cl = clips.find((c) => c.shortCode === e.target.value);
         if (cl && !analyzerState.title.trim()) {
           analyzerState.title = (cl.hook || cl.caption || cl.shortCode).slice(0, 70);
@@ -6343,6 +6537,8 @@
         analyzerState.parentDraftId = "";
         analyzerState.selectedFile = null;
         analyzerState.selectedClipCode = "";
+        analyzerState.selectedZeroDriveRef = null;
+        analyzerState.zdPreviewUrl = "";
         analyzerState.mode = "report";
       } catch (err) {
         analyzerState.errorText = readableText(err, "Draft analysis failed — confirm local server is running");
@@ -6361,23 +6557,74 @@
       analyzerState.title = title;
       analyzerState.scriptHint = scriptHint;
 
-      if (!analyzerState.selectedFile && !analyzerState.selectedClipCode) {
-        analyzerState.errorText = "Select an unposted .mp4/.mov/.webm draft file or pick a captured workspace clip first.";
+      if (!analyzerState.selectedFile && !analyzerState.selectedClipCode && !analyzerState.selectedZeroDriveRef) {
+        analyzerState.errorText = "Select an unposted .mp4/.mov/.webm draft file, pick a video from ZeroDrive, or pick a captured workspace clip first.";
         renderAnalyzer(container, true);
         return;
       }
 
       analyzerState.running = true;
-      analyzerState.progressText = "Uploading draft cut…";
+      analyzerState.progressText = analyzerState.selectedZeroDriveRef
+        ? "Attaching ZeroDrive video reference (zero re-upload)…"
+        : "Uploading draft cut…";
       analyzerState.errorText = "";
       renderAnalyzer(container, true);
 
       try {
         let upRes;
-        if (analyzerState.selectedFile) {
+        if (analyzerState.selectedZeroDriveRef) {
+          const zdRef = analyzerState.selectedZeroDriveRef;
+          upRes = await apiPost("/api/analyzer/upload", {
+            storage: "zerodrive",
+            path: zdRef.path,
+            item_id: zdRef.item_id || "",
+            revision: zdRef.revision || "",
+            size: Number(zdRef.size || 0),
+            workspaceId: ws.id,
+            title,
+            parentDraftId: analyzerState.parentDraftId || undefined,
+          });
+          if (!upRes || (!upRes.ok && !upRes.draftId)) {
+            throw new Error(extractHttpErr(upRes || {}, 400, "/api/analyzer/upload"));
+          }
+        } else if (analyzerState.selectedFile) {
           const file = analyzerState.selectedFile;
-          let usedR2Direct = false;
-          if (isR2Direct) {
+          let usedDirectCloud = false;
+          if (isZeroDriveOAuth && window.OL_ZERODRIVE_PICKER && typeof window.OL_ZERODRIVE_PICKER.uploadFile === "function") {
+            const ref = await window.OL_ZERODRIVE_PICKER.uploadFile(file, {
+              workspaceId: ws.id,
+              onProgress: (pct, loaded, total) => {
+                const progMsg = `Uploading to ZeroDrive (${zdRootFolder})… ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})`;
+                analyzerState.progressText = progMsg;
+                const progEl = container.querySelector("#vs-az-progress-msg");
+                if (progEl) progEl.textContent = `⏳ ${progMsg}`;
+              },
+            });
+            usedDirectCloud = true;
+            upRes = await apiPost("/api/analyzer/upload", {
+              storage: "zerodrive",
+              path: ref.path,
+              item_id: ref.item_id || "",
+              revision: ref.revision || "",
+              size: Number(ref.size || file.size),
+              workspaceId: ws.id,
+              title,
+              parentDraftId: analyzerState.parentDraftId || undefined,
+            });
+            if (!upRes || (!upRes.ok && !upRes.draftId)) {
+              throw new Error(extractHttpErr(upRes || {}, 400, "/api/analyzer/upload"));
+            }
+            if (window.OL_FIREBASE && window.OL_FIREBASE.getState && window.OL_FIREBASE.getState().user) {
+              window.OL_FIREBASE.saveAssetToCloud(ws.id, {
+                title,
+                assetType: "upload_ref",
+                storageProvider: "zerodrive",
+                externalUrl: ref.path || "",
+                content: `Reel Analyzer ZeroDrive draft (${formatBytes(file.size)})`,
+              }).catch(() => {});
+            }
+          }
+          if (!usedDirectCloud && isR2Direct) {
             const presignRes = await apiPost("/api/storage/presign", {
               filename: file.name || "draft.mp4",
               contentType: file.type || "video/mp4",
@@ -6386,7 +6633,7 @@
               title,
             }).catch(() => null);
             if (presignRes && presignRes.ok && presignRes.uploadUrl) {
-              usedR2Direct = true;
+              usedDirectCloud = true;
               await new Promise((resolve, reject) => {
                 const xhr = new XMLHttpRequest();
                 xhr.open(presignRes.method || "PUT", presignRes.uploadUrl, true);
@@ -6436,7 +6683,7 @@
               }
             }
           }
-          if (!usedR2Direct) {
+          if (!usedDirectCloud) {
             const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_BYTES));
             const uploadId = `up_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
             for (let idx = 0; idx < totalChunks; idx += 1) {
@@ -6489,8 +6736,12 @@
       } catch (err) {
         analyzerState.running = false;
         analyzerState.progressText = "";
-        analyzerState.errorText = readableText(err, "Draft upload failed");
-        toast(analyzerState.errorText, "error");
+        if (window.OL_ZERODRIVE_UPGRADE_MODAL && window.OL_ZERODRIVE_UPGRADE_MODAL.maybeHandleError(err)) {
+          analyzerState.errorText = readableText(err, "ZeroDrive storage requires attention");
+        } else {
+          analyzerState.errorText = readableText(err, "Draft upload failed");
+          toast(analyzerState.errorText, "error");
+        }
         renderAnalyzer(container, true);
       }
     });

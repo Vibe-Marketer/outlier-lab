@@ -89,6 +89,25 @@ export function createAuthGate({ getClient, proceed, env = process.env, now = Da
         return proceed({ headers: privateHeaders });
       }
     }
+    // Narrow ZeroDrive OAuth callback (single-use server PKCE state) & signed webhook routes.
+    // All other /api/zerodrive/* routes (/authorize, /status, /files, /upload/*, /sql, etc.) stay behind Clerk.
+    if (request.method === 'GET' && url.pathname === '/api/zerodrive/callback') {
+      const code = (url.searchParams.get('code') || '').trim();
+      const state = (url.searchParams.get('state') || '').trim();
+      if (code && state) {
+        return proceed({ headers: privateHeaders });
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/api/zerodrive/webhook') {
+      const sig = (request.headers.get('x-zerodrive-signature') || '').trim();
+      if (!sig) {
+        return new Response(JSON.stringify({ ok: false, code: 'missing_signature', message: 'Missing X-ZeroDrive-Signature header.' }), {
+          status: 401,
+          headers: { ...privateHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      }
+      return proceed({ headers: privateHeaders });
+    }
     try {
       const client = getClient();
       const state = await client.authenticateRequest(request, {

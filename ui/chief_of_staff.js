@@ -4808,15 +4808,33 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           </div>
         `;
       } else if (state.tab === 'zerodrive') {
+        const zdRootDisplay = zd.rootFolder || zd.vaultRoot || '_APPS/OutlierLab';
         bodyHtml = `
+          <div class="cos-card cos-card--hero" style="margin-bottom:18px;flex-wrap:wrap;gap:14px;">
+            <div style="flex:1;min-width:240px;">
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;">
+                <span class="cos-pill cos-pill--dark">ZeroDrive Primary Storage</span>
+                <span class="cos-pill ${zd.connected ? 'cos-pill--ok' : 'cos-pill--warn'}">${zd.connected ? 'Connected' : 'Local / Ready to Connect'}</span>
+                <span class="cos-pill cos-mono">${esc(zdRootDisplay)}</span>
+              </div>
+              <h3 style="font-family:'Sora',sans-serif;font-size:17px;margin:0 0 4px;">ZeroDrive App Folder (${esc(zdRootDisplay)}) &amp; Video Picker</h3>
+              <p style="font-size:13px;color:var(--muted,#686469);margin:0;">Connect via OAuth 2.0 + PKCE for $0-egress team video storage (up to 20 teammates) and pick videos dropped directly into <code>${esc(zdRootDisplay)}</code> via Finder or ZeroDrive web without re-uploading.</p>
+            </div>
+            <div class="cos-actions">
+              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="zd-oauth-connect">Connect ZeroDrive (${esc(zdRootDisplay)})</button>
+              <button type="button" class="cos-btn cos-btn--sm" id="zd-browse-picker">Browse / Pick Videos</button>
+              <button type="button" class="cos-btn cos-btn--sm" id="zd-drive-sync">↻ Sync Drive</button>
+            </div>
+          </div>
+
           <div class="cos-grid-2" style="margin-bottom:18px;">
             <div class="cos-card">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
                 <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">ZeroDrive Connection</h3>
                 <span class="cos-pill ${zd.connected ? 'cos-pill--ok' : 'cos-pill--warn'}">${zd.connected ? 'Connected' : 'Local Mirror'}</span>
               </div>
-              <p style="font-size:13px;color:#686469;margin:0 0 12px;">${esc(zd.message || '')}</p>
-              <div class="cos-field"><label>Vault Root Folder</label><input id="zd-root" class="cos-input" value="${esc(zd.vaultRoot || 'OutlierLab')}" /></div>
+              <p style="font-size:13px;color:var(--muted,#686469);margin:0 0 12px;">${esc(zd.message || '')}</p>
+              <div class="cos-field"><label>Vault Root Folder</label><input id="zd-root" class="cos-input" value="${esc(zdRootDisplay)}" placeholder="_APPS/OutlierLab" /></div>
               <div class="cos-field"><label>Hosted API URL (optional)</label><input id="zd-url" class="cos-input" value="${esc(zd.apiUrl || '')}" placeholder="https://…" /></div>
               <div class="cos-field"><label>Hosted API Key (optional, saved to .env)</label><input id="zd-key" type="password" class="cos-input" placeholder="Leave blank to keep existing" /></div>
               <div class="cos-actions">
@@ -5176,12 +5194,73 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       }
 
       // ZeroDrive handlers
+      const zdOauthBtn = container.querySelector('#zd-oauth-connect');
+      if (zdOauthBtn) {
+        zdOauthBtn.addEventListener('click', async () => {
+          try {
+            if (window.OL_ZERODRIVE_CONNECT && typeof window.OL_ZERODRIVE_CONNECT.authorize === 'function') {
+              await window.OL_ZERODRIVE_CONNECT.authorize(nb.ws.id);
+            } else {
+              const res = await safeApi('/api/zerodrive/authorize', { workspaceId: nb.ws.id, returnTo: '/#/settings' });
+              if (res && res.authorizeUrl) window.location.assign(res.authorizeUrl);
+            }
+          } catch (err) {
+            OL.toast(`ZeroDrive connect error: ${err.message}`, 'error');
+          }
+        });
+      }
+      const zdBrowsePickerBtn = container.querySelector('#zd-browse-picker');
+      if (zdBrowsePickerBtn) {
+        zdBrowsePickerBtn.addEventListener('click', () => {
+          if (window.OL_ZERODRIVE_PICKER && typeof window.OL_ZERODRIVE_PICKER.open === 'function') {
+            window.OL_ZERODRIVE_PICKER.open({
+              workspaceId: nb.ws.id,
+              kind: 'video',
+              title: `Import Video from ZeroDrive (${state.zdStatus?.rootFolder || '_APPS/OutlierLab'})`,
+              actionLabel: 'Import to Reel Analyzer',
+              onSelect: async (ref, item) => {
+                try {
+                  const title = (item && item.name ? item.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ') : 'ZeroDrive Video');
+                  await safeApi('/api/zerodrive/import-video', { ...ref, workspaceId: nb.ws.id, title });
+                  OL.toast(`Imported "${title}" from ZeroDrive (zero re-upload)`, 'success');
+                  OL.navigate('analyzer');
+                } catch (err) {
+                  OL.toast(`Import failed: ${err.message}`, 'error');
+                }
+              },
+            });
+          } else {
+            OL.toast('ZeroDrive Picker is loading — refresh and try again', 'info');
+          }
+        });
+      }
+      const zdDriveSyncBtn = container.querySelector('#zd-drive-sync');
+      if (zdDriveSyncBtn) {
+        zdDriveSyncBtn.addEventListener('click', async () => {
+          zdDriveSyncBtn.disabled = true;
+          zdDriveSyncBtn.textContent = 'Syncing…';
+          try {
+            if (window.OL_ZERODRIVE_CONNECT && typeof window.OL_ZERODRIVE_CONNECT.sync === 'function') {
+              await window.OL_ZERODRIVE_CONNECT.sync(nb.ws.id);
+            } else {
+              await safeApi('/api/zerodrive/sync', { workspaceId: nb.ws.id });
+            }
+            OL.toast('ZeroDrive changes synced', 'success');
+            await loadZdFiles();
+            state.zdStatus = await safeApi(`/api/zerodrive/status?workspace=${encodeURIComponent(nb.ws.id)}`).catch(() => state.zdStatus);
+          } catch (err) {
+            OL.toast(`Sync failed: ${err.message}`, 'error');
+          } finally {
+            draw();
+          }
+        });
+      }
       const zdConnBtn = container.querySelector('#zd-connect');
       if (zdConnBtn) {
         zdConnBtn.addEventListener('click', async () => {
           try {
             state.zdStatus = await safeApi('/api/zerodrive/connect', {
-              vaultRoot: container.querySelector('#zd-root').value.trim() || 'OutlierLab',
+              vaultRoot: container.querySelector('#zd-root').value.trim() || '_APPS/OutlierLab',
               apiUrl: container.querySelector('#zd-url').value.trim(),
               apiKey: container.querySelector('#zd-key').value.trim(),
             });

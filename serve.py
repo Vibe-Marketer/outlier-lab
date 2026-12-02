@@ -1237,12 +1237,120 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/zerodrive/status":
-            self._json(200, zerodrive_bridge.status())
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            zd_st = zerodrive_bridge.status()
+            oauth_cfg = bool(_env_get("ZERODRIVE_CLIENT_ID"))
+            conns_file = ROOT / ".cache" / "zerodrive-connections.json"
+            conn = None
+            if conns_file.exists():
+                try:
+                    conn = (json.loads(conns_file.read_text(encoding="utf-8")) or {}).get(ws_id)
+                except Exception:
+                    conn = None
+            oauth_connected = bool(isinstance(conn, dict) and (conn.get("encryptedTokens") or {}).get("accessToken") and conn.get("status") != "disconnected")
+            mode = "zerodrive_oauth" if oauth_connected else ("zerodrive_cli" if zd_st.get("connected") else "disconnected")
+            self._json(200, {
+                "ok": True,
+                **zd_st,
+                "workspaceId": ws_id,
+                "connected": bool(oauth_connected or zd_st.get("connected")),
+                "mode": mode,
+                "status": (conn.get("status") or "connected") if oauth_connected else ("connected" if zd_st.get("connected") else "disconnected"),
+                "rootFolder": (conn.get("rootFolder") if isinstance(conn, dict) and conn.get("rootFolder") else "_APPS/OutlierLab"),
+                "aiAccessEnabled": bool(conn.get("aiAccessEnabled", True)) if isinstance(conn, dict) else True,
+                "changesCursor": (conn.get("changesCursor") or "") if isinstance(conn, dict) else "",
+                "accountEmail": (conn.get("accountEmail") or "") if isinstance(conn, dict) else "",
+                "connectedByUid": (conn.get("connectedByUid") or "") if isinstance(conn, dict) else "",
+                "connectedAt": (conn.get("connectedAt") or "") if isinstance(conn, dict) else "",
+                "oauthConfigured": oauth_cfg,
+                "memberCount": 1,
+                "maxMembers": 20,
+                "billingUrl": "https://app.zerodrive.dev/#billing",
+            })
             return
 
         if path == "/api/zerodrive/files":
-            ws_id = (query.get("workspace", [""])[0] or "").strip()
-            self._json(200, zerodrive_bridge.list_files(ws_id))
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            kind = ((query.get("kind") or ["all"])[0] or "all").strip().lower()
+            raw_list = zerodrive_bridge.list_files(ws_id)
+            video_exts = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+            items = []
+            for f in (raw_list.get("files") or []):
+                rel = str(f.get("vaultPath") or f.get("path") or f.get("name") or "").strip()
+                name = str(f.get("name") or Path(rel).name)
+                ext = Path(name).suffix.lower()
+                is_vid = ext in video_exts
+                if kind == "video" and not is_vid:
+                    continue
+                items.append({
+                    "storage": "zerodrive",
+                    "path": rel if rel.startswith("_APPS/OutlierLab") else f"_APPS/OutlierLab/{rel.lstrip('/')}",
+                    "name": name,
+                    "item_id": f"zd_{hashlib.sha1(rel.encode('utf-8')).hexdigest()[:12]}",
+                    "revision": "1",
+                    "size": int(f.get("size") or 0),
+                    "mimeType": "video/mp4" if is_vid else "application/octet-stream",
+                    "modifiedAt": str(f.get("updatedAt") or ""),
+                    "isVideo": is_vid,
+                })
+            # Also include local ZeroDrive Finder mount / _APPS/OutlierLab videos if present
+            zd_mount_videos = Path.home() / ".zerodrive" / "My Drive" / "_APPS" / "OutlierLab"
+            if zd_mount_videos.is_dir():
+                seen_paths = {it["path"] for it in items}
+                for p in zd_mount_videos.rglob("*"):
+                    if not p.is_file() or p.name.startswith("."):
+                        continue
+                    is_vid = p.suffix.lower() in video_exts
+                    if kind == "video" and not is_vid:
+                        continue
+                    rel_p = f"_APPS/OutlierLab/{p.relative_to(zd_mount_videos).as_posix()}"
+                    if rel_p in seen_paths:
+                        continue
+                    seen_paths.add(rel_p)
+                    st = p.stat()
+                    items.append({
+                        "storage": "zerodrive",
+                        "path": rel_p,
+                        "name": p.name,
+                        "item_id": f"zd_{hashlib.sha1(rel_p.encode('utf-8')).hexdigest()[:12]}",
+                        "revision": str(int(st.st_mtime)),
+                        "size": int(st.st_size),
+                        "mimeType": "video/mp4" if is_vid else "application/octet-stream",
+                        "modifiedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime)),
+                        "isVideo": is_vid,
+                    })
+            self._json(200, {
+                "ok": True,
+                "rootFolder": "_APPS/OutlierLab",
+                "changesCursor": "",
+                "items": items,
+                "files": raw_list.get("files") or [],
+            })
+            return
+
+        if path == "/api/zerodrive/stream-url":
+            rel_path = (query.get("path", [""])[0] or "").strip()
+            if not rel_path or ".." in rel_path.split("/"):
+                self._json(400, {"ok": False, "message": "Provide a valid ZeroDrive path."})
+                return
+            self._json(409, {
+                "ok": False,
+                "code": "zerodrive_not_connected",
+                "message": "Connect ZeroDrive OAuth (or run via outlier.aisimple.co / Node server) to mint remote stream URLs.",
+                "billingUrl": "https://app.zerodrive.dev/#billing",
+            })
+            return
+
+        if path == "/api/zerodrive/members":
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            self._json(200, {
+                "ok": True,
+                "workspaceId": ws_id,
+                "role": "owner",
+                "memberCount": 1,
+                "maxMembers": 20,
+                "members": [{"uid": "local_owner", "email": "local@outlier.lab", "role": "owner"}],
+            })
             return
 
         if path == "/api/zerodrive/read":
@@ -1461,6 +1569,85 @@ class AdminHandler(BaseHTTPRequestHandler):
             data = self._body()
             code, payload = _bridge_complete(dev, data)
             self._json(code, payload)
+            return
+
+        if path == "/api/zerodrive/authorize":
+            if not _env_get("ZERODRIVE_CLIENT_ID"):
+                self._json(400, {
+                    "ok": False,
+                    "code": "oauth_not_configured",
+                    "oauthConfigured": False,
+                    "message": "Set ZERODRIVE_CLIENT_ID in .env (or use outlier.aisimple.co) to launch 1-click ZeroDrive OAuth.",
+                })
+                return
+            self._json(400, {
+                "ok": False,
+                "code": "use_node_runtime",
+                "message": "Run `npm start` (Node Express server) or outlier.aisimple.co for full ZeroDrive OAuth PKCE callback handling.",
+            })
+            return
+
+        if path == "/api/zerodrive/disconnect":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            conns_file = ROOT / ".cache" / "zerodrive-connections.json"
+            if conns_file.exists():
+                try:
+                    all_c = json.loads(conns_file.read_text(encoding="utf-8"))
+                    if isinstance(all_c, dict) and ws_id in all_c:
+                        all_c.pop(ws_id, None)
+                        _atomic_write_private_json(conns_file, all_c)
+                except Exception:
+                    pass
+            self._json(200, {"ok": True, "workspaceId": ws_id, "connected": False, "status": "disconnected"})
+            return
+
+        if path == "/api/zerodrive/import-video":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            zd_path = str(data.get("path") or "").strip()
+            if not zd_path or ".." in zd_path.split("/"):
+                self._json(400, {"ok": False, "message": "Provide a valid ZeroDrive video path."})
+                return
+            # Check if file exists on local ZeroDrive Finder mount so local ffmpeg analyzer can analyze it directly
+            mount_candidate = Path.home() / ".zerodrive" / "My Drive" / zd_path.lstrip("/")
+            if mount_candidate.is_file():
+                try:
+                    res = reel_analyzer.save_uploaded_draft_from_file(
+                        src_path=mount_candidate,
+                        filename=mount_candidate.name,
+                        workspace_id=ws_id,
+                        parent_draft_id=str(data.get("parentDraftId") or "").strip(),
+                        title=str(data.get("title") or "").strip(),
+                        move_source=False,
+                    )
+                    res["mediaRef"] = {
+                        "storage": "zerodrive",
+                        "path": zd_path,
+                        "item_id": str(data.get("item_id") or f"zd_{hashlib.sha1(zd_path.encode('utf-8')).hexdigest()[:12]}"),
+                        "revision": str(data.get("revision") or "1"),
+                        "size": int(data.get("size") or mount_candidate.stat().st_size),
+                    }
+                    self._json(200, res)
+                    return
+                except Exception as exc:
+                    self._json(400, {"ok": False, "message": str(exc)[:260]})
+                    return
+            # Otherwise record reference-only metadata cleanly
+            media_ref = {
+                "storage": "zerodrive",
+                "path": zd_path,
+                "item_id": str(data.get("item_id") or f"zd_{hashlib.sha1(zd_path.encode('utf-8')).hexdigest()[:12]}"),
+                "revision": str(data.get("revision") or "1"),
+                "size": int(data.get("size") or 0),
+            }
+            self._json(200, {
+                "ok": True,
+                "storageProvider": "zerodrive",
+                "mediaRef": media_ref,
+                "ref": media_ref,
+                "streamUrlEndpoint": f"/api/zerodrive/stream-url?workspace={urllib.parse.quote(ws_id)}&path={urllib.parse.quote(zd_path)}",
+            })
             return
 
         if path == "/api/storage/presign":
@@ -2237,12 +2424,55 @@ class AdminHandler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(parsed.query)
             if ctype == "application/json":
                 data = self._body()
-                sc = (data.get("shortCode") or "").strip()
                 ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
                 parent_id = (data.get("parentDraftId") or "").strip()
                 title = (data.get("title") or "").strip()
+                if data.get("storage") == "zerodrive" or (data.get("path") and (data.get("item_id") or data.get("revision") is not None)):
+                    zd_path = str(data.get("path") or "").strip()
+                    if not zd_path or ".." in zd_path.split("/"):
+                        self._json(400, {"ok": False, "message": "Provide a valid ZeroDrive video path."})
+                        return
+                    mount_candidate = Path.home() / ".zerodrive" / "My Drive" / zd_path.lstrip("/")
+                    if mount_candidate.is_file():
+                        try:
+                            res = reel_analyzer.save_uploaded_draft_from_file(
+                                src_path=mount_candidate,
+                                filename=mount_candidate.name,
+                                workspace_id=ws_id,
+                                parent_draft_id=parent_id,
+                                title=title,
+                                move_source=False,
+                            )
+                            res["mediaRef"] = {
+                                "storage": "zerodrive",
+                                "path": zd_path,
+                                "item_id": str(data.get("item_id") or f"zd_{hashlib.sha1(zd_path.encode('utf-8')).hexdigest()[:12]}"),
+                                "revision": str(data.get("revision") or "1"),
+                                "size": int(data.get("size") or mount_candidate.stat().st_size),
+                            }
+                            self._json(200, res)
+                            return
+                        except Exception as exc:
+                            self._json(400, {"ok": False, "message": str(exc)[:260]})
+                            return
+                    media_ref = {
+                        "storage": "zerodrive",
+                        "path": zd_path,
+                        "item_id": str(data.get("item_id") or f"zd_{hashlib.sha1(zd_path.encode('utf-8')).hexdigest()[:12]}"),
+                        "revision": str(data.get("revision") or "1"),
+                        "size": int(data.get("size") or 0),
+                    }
+                    self._json(200, {
+                        "ok": True,
+                        "storageProvider": "zerodrive",
+                        "mediaRef": media_ref,
+                        "ref": media_ref,
+                        "streamUrlEndpoint": f"/api/zerodrive/stream-url?workspace={urllib.parse.quote(ws_id)}&path={urllib.parse.quote(zd_path)}",
+                    })
+                    return
+                sc = (data.get("shortCode") or "").strip()
                 if not sc:
-                    self._json(400, {"ok": False, "message": "Provide shortCode or upload raw video bytes."})
+                    self._json(400, {"ok": False, "message": "Provide shortCode, ZeroDrive path, or upload raw video bytes."})
                     return
                 try:
                     res = reel_analyzer.create_draft_from_clip(sc, workspace_id=ws_id, parent_draft_id=parent_id, title=title)

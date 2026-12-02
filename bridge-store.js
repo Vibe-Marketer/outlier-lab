@@ -17,6 +17,9 @@ const CACHE_DIR = IS_VERCEL
 const BRIDGE_STATE_FILE = path.join(CACHE_DIR, 'bridge-state.json');
 const AI_CONFIG_FILE = path.join(CACHE_DIR, 'ai-config.json');
 const APP_DOCS_FILE = path.join(CACHE_DIR, 'app-docs.json');
+const ZERODRIVE_CONNS_FILE = path.join(CACHE_DIR, 'zerodrive-connections.json');
+const ZERODRIVE_STATES_FILE = path.join(CACHE_DIR, 'zerodrive-oauth-states.json');
+const WORKSPACE_MEMBERS_FILE = path.join(CACHE_DIR, 'workspace-members.json');
 const ENV_FILE = path.join(__dirname, '.env');
 
 export const CLOUD_KEY_SPECS = {
@@ -722,6 +725,121 @@ export async function saveAppDoc(docId, payload) {
   return true;
 }
 
+// ───────────────────────── Encrypted ZeroDrive Connections, PKCE States & Workspace Members ─────────────────────────
+
+export async function getZeroDriveConnection(workspaceId) {
+  const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
+  if (isFirestoreConfigured()) {
+    return fsGetDoc('_zerodrive_connections', wsId).catch(() => null);
+  }
+  const all = await readJsonFile(ZERODRIVE_CONNS_FILE, {});
+  return all[wsId] && typeof all[wsId] === 'object' ? all[wsId] : null;
+}
+
+export async function putZeroDriveConnection(workspaceId, doc) {
+  const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
+  const clean = { ...doc, workspaceId: wsId };
+  delete clean._id;
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_zerodrive_connections', wsId, clean);
+    return clean;
+  }
+  await serializeFileOp(async () => {
+    const all = await readJsonFile(ZERODRIVE_CONNS_FILE, {});
+    all[wsId] = clean;
+    await writeJsonFileAtomic(ZERODRIVE_CONNS_FILE, all);
+  });
+  return clean;
+}
+
+export async function deleteZeroDriveConnection(workspaceId) {
+  const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
+  if (isFirestoreConfigured()) {
+    return fsDeleteDoc('_zerodrive_connections', wsId).catch(() => false);
+  }
+  return serializeFileOp(async () => {
+    const all = await readJsonFile(ZERODRIVE_CONNS_FILE, {});
+    const existed = Boolean(all[wsId]);
+    delete all[wsId];
+    await writeJsonFileAtomic(ZERODRIVE_CONNS_FILE, all);
+    return existed;
+  });
+}
+
+export async function listZeroDriveConnections() {
+  if (isFirestoreConfigured()) {
+    return fsListCollection('_zerodrive_connections').catch(() => []);
+  }
+  const all = await readJsonFile(ZERODRIVE_CONNS_FILE, {});
+  return Object.values(all).filter((v) => v && typeof v === 'object');
+}
+
+export async function putZeroDriveOAuthState(entry) {
+  const state = String(entry?.state || '').trim();
+  if (!state) throw new Error('Missing OAuth state.');
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_zerodrive_oauth_states', state, entry);
+    return entry;
+  }
+  await serializeFileOp(async () => {
+    const now = Date.now();
+    const all = await readJsonFile(ZERODRIVE_STATES_FILE, {});
+    for (const [k, v] of Object.entries(all)) {
+      if (v?.expiresAt && v.expiresAt <= now) delete all[k];
+    }
+    all[state] = entry;
+    await writeJsonFileAtomic(ZERODRIVE_STATES_FILE, all);
+  });
+  return entry;
+}
+
+export async function consumeZeroDriveOAuthState(state) {
+  const key = String(state || '').trim();
+  if (!key) return null;
+  if (isFirestoreConfigured()) {
+    const entry = await fsGetDoc('_zerodrive_oauth_states', key).catch(() => null);
+    if (!entry) return null;
+    await fsDeleteDoc('_zerodrive_oauth_states', key).catch(() => {});
+    return entry;
+  }
+  return serializeFileOp(async () => {
+    const now = Date.now();
+    const all = await readJsonFile(ZERODRIVE_STATES_FILE, {});
+    const entry = all[key] || null;
+    if (entry) delete all[key];
+    for (const [k, v] of Object.entries(all)) {
+      if (v?.expiresAt && v.expiresAt <= now) delete all[k];
+    }
+    await writeJsonFileAtomic(ZERODRIVE_STATES_FILE, all);
+    return entry;
+  });
+}
+
+export async function getWorkspaceMembersDoc(workspaceId) {
+  const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
+  if (isFirestoreConfigured()) {
+    return fsGetDoc('_workspace_members', wsId).catch(() => null);
+  }
+  const all = await readJsonFile(WORKSPACE_MEMBERS_FILE, {});
+  return all[wsId] && typeof all[wsId] === 'object' ? all[wsId] : null;
+}
+
+export async function putWorkspaceMembersDoc(workspaceId, doc) {
+  const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
+  const clean = { ...doc, workspaceId: wsId };
+  delete clean._id;
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_workspace_members', wsId, clean);
+    return clean;
+  }
+  await serializeFileOp(async () => {
+    const all = await readJsonFile(WORKSPACE_MEMBERS_FILE, {});
+    all[wsId] = clean;
+    await writeJsonFileAtomic(WORKSPACE_MEMBERS_FILE, all);
+  });
+  return clean;
+}
+
 // ───────────────────────── Cloudflare R2 SigV4 Presign & Storage Status ─────────────────────────
 
 const MAX_CHUNKED_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
@@ -771,28 +889,40 @@ export function getR2Config() {
   return { accountId, accessKeyId, secretAccessKey, bucket, prefix, publicBaseUrl, configured };
 }
 
-export async function getStorageStatus() {
+export async function getStorageStatus(workspaceId = 'aisimple') {
   const r2 = getR2Config();
   const zd = await probeLocalZeroDrive();
+  const zdConn = await getZeroDriveConnection(workspaceId).catch(() => null);
+  const zdOAuthConnected = Boolean(zdConn && zdConn.encryptedTokens?.accessToken && zdConn.status !== 'disconnected');
   const firestoreConfigured = isFirestoreConfigured();
-  const mode = r2.configured
-    ? 'r2_presign'
+  const mode = zdOAuthConnected
+    ? 'zerodrive_oauth'
     : zd.connected
       ? 'zerodrive_cli'
-      : 'local_disk';
+      : r2.configured
+        ? 'r2_presign'
+        : 'local_disk';
 
   return {
     ok: true,
     mode,
+    primaryStorage: 'zerodrive',
+    zerodriveOAuthConnected: zdOAuthConnected,
+    zerodriveStatus: zdOAuthConnected ? (zdConn.status || 'connected') : 'disconnected',
+    zerodriveRootFolder: zdConn?.rootFolder || '_APPS/OutlierLab',
+    zerodriveAiAccessEnabled: zdConn ? Boolean(zdConn.aiAccessEnabled !== false) : true,
+    zerodriveAccountEmail: zdConn?.accountEmail || '',
     r2Configured: r2.configured,
     r2Bucket: r2.configured ? r2.bucket : '',
     r2Prefix: r2.prefix,
-    zerodriveConnected: zd.connected,
+    zerodriveConnected: zdOAuthConnected || zd.connected,
     zerodriveCliAvailable: zd.cliAvailable,
     firestoreConfigured,
     persistence: getPersistenceMode(),
     maxDirectUploadBytes: IS_VERCEL ? VERCEL_MAX_DIRECT_BYTES : MAX_CHUNKED_UPLOAD_BYTES,
     maxChunkedUploadBytes: MAX_CHUNKED_UPLOAD_BYTES,
+    singlePutThresholdBytes: 45 * 1024 * 1024,
+    billingUrl: 'https://app.zerodrive.dev/#billing',
     isServerless: IS_VERCEL,
   };
 }
