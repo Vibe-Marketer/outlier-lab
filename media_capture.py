@@ -121,24 +121,36 @@ def load_media_settings() -> dict:
     env_file = (os.environ.get("INSTAGRAM_COOKIES_FILE") or os.environ.get("YTDLP_COOKIES_FILE") or "").strip()
     if env_file and not settings.get("cookiesFile"):
         settings["cookiesFile"] = env_file
+    # Alias fields for seamless UI/Node parity
+    settings["cookieBrowser"] = settings["instagramCookiesBrowser"]
+    settings["allowApifyFallback"] = bool(settings["allowApifyRefresh"])
     return settings
 
 
 def save_media_settings(patch: dict) -> dict:
     cur = load_media_settings()
     if isinstance(patch, dict):
-        if "instagramCookiesBrowser" in patch:
-            val = str(patch["instagramCookiesBrowser"] or "auto").strip().lower()
-            if val in {"auto", "chrome", "brave", "safari", "firefox", "edge", "none"}:
+        raw_browser = patch.get("instagramCookiesBrowser", patch.get("cookieBrowser"))
+        if raw_browser is not None:
+            val = str(raw_browser or "auto").strip().lower()
+            if val in {"auto", "chrome", "brave", "arc", "safari", "firefox", "edge", "chromium", "none"}:
                 cur["instagramCookiesBrowser"] = val
         if "cookiesFile" in patch:
             cur["cookiesFile"] = str(patch["cookiesFile"] or "").strip()[:500]
-        if "allowApifyRefresh" in patch:
-            cur["allowApifyRefresh"] = bool(patch["allowApifyRefresh"])
+        if "allowApifyRefresh" in patch or "allowApifyFallback" in patch:
+            cur["allowApifyRefresh"] = bool(patch.get("allowApifyRefresh", patch.get("allowApifyFallback")))
         if "preferFullAudio" in patch:
             cur["preferFullAudio"] = bool(patch["preferFullAudio"])
-    _atomic_write_json(MEDIA_SETTINGS_FILE, cur, mode=0o600)
-    return cur
+    persist = {
+        "instagramCookiesBrowser": cur["instagramCookiesBrowser"],
+        "cookiesFile": cur["cookiesFile"],
+        "allowApifyRefresh": bool(cur["allowApifyRefresh"]),
+        "preferFullAudio": bool(cur["preferFullAudio"]),
+    }
+    _atomic_write_json(MEDIA_SETTINGS_FILE, persist, mode=0o600)
+    persist["cookieBrowser"] = persist["instagramCookiesBrowser"]
+    persist["allowApifyFallback"] = persist["allowApifyRefresh"]
+    return persist
 
 
 def _resolve_apify_token() -> str:

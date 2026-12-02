@@ -2520,10 +2520,10 @@
     };
 
     panelEl.querySelector('#ol-media-browser-sel')?.addEventListener('change', (e) => {
-      saveMediaPatch({ cookieBrowser: e.target.value }, 'Full-audio capture browser cookies updated');
+      saveMediaPatch({ instagramCookiesBrowser: e.target.value, cookieBrowser: e.target.value }, 'Full-audio capture browser cookies updated');
     });
     panelEl.querySelector('#ol-media-apify-chk')?.addEventListener('change', (e) => {
-      saveMediaPatch({ allowApifyFallback: Boolean(e.target.checked) }, 'Apify fresh-URL fallback updated');
+      saveMediaPatch({ allowApifyRefresh: Boolean(e.target.checked), allowApifyFallback: Boolean(e.target.checked) }, 'Apify fresh-URL fallback updated');
     });
 
     panelEl.querySelector('#ol-refresh-bridge-status')?.addEventListener('click', async () => {

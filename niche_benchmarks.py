@@ -292,40 +292,43 @@ def load_workspace_corpus(workspace_id: str = "aisimple", data_dir: Path | None 
     ddir = Path(data_dir) if data_dir else DATA_DIR
     ws = re.sub(r"[^a-z0-9_-]+", "-", str(workspace_id or "aisimple").lower()).strip("-") or "aisimple"
 
-    # 1. Load creator's own connected socials for follower count & trailing baseline
+    # 1. Load creator's own connected socials from data/socials/*.json for follower count & trailing baseline
     owned_posts: list[dict] = []
     owned_followers = 0
-    for soc_file in sorted(ddir.glob(f"socials_{ws}*.json")):
+    soc_dir = ddir / "socials"
+    soc_files = sorted(soc_dir.glob("*.json")) if soc_dir.is_dir() else []
+    for soc_file in soc_files:
+        if soc_file.name.startswith("history_"):
+            continue
         try:
             doc = json.loads(soc_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        accounts = doc.get("accounts") if isinstance(doc, dict) else []
-        if isinstance(accounts, dict):
-            accounts = list(accounts.values())
-        for acc in (accounts or []):
-            if not isinstance(acc, dict):
-                continue
-            f = int(float(acc.get("followers") or acc.get("followerCount") or 0))
-            if f > owned_followers:
-                owned_followers = f
-            for item in (acc.get("items") or acc.get("posts") or []):
-                if isinstance(item, dict) and float(item.get("plays") or item.get("views") or 0) > 0:
-                    owned_posts.append({
-                        "shortCode": item.get("shortCode") or item.get("id") or "",
-                        "platform": item.get("platform") or acc.get("platform") or "instagram",
-                        "creator_username": acc.get("handle") or acc.get("username") or ws,
-                        "creator_followers": f,
-                        "plays": int(float(item.get("plays") or item.get("views") or 0)),
-                        "likes": int(float(item.get("likes") or 0)),
-                        "comments": int(float(item.get("comments") or 0)),
-                        "caption": str(item.get("caption") or item.get("title") or ""),
-                        "hook": str(item.get("hook") or item.get("title") or ""),
-                        "transcript": str(item.get("transcript") or ""),
-                        "duration": float(item.get("duration") or 0),
-                        "timestamp": item.get("timestamp") or item.get("publishedAt") or "",
-                        "ts": item.get("ts") or 0,
-                    })
+        if not isinstance(doc, dict) or doc.get("role", "owned") != "owned":
+            continue
+        doc_ws = re.sub(r"[^a-z0-9_-]+", "-", str(doc.get("workspaceId") or "aisimple").lower()).strip("-") or "aisimple"
+        if doc_ws != ws:
+            continue
+        f = int(float(doc.get("followerCount") or doc.get("followers") or 0)) if str(doc.get("followerCount") or 0).replace(".", "", 1).isdigit() else 0
+        if f > owned_followers:
+            owned_followers = f
+        for item in (doc.get("items") or []):
+            if isinstance(item, dict) and float(item.get("plays") or item.get("views") or 0) > 0:
+                owned_posts.append({
+                    "shortCode": item.get("shortCode") or item.get("id") or "",
+                    "platform": item.get("platform") or doc.get("platform") or "instagram",
+                    "creator_username": doc.get("handle") or ws,
+                    "creator_followers": f,
+                    "plays": int(float(item.get("plays") or item.get("views") or 0)),
+                    "likes": int(float(item.get("likes") or 0)),
+                    "comments": int(float(item.get("comments") or 0)),
+                    "caption": str(item.get("caption") or item.get("title") or ""),
+                    "hook": str(item.get("hook") or item.get("title") or ""),
+                    "transcript": str(item.get("transcript") or ""),
+                    "duration": float(item.get("duration") or 0),
+                    "timestamp": item.get("timestamp") or item.get("publishedAt") or "",
+                    "ts": item.get("ts") or item.get("posted_ts") or 0,
+                })
 
     # 2. Load tracked niche creators (`*_posts.json`)
     rows: list[dict] = []
@@ -380,10 +383,10 @@ def load_workspace_corpus(workspace_id: str = "aisimple", data_dir: Path | None 
                     "transcript": tr[:1200],
                     "timestamp": it.get("timestamp") or "",
                     "ts": it.get("ts") or 0,
-                    "contentClass": cl["contentClass"],
-                    "isCommercial": cl["isCommercial"],
-                    "commercialConfidence": cl["commercialConfidence"],
-                    "commercialReasons": cl["commercialReasons"],
+                    "contentClass": cl.get("contentClass", "organic"),
+                    "isCommercial": bool(cl.get("isCommercial")),
+                    "commercialConfidence": str(cl.get("commercialConfidence") or "none"),
+                    "commercialSignals": list(cl.get("commercialSignals") or cl.get("commercialReasons") or []),
                 }
                 rows.append(enrich_row_intelligence(raw_row, my_followers=owned_followers))
 

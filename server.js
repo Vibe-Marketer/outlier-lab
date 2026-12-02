@@ -623,9 +623,12 @@ const DEFAULT_ASIDE_SETTINGS = {
   timeoutSec: 240,
 };
 const DEFAULT_MEDIA_SETTINGS = {
+  instagramCookiesBrowser: 'auto',
   cookieBrowser: 'auto',
+  cookiesFile: '',
+  allowApifyRefresh: true,
   allowApifyFallback: true,
-  allowPreviewFallback: false,
+  preferFullAudio: true,
 };
 
 async function readLocalSettingsJson(filePath, defaults) {
@@ -730,22 +733,29 @@ app.post('/api/aside/test', async (req, res) => {
 
 app.get('/api/media/settings', async (_req, res) => {
   const settings = await readLocalSettingsJson(MEDIA_SETTINGS_FILE, DEFAULT_MEDIA_SETTINGS);
+  const browser = settings.instagramCookiesBrowser || settings.cookieBrowser || 'auto';
+  const apify = settings.allowApifyRefresh !== undefined ? Boolean(settings.allowApifyRefresh) : Boolean(settings.allowApifyFallback);
   res.set('Cache-Control', 'no-store');
-  res.json({ ok: true, settings });
+  res.json({ ok: true, settings: { ...settings, instagramCookiesBrowser: browser, cookieBrowser: browser, allowApifyRefresh: apify, allowApifyFallback: apify } });
 });
 
 app.post('/api/media/settings', async (req, res) => {
   const cur = await readLocalSettingsJson(MEDIA_SETTINGS_FILE, DEFAULT_MEDIA_SETTINGS);
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const allowedBrowsers = new Set(['auto', 'chrome', 'brave', 'arc', 'safari', 'firefox', 'edge', 'chromium', 'none']);
-  const browser = String(body.cookieBrowser || cur.cookieBrowser || 'auto').trim().toLowerCase();
+  const rawBrowser = body.instagramCookiesBrowser !== undefined ? body.instagramCookiesBrowser : body.cookieBrowser;
+  const browser = String(rawBrowser !== undefined ? rawBrowser : (cur.instagramCookiesBrowser || cur.cookieBrowser || 'auto')).trim().toLowerCase();
+  const safeBrowser = allowedBrowsers.has(browser) ? browser : (cur.instagramCookiesBrowser || 'auto');
+  const rawApify = body.allowApifyRefresh !== undefined ? body.allowApifyRefresh : body.allowApifyFallback;
+  const safeApify = rawApify !== undefined ? Boolean(rawApify) : Boolean(cur.allowApifyRefresh !== undefined ? cur.allowApifyRefresh : cur.allowApifyFallback);
   const next = {
-    cookieBrowser: allowedBrowsers.has(browser) ? browser : cur.cookieBrowser,
-    allowApifyFallback: body.allowApifyFallback !== undefined ? Boolean(body.allowApifyFallback) : cur.allowApifyFallback,
-    allowPreviewFallback: body.allowPreviewFallback !== undefined ? Boolean(body.allowPreviewFallback) : cur.allowPreviewFallback,
+    instagramCookiesBrowser: safeBrowser,
+    cookiesFile: body.cookiesFile !== undefined ? String(body.cookiesFile || '').trim().slice(0, 500) : (cur.cookiesFile || ''),
+    allowApifyRefresh: safeApify,
+    preferFullAudio: body.preferFullAudio !== undefined ? Boolean(body.preferFullAudio) : (cur.preferFullAudio !== false),
   };
   await writeLocalSettingsJson(MEDIA_SETTINGS_FILE, next);
-  res.json({ ok: true, settings: next });
+  res.json({ ok: true, settings: { ...next, cookieBrowser: safeBrowser, allowApifyFallback: safeApify } });
 });
 
 // ───────────────────────── Self-Calibrating Predictive Coach Routes (Parity with coach_engine.py) ─────────────────────────
