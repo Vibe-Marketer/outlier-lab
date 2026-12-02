@@ -1500,7 +1500,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._json(415, {"error": "json_required"})
             return
         # Threaded requests must serialize the whole read/modify/write transaction.
-        if path.startswith("/api/creators") or path in {"/api/scopes", "/api/workspaces", "/api/videos/analyze", "/api/socials/connect", "/api/socials/sync"}:
+        if path.startswith("/api/creators") or path in {"/api/scopes", "/api/workspaces", "/api/videos/analyze", "/api/videos/transcribe", "/api/socials/connect", "/api/socials/sync"}:
             with CONFIG_LOCK:
                 self._post(path)
         elif path in {"/api/build", "/api/refresh", "/api/transcripts", "/api/schedule"}:
@@ -1696,38 +1696,48 @@ class AdminHandler(BaseHTTPRequestHandler):
 
         if path == "/api/videos/analyze":
             data = self._body()
-            url = (data.get("url") or "").strip()
-            if not url or not url.startswith(("http://", "https://")):
-                self._json(400, {"message": "Provide a valid video URL."})
+            raw_url = (data.get("url") or "").strip()
+            if not raw_url or not raw_url.startswith(("http://", "https://")):
+                self._json(400, {"ok": False, "message": "Provide a valid video URL."})
                 return
-            transcript = (data.get("transcript") or "").strip()
-            platform = (data.get("platform") or social_sync.detect_platform_from_url(url) or "instagram")[:24]
+            manual_transcript = (data.get("transcript") or "").strip()
+            platform = (data.get("platform") or social_sync.detect_platform_from_url(raw_url) or "instagram")[:24]
+            clean_url = social_sync.clean_video_url(raw_url, platform) or raw_url
+            extracted_sc = social_sync.extract_video_shortcode(clean_url, platform)
             fetched = {}
-            if not transcript or data.get("autoFetch", True):
+            if not manual_transcript or data.get("autoFetch", True):
                 try:
-                    fetched = social_sync.fetch_single_video(url)
-                except Exception:
-                    fetched = {}
-            if not transcript and fetched.get("transcript"):
-                transcript = fetched["transcript"]
+                    fetched = social_sync.fetch_single_video(clean_url, enrich_stats=True)
+                except Exception as exc:
+                    fetched = {"fetchDiagnostics": str(exc)[:180]}
+            transcript = manual_transcript or (fetched.get("transcript") or "").strip()
+            if manual_transcript:
+                transcript_source = "manual"
+            else:
+                transcript_source = (fetched.get("transcriptSource") or ("caption-only" if (fetched.get("caption") or fetched.get("title")) else "none"))
             caption = (fetched.get("caption") or fetched.get("title") or "").strip()
-            short_code = fetched.get("shortCode") or data.get("id") or f"vid_{int(time.time()*1000)}"
+            title = (fetched.get("title") or (caption.splitlines()[0].strip()[:140] if caption else "")).strip()
+            short_code = fetched.get("shortCode") or extracted_sc or data.get("id") or f"vid_{int(time.time()*1000)}"
+            fetch_diag = (fetched.get("fetchDiagnostics") or "").strip()
             entry = {
                 "id": short_code,
                 "shortCode": short_code,
-                "url": fetched.get("url") or url,
+                "url": fetched.get("url") or clean_url,
                 "platform": fetched.get("platform") or platform,
                 "workspace": (data.get("workspace") or "aisimple")[:60],
                 "tag": (data.get("tag") or fetched.get("creator_username") or "")[:80],
-                "creator_username": fetched.get("creator_username") or (data.get("tag") or "custom").lstrip("@"),
-                "title": fetched.get("title") or "",
+                "creator_username": (fetched.get("creator_username") if fetched.get("creator_username") not in ("", "custom") else "") or (data.get("tag") or "custom").lstrip("@"),
+                "title": title,
                 "caption": caption,
                 "transcript": transcript[:12000],
-                "plays": fetched.get("plays") or 0,
-                "likes": fetched.get("likes") or 0,
-                "comments": fetched.get("comments") or 0,
-                "duration": fetched.get("duration") or 0,
+                "transcriptSource": transcript_source,
+                "fetchDiagnostics": fetch_diag,
+                "plays": int(fetched.get("plays") or 0),
+                "likes": int(fetched.get("likes") or 0),
+                "comments": int(fetched.get("comments") or 0),
+                "duration": int(fetched.get("duration") or 0),
                 "thumbUrl": fetched.get("thumbUrl") or "",
+                "videoUrl": fetched.get("videoUrl") or "",
                 "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
             # Capture a durable local thumbnail right away so cards never show blank art
@@ -1742,19 +1752,261 @@ class AdminHandler(BaseHTTPRequestHandler):
                     entry["thumb"] = thumb_res["thumb"]
             except Exception:
                 pass
+
+            has_analyzable_text = bool(transcript.strip() or caption.strip() or title.strip())
+            transcript_missing = not has_analyzable_text
             provider = (data.get("provider") or "").strip().lower()
-            if provider in {"auto", "claude", "codex", "anthropic_api", "openai_api"} and (transcript or caption):
+            mapped_provider = {
+                "bridge:claude": "claude",
+                "bridge:codex": "codex",
+                "anthropic": "anthropic_api",
+                "openai": "openai_api",
+            }.get(provider, provider)
+            if has_analyzable_text and mapped_provider in {"auto", "claude", "codex", "anthropic_api", "openai_api"}:
                 try:
                     ws_profile = data.get("workspaceProfile") or None
-                    entry["breakdown"] = ai_engine.generate_video_breakdown(entry, workspace_profile=ws_profile, provider=provider)
+                    entry["breakdown"] = ai_engine.generate_video_breakdown(entry, workspace_profile=ws_profile, provider=mapped_provider)
                 except Exception as exc:
                     entry["aiError"] = str(exc)[:200]
             config = load_config()
             saved = config.get("singleVideos", [])
-            saved = [entry] + [v for v in saved if v.get("url") != url and v.get("shortCode") != short_code]
+            saved = [entry] + [
+                v for v in saved
+                if v.get("shortCode") != short_code and social_sync.clean_video_url(v.get("url") or "", v.get("platform") or "") != clean_url
+            ]
             config["singleVideos"] = saved[:100]
             save_config(config)
-            self._json(200, {"ok": True, "video": entry, "singleVideos": config["singleVideos"]})
+            msg = ""
+            if transcript_missing:
+                reason = fetch_diag or "platform returned login-gated or empty metadata"
+                msg = f"Could not pull spoken transcript or caption automatically ({reason}). Capture MP4 or paste transcript to run Deep AI Breakdown."
+            self._json(200, {
+                "ok": True,
+                "video": entry,
+                "singleVideos": config["singleVideos"],
+                "transcriptSource": transcript_source,
+                "transcriptMissing": transcript_missing,
+                "fetchDiagnostics": fetch_diag,
+                "message": msg,
+            })
+            return
+
+        if path == "/api/videos/transcribe":
+            data = self._body()
+            short_code = (data.get("shortCode") or "").strip()
+            raw_url = (data.get("url") or "").strip()
+            platform = (data.get("platform") or social_sync.detect_platform_from_url(raw_url) or "instagram")[:24]
+            manual_transcript = (data.get("transcript") or "").strip()
+            reanalyze = bool(data.get("reanalyze", True))
+            provider = (data.get("provider") or "auto").strip().lower()
+            ws_profile = data.get("workspaceProfile") if isinstance(data.get("workspaceProfile"), dict) else None
+            if not ws_profile and data.get("workspaceId"):
+                ws_profile = _load_workspace_brain(data.get("workspaceId"))
+
+            # Look up existing video record across singleVideos, data/*_posts.json, data/socials/*.json
+            config = load_config()
+            single_videos = list(config.get("singleVideos") or [])
+            existing_single = next(
+                (v for v in single_videos if (short_code and v.get("shortCode") == short_code) or (raw_url and v.get("url") == raw_url)),
+                None,
+            )
+            if not raw_url and existing_single:
+                raw_url = str(existing_single.get("url") or "").strip()
+            if not raw_url and short_code and platform == "instagram" and not short_code.startswith("vid_"):
+                raw_url = f"https://www.instagram.com/reel/{short_code}/"
+            if not raw_url and not manual_transcript:
+                self._json(400, {"ok": False, "message": "Provide a video url, shortCode, or manual transcript."})
+                return
+
+            clean_url = social_sync.clean_video_url(raw_url, platform) if raw_url else ""
+            if not short_code:
+                short_code = social_sync.extract_video_shortcode(clean_url, platform) if clean_url else f"vid_{int(time.time()*1000)}"
+
+            fetched = {}
+            fetch_diag = ""
+            if manual_transcript:
+                transcript = manual_transcript
+                transcript_source = "manual"
+            else:
+                try:
+                    fetched = social_sync.fetch_single_video(clean_url, enrich_stats=True)
+                except Exception as exc:
+                    fetched = {"fetchDiagnostics": str(exc)[:180]}
+                transcript = (fetched.get("transcript") or "").strip()
+                transcript_source = fetched.get("transcriptSource") or ("caption-only" if (fetched.get("caption") or fetched.get("title")) else "none")
+                fetch_diag = (fetched.get("fetchDiagnostics") or "").strip()
+                if fetched.get("shortCode") and short_code.startswith("vid_"):
+                    short_code = fetched["shortCode"]
+
+            base = dict(existing_single) if isinstance(existing_single, dict) else {
+                "id": short_code,
+                "shortCode": short_code,
+                "url": clean_url or raw_url,
+                "platform": platform,
+                "workspace": (data.get("workspace") or data.get("workspaceId") or "aisimple")[:60],
+                "creator_username": (data.get("tag") or "custom").lstrip("@"),
+                "title": "",
+                "caption": "",
+                "transcript": "",
+                "plays": 0,
+                "likes": 0,
+                "comments": 0,
+                "duration": 0,
+                "thumbUrl": "",
+                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            base["id"] = short_code
+            base["shortCode"] = short_code
+            if clean_url:
+                base["url"] = fetched.get("url") or clean_url
+            for fld in ("title", "caption", "thumbUrl", "videoUrl", "creator_username"):
+                if fetched.get(fld) and (not base.get(fld) or base.get(fld) == "custom" or fld == "caption" and len(str(fetched[fld])) > len(str(base.get(fld) or ""))):
+                    base[fld] = fetched[fld]
+            for nfld in ("plays", "likes", "comments", "duration"):
+                if int(fetched.get(nfld) or 0) > int(base.get(nfld) or 0):
+                    base[nfld] = int(fetched[nfld])
+            if transcript:
+                base["transcript"] = transcript[:12000]
+            base["transcriptSource"] = transcript_source
+            base["fetchDiagnostics"] = fetch_diag
+
+            # Ensure durable thumbnail if thumbUrl arrived
+            try:
+                thumb_res = media_capture.ensure_thumbnail(
+                    short_code,
+                    thumb_url=base.get("thumbUrl") or "",
+                    url=base.get("url") or "",
+                    platform=base.get("platform") or platform,
+                )
+                if isinstance(thumb_res, dict) and thumb_res.get("thumb"):
+                    base["thumb"] = thumb_res["thumb"]
+            except Exception:
+                pass
+
+            has_analyzable = bool((base.get("transcript") or "").strip() or (base.get("caption") or "").strip() or (base.get("title") or "").strip())
+            transcript_missing = not has_analyzable
+            breakdown = base.get("breakdown")
+            if reanalyze and has_analyzable:
+                mapped_provider = {
+                    "bridge:claude": "claude",
+                    "bridge:codex": "codex",
+                    "anthropic": "anthropic_api",
+                    "openai": "openai_api",
+                }.get(provider, provider)
+                try:
+                    breakdown = ai_engine.generate_video_breakdown(base, workspace_profile=ws_profile, provider=mapped_provider or "auto")
+                    base["breakdown"] = breakdown
+                    base.pop("aiError", None)
+                except Exception as exc:
+                    base["aiError"] = str(exc)[:200]
+
+            # Persist into singleVideos if already there or newly added
+            if existing_single is not None or not any(
+                (ROOT / "data").glob("*_posts.json")
+            ):
+                updated_singles = [base] + [
+                    v for v in single_videos
+                    if v.get("shortCode") != short_code and v.get("shortCode") != (existing_single or {}).get("shortCode")
+                ]
+                config["singleVideos"] = updated_singles[:100]
+                save_config(config)
+            else:
+                # Also check tracked creator *_posts.json & data/socials/*.json and update if matched
+                updated_tracked = False
+                for pfile in (ROOT / "data").glob("*_posts.json"):
+                    try:
+                        doc = json.loads(pfile.read_text(encoding="utf-8"))
+                        items = doc.get("items") if isinstance(doc, dict) else None
+                        if isinstance(items, list):
+                            changed = False
+                            for item in items:
+                                if item.get("shortCode") == short_code:
+                                    if base.get("transcript"):
+                                        item["transcript"] = base["transcript"]
+                                    item["transcriptSource"] = transcript_source
+                                    changed = True
+                            if changed:
+                                write_json(pfile, doc)
+                                updated_tracked = True
+                    except Exception:
+                        pass
+                socials_dir = ROOT / "data" / "socials"
+                if socials_dir.is_dir():
+                    for sfile in socials_dir.glob("*.json"):
+                        try:
+                            doc = json.loads(sfile.read_text(encoding="utf-8"))
+                            items = doc.get("items") if isinstance(doc, dict) else None
+                            if isinstance(items, list):
+                                changed = False
+                                for item in items:
+                                    if item.get("shortCode") == short_code:
+                                        if base.get("transcript"):
+                                            item["transcript"] = base["transcript"]
+                                        item["transcriptSource"] = transcript_source
+                                        changed = True
+                                if changed:
+                                    write_json(sfile, doc)
+                                    updated_tracked = True
+                        except Exception:
+                            pass
+                if not updated_tracked:
+                    updated_singles = [base] + [v for v in single_videos if v.get("shortCode") != short_code]
+                    config["singleVideos"] = updated_singles[:100]
+                    save_config(config)
+                elif breakdown:
+                    try:
+                        bd_dir = ROOT / "data" / "ai_breakdowns"
+                        bd_dir.mkdir(parents=True, exist_ok=True)
+                        write_json(bd_dir / f"{short_code}.json", breakdown)
+                    except Exception:
+                        pass
+                    threading.Thread(
+                        target=lambda: subprocess.run([sys.executable, str(ROOT / "build.py")], cwd=str(ROOT), capture_output=True, timeout=120),
+                        daemon=True,
+                    ).start()
+
+            if transcript_missing:
+                reason = fetch_diag or "platform returned login-gated or empty content"
+                self._json(422, {
+                    "ok": False,
+                    "shortCode": short_code,
+                    "transcript": "",
+                    "transcriptSource": "none",
+                    "transcriptMissing": True,
+                    "fetchDiagnostics": fetch_diag,
+                    "video": base,
+                    "breakdown": None,
+                    "singleVideos": config.get("singleVideos", []),
+                    "message": f"Could not capture spoken transcript automatically ({reason}). Paste transcript below to run Deep AI Breakdown.",
+                })
+                return
+
+            src_label = {
+                "tokscript": "TokScript",
+                "yt-dlp-captions": "YouTube/Video Captions",
+                "whisper-local": "Local Whisper",
+                "openai-whisper": "OpenAI Whisper",
+                "gemini-audio": "Gemini Audio",
+                "manual": "Manual Transcript",
+                "caption-only": "Caption Only",
+            }.get(transcript_source, transcript_source)
+            msg = (
+                f"Spoken transcript captured via {src_label}" + (" and Deep AI Breakdown updated." if (reanalyze and breakdown) else ".")
+                if base.get("transcript")
+                else f"Metadata refreshed ({src_label}); paste or capture MP4 for spoken transcript."
+            )
+            self._json(200, {
+                "ok": True,
+                "shortCode": short_code,
+                "transcript": base.get("transcript") or "",
+                "transcriptSource": transcript_source,
+                "transcriptMissing": False,
+                "fetchDiagnostics": fetch_diag,
+                "video": base,
+                "breakdown": breakdown,
+                "singleVideos": config.get("singleVideos", []),
+                "message": msg,
+            })
             return
 
         if path == "/api/ai/breakdown":

@@ -350,11 +350,33 @@
       vph,
       creator_handle: (raw.creator_handle || creator).replace(/^@/, ""),
       creator_username: creator,
-      hook: raw.hook || (raw.transcript || raw.caption || raw.title || "").split(/(?<=[.!?])\s+/)[0]?.slice(0, 180) || "Untitled video",
+      hook: raw.hook || (raw.transcript || raw.caption || raw.title || "").split(/(?<=[.!?])\s+/)[0]?.slice(0, 180) || (raw.transcriptMissing ? `Video ${sc}` : "Untitled video"),
       caption: raw.caption || raw.title || raw.hook || "",
       transcript: raw.transcript || "",
+      transcriptSource: raw.transcriptSource || ((raw.transcript || "").trim() ? "captured" : "none"),
+      transcriptMissing: Boolean(raw.transcriptMissing),
+      fetchDiagnostics: raw.fetchDiagnostics || "",
       breakdown: bd,
     };
+  }
+
+  function formatTranscriptSource(reel) {
+    const src = String((reel && reel.transcriptSource) || "").trim().toLowerCase();
+    const hasText = Boolean((reel && reel.transcript || "").trim());
+    if (!hasText && (!src || src === "none" || src === "caption-only")) {
+      return src === "caption-only"
+        ? { label: "Caption Only", tone: "vs-pill-amber" }
+        : { label: "No Transcript Yet", tone: "vs-pill-amber" };
+    }
+    if (src === "tokscript") return { label: "TokScript", tone: "vs-pill-green" };
+    if (src === "whisper-local" || src === "whisper" || src === "openai-whisper") return { label: "Whisper", tone: "vs-pill-green" };
+    if (src === "gemini-audio") return { label: "Gemini Audio", tone: "vs-pill-green" };
+    if (src === "yt-dlp-captions" || src === "youtube-transcript" || src === "youtube") return { label: "YouTube Captions", tone: "vs-pill-blue" };
+    if (src === "manual") return { label: "Manual", tone: "vs-pill-blue" };
+    if (src === "caption-only") return { label: "Caption Only", tone: "vs-pill-amber" };
+    if (src === "none") return { label: "No Transcript Yet", tone: "vs-pill-amber" };
+    if (hasText) return { label: src && src !== "captured" ? src : "Spoken Transcript", tone: "vs-pill-green" };
+    return { label: "No Transcript Yet", tone: "vs-pill-amber" };
   }
 
   function buildFallbackBreakdown(row) {
@@ -937,8 +959,8 @@
           const btn = modal.querySelector("#vs-url-submit");
           const status = modal.querySelector("#vs-url-status");
           btn.disabled = true;
-          btn.textContent = "Fetching & analyzing…";
-          status.textContent = "Pulling live metadata and captions…";
+          btn.textContent = "Fetching & transcribing…";
+          status.textContent = "Pulling metadata, captions & spoken transcript (TokScript / Apify / Whisper)…";
           try {
             const res = await apiPost("/api/videos/analyze", {
               url,
@@ -949,26 +971,49 @@
               provider,
               workspaceProfile: ws,
             });
-            const v = res.video || {
-              shortCode: "vid_" + Date.now(),
-              url,
-              creator_username: handle || "custom",
-              caption: url,
-              transcript,
-              plays: 0,
-              ratio: 1,
+            const v = {
+              ...(res.video || {
+                shortCode: "vid_" + Date.now(),
+                url,
+                creator_username: handle || "custom",
+                caption: "",
+                transcript,
+                plays: 0,
+                ratio: 1,
+              }),
+              transcriptSource: res.transcriptSource || (res.video && res.video.transcriptSource) || (transcript ? "manual" : "none"),
+              transcriptMissing: Boolean(res.transcriptMissing || (res.video && res.video.transcriptMissing)),
+              fetchDiagnostics: res.fetchDiagnostics || (res.video && res.video.fetchDiagnostics) || "",
             };
             const st = getStudioState();
             const norm = normalizeRow(v, st.breakdownOverrides);
             if (typeof OL.addSingleVideo === "function") OL.addSingleVideo(norm);
             updateStudioState({ addedVideos: [norm, ...st.addedVideos.filter((x) => x.shortCode !== norm.shortCode)] });
-            toast(v.breakdown ? "Video analyzed & added to workspace library" : "Video added to workspace library", "success");
+            const missingMsg = res.transcriptMissing
+              ? readableText(res.message || res.fetchDiagnostics, "Could not pull spoken transcript automatically — fetch audio or paste transcript in the Transcript tab.")
+              : "";
+            if (res.transcriptMissing) {
+              toast(missingMsg, "info");
+            } else {
+              const srcInfo = formatTranscriptSource(norm);
+              toast(
+                v.breakdown
+                  ? `Video analyzed (${srcInfo.label}) & added to workspace library`
+                  : "Video added to workspace library",
+                "success"
+              );
+            }
             closeModal();
             if (typeof onAdded === "function") {
               onAdded(norm);
-            } else {
-              if (typeof OL.renderCurrentRoute === "function") OL.renderCurrentRoute();
-              openVideoBreakdown(norm);
+            } else if (typeof OL.renderCurrentRoute === "function") {
+              OL.renderCurrentRoute();
+            }
+            if (res.transcriptMissing || typeof onAdded !== "function") {
+              openVideoBreakdown(norm, null, {
+                initialTab: "transcript",
+                notice: missingMsg,
+              });
             }
           } catch (err) {
             status.innerHTML = `<span class="vs-err">${esc(readableText(err, "Could not analyze URL. Is the local server running on :4747?"))}</span>`;
@@ -1104,7 +1149,7 @@
     ].filter(Boolean).join("\n");
   }
 
-  function openVideoBreakdown(reelInput, listContext) {
+  function openVideoBreakdown(reelInput, listContext, opts) {
     const allRows = Array.isArray(listContext) && listContext.length ? listContext : getWorkspaceRows();
     const stInit = getStudioState();
     const resolved = typeof reelInput === "string"
@@ -1115,10 +1160,32 @@
     let idx = allRows.findIndex((r) => r.shortCode === current.shortCode);
     if (idx < 0) idx = 0;
 
-    let activeTab = "transcript";
+    let activeTab = (opts && opts.initialTab) || "transcript";
     let transcriptMode = "paragraph";
     let liveSeoData = null;
     let watchingFrames = false;
+    let transcribing = false;
+    let editingTranscript = false;
+    let transcriptNotice = (opts && opts.notice) || current.fetchDiagnostics || "";
+
+    const persistUpdatedReel = (updated) => {
+      const st = getStudioState();
+      const nextOverrides = updated.breakdown
+        ? { ...st.breakdownOverrides, [updated.shortCode]: updated.breakdown }
+        : st.breakdownOverrides;
+      current = normalizeRow(updated, nextOverrides);
+      const nextAdded = [current, ...(st.addedVideos || []).filter((x) => x.shortCode !== current.shortCode)];
+      updateStudioState({
+        breakdownOverrides: nextOverrides,
+        addedVideos: nextAdded,
+      });
+      if (typeof OL.addSingleVideo === "function") {
+        try { OL.addSingleVideo(current); } catch (_) {}
+      }
+      if (allRows[idx] && allRows[idx].shortCode === current.shortCode) {
+        allRows[idx] = current;
+      }
+    };
 
     const cleanupKeys = () => {
       if (breakdownKeyHandler) {
@@ -1151,6 +1218,10 @@
           <header class="vs-bd-header">
             <div class="vs-bd-title-wrap">
               <span class="vs-plat-pill vs-plat-${esc(getPlatform(current))}">${esc(platformLabel(getPlatform(current)))}</span>
+              ${(() => {
+                const trMeta = formatTranscriptSource(current);
+                return `<span class="vs-pill ${trMeta.tone}" id="vs-bd-header-tr-pill">${esc(trMeta.label)}</span>`;
+              })()}
               ${isAiAnalyzed(current) ? `<span class="vs-pill vs-pill-yellow">✦ AI Analyzed</span>` : ""}
               <h2 class="vs-bd-title">${esc((current.caption || current.hook || "Video Breakdown").slice(0, 110))}</h2>
             </div>
@@ -1236,7 +1307,11 @@
               </div>
 
               <div class="vs-bd-tab-body" id="vs-bd-tab-body">
-                ${renderBreakdownTabContent(activeTab, current, bd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames)}
+                ${renderBreakdownTabContent(activeTab, current, bd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames, {
+                  transcribing,
+                  editingTranscript,
+                  transcriptNotice,
+                })}
               </div>
             </section>
           </div>
@@ -1253,6 +1328,9 @@
         current = allRows[idx];
         liveSeoData = null;
         watchingFrames = false;
+        transcribing = false;
+        editingTranscript = false;
+        transcriptNotice = current.fetchDiagnostics || "";
         renderOverlay();
       };
 
@@ -1402,8 +1480,135 @@
           renderOverlay();
         });
       });
+      const doTranscribe = async (manualText) => {
+        if (transcribing) return;
+        const isManual = typeof manualText === "string";
+        const cleanManual = isManual ? manualText.trim() : "";
+        if (isManual && !cleanManual) {
+          toast("Paste spoken transcript text first", "error");
+          return;
+        }
+        transcribing = true;
+        renderOverlay();
+        try {
+          const ws = activeWorkspace();
+          const payload = {
+            shortCode: current.shortCode,
+            url: current.url || "",
+            platform: getPlatform(current),
+            workspace: ws.id,
+            workspaceProfile: ws,
+            reanalyze: true,
+          };
+          if (isManual) payload.transcript = cleanManual;
+          let res;
+          try {
+            res = await apiPost("/api/videos/transcribe", payload);
+          } catch (trErr) {
+            if (isManual) {
+              // Graceful fallback: save manual transcript locally and run Deep AI Breakdown directly
+              const nextReel = {
+                ...current,
+                transcript: cleanManual,
+                transcriptSource: "manual",
+                transcriptMissing: false,
+                hook: cleanManual.split(/(?<=[.!?])\s+/)[0]?.slice(0, 180) || current.hook,
+              };
+              const bdRes = await apiPost("/api/ai/breakdown", {
+                shortCode: current.shortCode,
+                provider: "auto",
+                workspaceProfile: ws,
+                reel: nextReel,
+              }).catch(() => null);
+              if (bdRes && bdRes.breakdown) nextReel.breakdown = bdRes.breakdown;
+              persistUpdatedReel(nextReel);
+              editingTranscript = false;
+              transcriptNotice = "";
+              toast(
+                bdRes && bdRes.breakdown
+                  ? "Manual transcript saved & Deep AI Breakdown updated"
+                  : "Manual transcript saved",
+                "success"
+              );
+              return;
+            }
+            throw trErr;
+          }
+
+          const mergedVideo = {
+            ...current,
+            ...(res && res.video && typeof res.video === "object" ? res.video : {}),
+          };
+          if (res && typeof res.transcript === "string" && res.transcript.trim()) {
+            mergedVideo.transcript = res.transcript.trim();
+          } else if (isManual) {
+            mergedVideo.transcript = cleanManual;
+          }
+          if (res && res.transcriptSource) {
+            mergedVideo.transcriptSource = res.transcriptSource;
+          } else if (isManual) {
+            mergedVideo.transcriptSource = "manual";
+          }
+          if (res && res.breakdown) {
+            mergedVideo.breakdown = res.breakdown;
+          }
+          const gotTranscript = Boolean((mergedVideo.transcript || "").trim());
+          mergedVideo.transcriptMissing = Boolean(res && res.transcriptMissing && !gotTranscript);
+          if (res && res.fetchDiagnostics) mergedVideo.fetchDiagnostics = res.fetchDiagnostics;
+          if (gotTranscript && (!mergedVideo.hook || mergedVideo.hook === "Untitled video" || mergedVideo.hook.startsWith("Video "))) {
+            mergedVideo.hook = mergedVideo.transcript.split(/(?<=[.!?])\s+/)[0]?.slice(0, 180) || mergedVideo.hook;
+          }
+          persistUpdatedReel(mergedVideo);
+
+          if (!gotTranscript || mergedVideo.transcriptMissing) {
+            transcriptNotice = readableText(
+              (res && (res.message || res.fetchDiagnostics)) || "",
+              "Could not pull spoken transcript automatically — paste the transcript below to run Deep AI Breakdown."
+            );
+            toast(transcriptNotice, "info");
+          } else {
+            transcriptNotice = "";
+            editingTranscript = false;
+            const srcLabel = formatTranscriptSource(current).label;
+            toast(
+              mergedVideo.breakdown
+                ? `Transcript captured (${srcLabel}) & Deep AI Breakdown updated`
+                : `Transcript captured (${srcLabel})`,
+              "success"
+            );
+          }
+        } catch (err) {
+          const msg = readableText(err, "Could not transcribe audio — paste transcript below or check server");
+          transcriptNotice = msg;
+          toast(msg, "error");
+        } finally {
+          transcribing = false;
+          renderOverlay();
+        }
+      };
+
       overlay.querySelector("#vs-copy-transcript")?.addEventListener("click", () => {
         copyText(current.transcript || current.caption || "", "Transcript copied");
+      });
+      overlay.querySelector("#vs-tr-fetch-btn")?.addEventListener("click", () => doTranscribe());
+      overlay.querySelector("#vs-tr-alert-fetch")?.addEventListener("click", () => doTranscribe());
+      overlay.querySelector("#vs-tr-edit-toggle")?.addEventListener("click", () => {
+        editingTranscript = !editingTranscript;
+        renderOverlay();
+        if (editingTranscript) overlay.querySelector("#vs-tr-manual-input")?.focus();
+      });
+      overlay.querySelector("#vs-tr-alert-paste")?.addEventListener("click", () => {
+        editingTranscript = true;
+        renderOverlay();
+        overlay.querySelector("#vs-tr-manual-input")?.focus();
+      });
+      overlay.querySelector("#vs-tr-manual-cancel")?.addEventListener("click", () => {
+        editingTranscript = false;
+        renderOverlay();
+      });
+      overlay.querySelector("#vs-tr-manual-save")?.addEventListener("click", () => {
+        const val = overlay.querySelector("#vs-tr-manual-input")?.value || "";
+        doTranscribe(val);
       });
       overlay.querySelector("#vs-vis-capture-first")?.addEventListener("click", doCaptureClip);
       overlay.querySelector("#vs-vis-watch-frames")?.addEventListener("click", async () => {
@@ -1476,23 +1681,65 @@
     renderOverlay();
   }
 
-  function renderBreakdownTabContent(tab, reel, bd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames) {
+  function renderBreakdownTabContent(tab, reel, bd, transcriptMode, seoEval, autoTags, watchFramesData, watchingFrames, trState) {
     if (tab === "transcript") {
+      const ts = trState || {};
       const tr = (reel.transcript || "").trim();
       const words = tr ? tr.split(/\s+/).filter(Boolean).length : 0;
       const beats = Array.isArray(bd.beats) && bd.beats.length ? bd.beats : [];
+      const trMeta = formatTranscriptSource(reel);
+      const showMissingBanner = !tr || reel.transcriptMissing || Boolean(ts.transcriptNotice);
       return `
+        ${showMissingBanner ? `
+          <div class="vs-card-box vs-tint-butter vs-mb-12" id="vs-tr-missing-alert">
+            <div class="vs-row-between vs-wrap" style="gap:10px;">
+              <div style="flex:1;min-width:220px;">
+                <strong>${tr ? "Transcript Notice" : "No Spoken Transcript Captured Yet"}</strong>
+                <div class="vs-muted-sm vs-mt-4">${esc(ts.transcriptNotice || reel.fetchDiagnostics || "Fetch spoken audio automatically via TokScript / YouTube captions / Whisper, or paste the transcript below to run a real Deep AI Breakdown.")}</div>
+              </div>
+              <div class="vs-row-gap-xs vs-wrap">
+                <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-tr-alert-fetch" ${ts.transcribing ? "disabled" : ""}>
+                  ${ts.transcribing ? "⏳ Transcribing…" : "🎙 Fetch / Transcribe Spoken Audio"}
+                </button>
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-tr-alert-paste" ${ts.transcribing ? "disabled" : ""}>✎ Paste Transcript</button>
+              </div>
+            </div>
+          </div>
+        ` : ""}
         <div class="vs-card-box">
-          <div class="vs-row-between vs-mb-12">
-            <div class="vs-row-gap">
+          <div class="vs-row-between vs-wrap vs-mb-12" style="gap:8px;">
+            <div class="vs-row-gap vs-wrap">
               <span class="vs-pill vs-pill-neutral">${words} words</span>
+              <span class="vs-pill ${trMeta.tone}" id="vs-tr-source-pill">Source: ${esc(trMeta.label)}</span>
               <div class="vs-seg">
                 <button type="button" class="${transcriptMode === "paragraph" ? "active" : ""}" data-tr-mode="paragraph">Paragraph View</button>
                 <button type="button" class="${transcriptMode === "beats" ? "active" : ""}" data-tr-mode="beats">Beat-by-Beat View</button>
               </div>
             </div>
-            <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-copy-transcript">Copy Transcript</button>
+            <div class="vs-row-gap-xs vs-wrap">
+              <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-tr-fetch-btn" ${ts.transcribing ? "disabled" : ""}>
+                ${ts.transcribing ? "⏳ Transcribing…" : "🎙 Fetch / Transcribe Spoken Audio"}
+              </button>
+              <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-tr-edit-toggle" ${ts.transcribing ? "disabled" : ""}>
+                ${ts.editingTranscript ? "Close Editor" : "✎ Paste / Edit"}
+              </button>
+              <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-copy-transcript">Copy Transcript</button>
+            </div>
           </div>
+          ${ts.editingTranscript ? `
+            <div class="vs-subcard vs-stack-sm vs-mb-12" id="vs-tr-manual-box">
+              <label class="vs-field">
+                <span>Paste or Edit Spoken Transcript (runs Deep AI Breakdown immediately on save)</span>
+                <textarea id="vs-tr-manual-input" rows="5" placeholder="Paste the full spoken transcript here…">${esc(tr)}</textarea>
+              </label>
+              <div class="vs-row-end vs-row-gap-xs">
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-tr-manual-cancel" ${ts.transcribing ? "disabled" : ""}>Cancel</button>
+                <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-tr-manual-save" ${ts.transcribing ? "disabled" : ""}>
+                  ${ts.transcribing ? "⏳ Saving & Analyzing…" : "Save Transcript & Re-Analyze"}
+                </button>
+              </div>
+            </div>
+          ` : ""}
           ${transcriptMode === "beats" && beats.length
             ? `<div class="vs-beats-list">
                 ${beats.map((b) => `
@@ -1504,7 +1751,7 @@
                     <p>${esc(b.text || "")}</p>
                   </div>`).join("")}
               </div>`
-            : `<div class="vs-transcript-text">${tr ? esc(tr) : `<span class="vs-muted-sm">No spoken transcript captured yet for this video.</span>`}</div>`
+            : `<div class="vs-transcript-text">${tr ? esc(tr) : `<span class="vs-muted-sm">No spoken transcript captured yet for this video. Click <strong>🎙 Fetch / Transcribe Spoken Audio</strong> or <strong>✎ Paste / Edit</strong> above.</span>`}</div>`
           }
         </div>
         <div class="vs-card-box vs-mt-12">

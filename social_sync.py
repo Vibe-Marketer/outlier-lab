@@ -921,17 +921,210 @@ def sync_social_account(platform, handle_or_url, workspace_id="aisimple", role="
     return record
 
 
-def fetch_single_video(url):
-    """
-    Auto-fetch metadata and spoken captions/transcript for ANY YouTube, TikTok,
-    Facebook, or Instagram video URL using yt-dlp (zero API key required).
-    """
-    raw_url = (url or "").strip()
-    plat = detect_platform_from_url(raw_url) or "instagram"
+def _load_env_var(name):
+    val = (os.environ.get(name) or "").strip()
+    if val:
+        return val
+    env_file = ROOT / ".env"
+    if env_file.exists():
+        try:
+            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == name:
+                    return v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    return ""
+
+
+def clean_video_url(raw_url, platform=""):
+    """Strip tracking query params (?bqrl=, ?igsh=, ?utm_*, etc.) while preserving canonical video URL."""
+    raw = (raw_url or "").strip()
+    if not raw:
+        return ""
+    plat = platform or detect_platform_from_url(raw) or ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw
+    host = (parts.netloc or "").lower()
+    p = parts.path or ""
+
+    if plat == "instagram" or "instagram.com" in host:
+        m = re.search(r"/(reel|reels|p|tv)/([A-Za-z0-9_-]+)", p)
+        if m:
+            kind = "p" if m.group(1) == "p" else "reel"
+            return f"https://www.instagram.com/{kind}/{m.group(2)}/"
+        return f"https://www.instagram.com{p.rstrip('/')}/"
+
+    if plat == "youtube" or "youtube.com" in host or "youtu.be" in host:
+        if "youtu.be" in host:
+            vid = p.strip("/").split("/")[0]
+            if vid:
+                return f"https://www.youtube.com/watch?v={vid}"
+        m_sh = re.search(r"/shorts/([A-Za-z0-9_-]{6,20})", p)
+        if m_sh:
+            return f"https://www.youtube.com/shorts/{m_sh.group(1)}"
+        qs = urllib.parse.parse_qs(parts.query)
+        if qs.get("v"):
+            return f"https://www.youtube.com/watch?v={qs['v'][0]}"
+        return urllib.parse.urlunsplit((parts.scheme or "https", parts.netloc, p, "", ""))
+
+    if plat == "tiktok" or "tiktok.com" in host:
+        return urllib.parse.urlunsplit((parts.scheme or "https", parts.netloc, p.rstrip("/"), "", ""))
+
+    if plat == "facebook" or "facebook.com" in host or "fb.watch" in host:
+        qs = urllib.parse.parse_qs(parts.query)
+        keep = {k: qs[k][0] for k in ("v",) if k in qs}
+        return urllib.parse.urlunsplit((parts.scheme or "https", parts.netloc, p.rstrip("/"), urllib.parse.urlencode(keep), ""))
+
+    return raw
+
+
+def extract_video_shortcode(raw_url, platform=""):
+    """Extract canonical shortCode (e.g. exact IG shortCode DeurFmpSPVd, yt_<id>, tt_<id>, fb_<id>)."""
+    raw = (raw_url or "").strip()
+    plat = platform or detect_platform_from_url(raw) or "instagram"
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        parts = urllib.parse.urlsplit("")
+    p = parts.path or ""
+
+    if plat == "instagram":
+        m = re.search(r"/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,30})", p)
+        if m:
+            return m.group(1)
+
+    if plat == "youtube":
+        if "youtu.be" in (parts.netloc or "").lower():
+            vid = p.strip("/").split("/")[0]
+            if re.fullmatch(r"[A-Za-z0-9_-]{6,20}", vid):
+                return f"yt_{vid}"
+        m_sh = re.search(r"/shorts/([A-Za-z0-9_-]{6,20})", p)
+        if m_sh:
+            return f"yt_{m_sh.group(1)}"
+        qs = urllib.parse.parse_qs(parts.query)
+        if qs.get("v") and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", qs["v"][0]):
+            return f"yt_{qs['v'][0]}"
+
+    if plat == "tiktok":
+        m = re.search(r"/video/(\d+)", p)
+        if m:
+            return f"tt_{m.group(1)}"
+
+    if plat == "facebook":
+        m = re.search(r"/(?:reel|videos)/(\d+)", p)
+        if m:
+            return f"fb_{m.group(1)}"
+
+    return f"{plat[:2]}_{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:10]}"
+
+
+def _fetch_tokscript_single(clean_url, plat):
+    """Fetch transcript + metadata via authenticated TokScript MCP (IG / TikTok / YouTube)."""
+    tool_map = {
+        "instagram": "get_instagram_transcript",
+        "tiktok": "get_tiktok_transcript",
+        "youtube": "get_youtube_transcript",
+    }
+    tool_name = tool_map.get(plat)
+    if not tool_name:
+        return None, ""
+    try:
+        from tokscript import TokScript, load_key as load_ts_key
+        if not load_ts_key():
+            return None, "TokScript key not configured"
+        ts = TokScript()
+        raw = ts.call(tool_name, video_url=clean_url, format="text")
+        if not isinstance(raw, dict):
+            return None, "TokScript returned non-dict response"
+        author = raw.get("author") if isinstance(raw.get("author"), dict) else {}
+        stats = raw.get("stats") if isinstance(raw.get("stats"), dict) else {}
+        transcript = str(raw.get("transcript") or "").strip()
+        # Clean WEBVTT/SRT timestamps if present
+        if "-->" in transcript or transcript.startswith("WEBVTT"):
+            transcript = _parse_vtt_to_text(transcript)
+        title_or_cap = str(raw.get("title") or raw.get("caption") or "").strip()
+        first_line = title_or_cap.splitlines()[0].strip()[:140] if title_or_cap else ""
+        creator = str(author.get("username") or author.get("handle") or author.get("displayName") or "").lstrip("@").strip()
+        creator_name = str(author.get("displayName") or author.get("name") or (f"@{creator}" if creator else "")).strip()
+        dur_raw = raw.get("duration")
+        duration = int(round(float(dur_raw))) if dur_raw not in (None, "", 0) else 0
+        return {
+            "creator_username": creator,
+            "creator_name": creator_name,
+            "title": first_line,
+            "caption": title_or_cap,
+            "transcript": transcript,
+            "transcriptSource": "tokscript" if transcript else "",
+            "plays": _parse_compact_num(stats.get("views") or stats.get("plays") or 0),
+            "likes": _parse_compact_num(stats.get("likes") or 0),
+            "comments": _parse_compact_num(stats.get("comments") or 0),
+            "duration": duration,
+            "thumbUrl": str(raw.get("thumbnail") or raw.get("cover") or "").strip(),
+            "publishDate": str(raw.get("publishDate") or "").strip(),
+            "hashtags": raw.get("hashtags") if isinstance(raw.get("hashtags"), list) else [],
+        }, ""
+    except Exception as exc:
+        return None, f"TokScript: {str(exc)[:140]}"
+
+
+def _fetch_apify_instagram_single(clean_url, timeout=28):
+    """Fetch exact Instagram Reel/Post stats, caption, thumbnail, and videoUrl via Apify."""
+    token = _load_env_var("APIFY_TOKEN")
+    if not token:
+        return None, "Apify token not configured"
+    endpoint = "https://api.apify.com/v2/acts/apify~instagram-scraper/run-sync-get-dataset-items?maxTotalChargeUsd=0.05"
+    body = {
+        "directUrls": [clean_url],
+        "resultsType": "posts",
+        "resultsLimit": 1,
+    }
+    try:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            items = json.load(resp)
+        if not isinstance(items, list) or not items:
+            return None, "Apify returned no post items"
+        item = items[0] if isinstance(items[0], dict) else {}
+        if item.get("error"):
+            return None, f"Apify: {str(item.get('error'))[:120]}"
+        caption = str(item.get("caption") or "").strip()
+        first_line = caption.splitlines()[0].strip()[:140] if caption else ""
+        creator = str(item.get("ownerUsername") or "").lstrip("@").strip()
+        dur_raw = item.get("videoDuration") or 0
+        return {
+            "shortCode": str(item.get("shortCode") or "").strip(),
+            "creator_username": creator,
+            "creator_name": str(item.get("ownerFullName") or (f"@{creator}" if creator else "")).strip(),
+            "title": first_line,
+            "caption": caption,
+            "transcript": str(item.get("transcript") or "").strip(),
+            "plays": int(item.get("videoPlayCount") or item.get("videoViewCount") or 0),
+            "likes": int(item.get("likesCount") or 0),
+            "comments": int(item.get("commentsCount") or 0),
+            "duration": int(round(float(dur_raw))) if dur_raw else 0,
+            "thumbUrl": str(item.get("displayUrl") or "").strip(),
+            "videoUrl": str(item.get("videoUrl") or "").strip(),
+        }, ""
+    except Exception as exc:
+        return None, f"Apify: {str(exc)[:140]}"
+
+
+def _fetch_ytdlp_single(clean_url, plat, timeout=40):
+    """Fetch metadata + VTT captions via yt-dlp (including optional OUTLIER_COOKIES_BROWSER)."""
     ytdlp = _ytdlp_bin()
     if not ytdlp:
-        return {"platform": plat, "url": raw_url, "error": "yt-dlp not installed"}
-
+        return None, "yt-dlp not installed"
     with tempfile.TemporaryDirectory(prefix="outlier_vid_") as td:
         cmd = [
             ytdlp,
@@ -947,11 +1140,13 @@ def fetch_single_video(url):
         cookies_browser = os.environ.get("OUTLIER_COOKIES_BROWSER", "").strip()
         if cookies_browser:
             cmd += ["--cookies-from-browser", cookies_browser]
-        cmd.append(raw_url)
+        cmd.append(clean_url)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=55, env=_ytdlp_env())
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_ytdlp_env())
         except subprocess.TimeoutExpired:
-            return {"platform": plat, "url": raw_url, "error": "Timed out fetching video metadata"}
+            return None, "yt-dlp timed out"
+        except OSError as exc:
+            return None, f"yt-dlp error: {exc}"
 
         meta = {}
         for line in proc.stdout.splitlines():
@@ -963,39 +1158,333 @@ def fetch_single_video(url):
                 except json.JSONDecodeError:
                     pass
 
-        # Collect auto-subtitles / captions if yt-dlp wrote a .vtt
         transcript = ""
         for vtt in sorted(Path(td).glob("*.vtt")):
             transcript = _parse_vtt_to_text(vtt.read_text(errors="ignore"))
             if transcript:
                 break
 
-        if not meta:
-            return {"platform": plat, "url": raw_url, "transcript": transcript, "error": (proc.stderr or "").strip()[:200]}
+        if not meta and not transcript:
+            err = (proc.stderr or "").strip().splitlines()
+            return None, f"yt-dlp: {(err[-1] if err else 'no metadata')[:140]}"
 
-        vid = str(meta.get("id") or hashlib.sha1(raw_url.encode()).hexdigest()[:10])
-        creator = (meta.get("uploader_id") or meta.get("channel") or meta.get("uploader") or "creator").lstrip("@")
+        creator = (meta.get("uploader_id") or meta.get("channel") or meta.get("uploader") or "").lstrip("@").strip()
         title = (meta.get("title") or "").strip()
         desc = (meta.get("description") or "").strip()
         follower_count = _extract_follower_count(meta)
         return {
-            "shortCode": f"{plat[:2]}_{vid}",
-            "platform": plat,
-            "url": meta.get("webpage_url") or raw_url,
+            "url": meta.get("webpage_url") or clean_url,
             "creator_username": creator,
-            "creator_name": meta.get("channel") or meta.get("uploader") or f"@{creator}",
+            "creator_name": meta.get("channel") or meta.get("uploader") or (f"@{creator}" if creator else ""),
             "title": title,
             "caption": desc or title,
             "transcript": transcript,
-            "transcript_source": "yt-dlp-captions" if transcript else ("caption" if (desc or title) else "none"),
+            "transcriptSource": "yt-dlp-captions" if transcript else "",
             "plays": int(meta.get("view_count") or 0),
             "likes": int(meta.get("like_count") or 0),
             "comments": int(meta.get("comment_count") or 0),
             "duration": int(round(float(meta.get("duration") or 0))) if meta.get("duration") else 0,
             "followerCount": follower_count,
             "followers": _format_compact_num(follower_count),
-            "thumbUrl": meta.get("thumbnail") or "",
+            "thumbUrl": str(meta.get("thumbnail") or "").strip(),
+            "videoUrl": str(meta.get("url") or "").strip() if str(meta.get("ext") or "") == "mp4" else "",
+        }, ""
+
+
+def _fetch_oembed_fallback(clean_url, plat):
+    """Lightweight oEmbed fallback for YouTube/TikTok when yt-dlp/APIs fail."""
+    oembed_url = ""
+    if plat == "youtube":
+        oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(clean_url, safe='')}&format=json"
+    elif plat == "tiktok":
+        oembed_url = f"https://www.tiktok.com/oembed?url={urllib.parse.quote(clean_url, safe='')}"
+    if not oembed_url:
+        return None
+    try:
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.load(resp)
+        if not isinstance(data, dict):
+            return None
+        title = str(data.get("title") or "").strip()
+        author = str(data.get("author_name") or "").strip()
+        return {
+            "title": title,
+            "caption": title,
+            "creator_username": author.lstrip("@"),
+            "creator_name": author,
+            "thumbUrl": str(data.get("thumbnail_url") or "").strip(),
         }
+    except Exception:
+        return None
+
+
+def _transcribe_mp4_via_openai_whisper(mp4_path):
+    """Transcribe a local MP4 via OpenAI Whisper API if OPENAI_API_KEY is available."""
+    key = _load_env_var("OPENAI_API_KEY")
+    if not key:
+        return ""
+    p = Path(mp4_path)
+    if not p.is_file() or p.stat().st_size > 24 * 1024 * 1024:
+        return ""
+    boundary = f"----OutlierLabWhisper{int(time.time() * 1000)}"
+    raw_bytes = p.read_bytes()
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n".encode(),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\ntext\r\n".encode(),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{p.name}\"\r\nContent-Type: video/mp4\r\n\r\n".encode(),
+        raw_bytes,
+        f"\r\n--{boundary}--\r\n".encode(),
+    ]
+    body = b"".join(parts)
+    try:
+        req = urllib.request.Request(
+            "https://api.openai.com/v1/audio/transcriptions",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.read().decode("utf-8", errors="ignore").strip()[:12000]
+    except Exception:
+        return ""
+
+
+def _transcribe_mp4_via_gemini(mp4_path):
+    """Transcribe a local MP4 via Gemini 2.5 Flash multimodal API if GEMINI_API_KEY is available."""
+    key = _load_env_var("GEMINI_API_KEY")
+    if not key:
+        return ""
+    p = Path(mp4_path)
+    if not p.is_file() or p.stat().st_size > 16 * 1024 * 1024:
+        return ""
+    import base64
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": "Transcribe all spoken words in this video verbatim as plain text. Return only the spoken transcript with no commentary."},
+                {"inline_data": {"mime_type": "video/mp4", "data": b64}},
+            ]
+        }]
+    }
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={urllib.parse.quote(key, safe='')}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.load(resp)
+        cands = data.get("candidates") or []
+        parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+        text = " ".join(str(pt.get("text") or "") for pt in parts).strip()
+        return text[:12000]
+    except Exception:
+        return ""
+
+
+def _merge_video_fields(dst, src):
+    """Merge non-empty fields from src into dst without clobbering richer existing values."""
+    if not isinstance(src, dict):
+        return
+    for key in ("creator_username", "creator_name", "title", "caption", "thumbUrl", "videoUrl", "publishDate"):
+        if src.get(key) and not dst.get(key):
+            dst[key] = src[key]
+    # Prefer longer/richer caption if incoming caption is substantially longer than a 1-line title
+    if src.get("caption") and len(str(src["caption"])) > len(str(dst.get("caption") or "")) + 20:
+        dst["caption"] = src["caption"]
+    for num_key in ("plays", "likes", "comments", "duration", "followerCount"):
+        val = int(src.get(num_key) or 0)
+        if val > int(dst.get(num_key) or 0):
+            dst[num_key] = val
+    if src.get("followers") and not dst.get("followers"):
+        dst["followers"] = src["followers"]
+    if src.get("hashtags") and not dst.get("hashtags"):
+        dst["hashtags"] = src["hashtags"]
+    if src.get("transcript") and not dst.get("transcript"):
+        dst["transcript"] = str(src["transcript"]).strip()
+        if src.get("transcriptSource"):
+            dst["transcriptSource"] = src["transcriptSource"]
+
+
+def fetch_single_video(url, enrich_stats=True):
+    """
+    Bulletproof multi-source metadata + spoken transcript waterfall for Instagram,
+    YouTube/Shorts, TikTok, and Facebook video URLs:
+      1. Clean URL & exact shortCode normalization (strips ?bqrl=, ?igsh=, etc.)
+      2. TokScript MCP (IG/TikTok/YT spoken transcript + metadata)
+      3. Apify Instagram Scraper (real IG plays/likes/comments/caption/videoUrl/thumb)
+      4. yt-dlp (metadata + VTT auto/manual subtitles + optional browser cookies) + oEmbed
+      5. Captured MP4 -> local Whisper / OpenAI Whisper API / Gemini audio transcription
+    """
+    raw_url = (url or "").strip()
+    plat = detect_platform_from_url(raw_url) or "instagram"
+    clean_url = clean_video_url(raw_url, plat)
+    short_code = extract_video_shortcode(clean_url, plat)
+    diagnostics = []
+
+    result = {
+        "shortCode": short_code,
+        "platform": plat,
+        "url": clean_url or raw_url,
+        "creator_username": "",
+        "creator_name": "",
+        "title": "",
+        "caption": "",
+        "transcript": "",
+        "transcriptSource": "none",
+        "fetchDiagnostics": "",
+        "plays": 0,
+        "likes": 0,
+        "comments": 0,
+        "duration": 0,
+        "followerCount": 0,
+        "followers": "",
+        "thumbUrl": "",
+        "videoUrl": "",
+    }
+
+    if plat == "instagram":
+        # 1. TokScript first — fast, gets spoken transcript + caption + author + duration + R2 thumb
+        ts_data, ts_err = _fetch_tokscript_single(clean_url, plat)
+        if ts_data:
+            _merge_video_fields(result, ts_data)
+        elif ts_err:
+            diagnostics.append(ts_err)
+
+        # 2. Apify Instagram Scraper — fills missing plays/comments/videoUrl/caption/thumb
+        need_apify = (
+            not result["caption"]
+            or not result["thumbUrl"]
+            or not result["transcript"]
+            or (enrich_stats and result["plays"] <= 0)
+        )
+        if need_apify:
+            ap_data, ap_err = _fetch_apify_instagram_single(clean_url)
+            if ap_data:
+                if ap_data.get("shortCode"):
+                    result["shortCode"] = ap_data["shortCode"]
+                _merge_video_fields(result, ap_data)
+            elif ap_err:
+                diagnostics.append(ap_err)
+
+        # 3. yt-dlp fallback only if still missing transcript or metadata
+        if not result["transcript"] or not result["caption"]:
+            yt_data, yt_err = _fetch_ytdlp_single(clean_url, plat, timeout=25)
+            if yt_data:
+                _merge_video_fields(result, yt_data)
+            elif yt_err:
+                diagnostics.append(yt_err)
+
+    elif plat == "youtube":
+        # 1. yt-dlp first on YouTube (fast, $0, gets exact views/likes/duration + VTT captions)
+        yt_data, yt_err = _fetch_ytdlp_single(clean_url, plat, timeout=40)
+        if yt_data:
+            _merge_video_fields(result, yt_data)
+        elif yt_err:
+            diagnostics.append(yt_err)
+
+        # 2. TokScript YouTube fallback if spoken transcript is still empty
+        if not result["transcript"]:
+            ts_data, ts_err = _fetch_tokscript_single(clean_url, plat)
+            if ts_data:
+                _merge_video_fields(result, ts_data)
+            elif ts_err:
+                diagnostics.append(ts_err)
+
+        # 3. oEmbed fallback if title/thumb missing
+        if not result["title"] or not result["thumbUrl"]:
+            oe = _fetch_oembed_fallback(clean_url, plat)
+            if oe:
+                _merge_video_fields(result, oe)
+
+    else:
+        # TikTok / Facebook / other
+        if plat == "tiktok":
+            ts_data, ts_err = _fetch_tokscript_single(clean_url, plat)
+            if ts_data:
+                _merge_video_fields(result, ts_data)
+            elif ts_err:
+                diagnostics.append(ts_err)
+
+        if not result["transcript"] or not result["caption"] or result["plays"] <= 0:
+            yt_data, yt_err = _fetch_ytdlp_single(clean_url, plat, timeout=35)
+            if yt_data:
+                _merge_video_fields(result, yt_data)
+            elif yt_err:
+                diagnostics.append(yt_err)
+
+        if not result["title"] and plat == "tiktok":
+            oe = _fetch_oembed_fallback(clean_url, plat)
+            if oe:
+                _merge_video_fields(result, oe)
+
+    # 4. Spoken Transcript Audio Waterfall if transcript is STILL empty
+    if not result["transcript"]:
+        clip_path = None
+        try:
+            import media_capture
+            cap = media_capture.capture_video_clip(
+                result["shortCode"],
+                url=result["url"],
+                platform=plat,
+                video_url=result.get("videoUrl") or "",
+                thumb_url=result.get("thumbUrl") or "",
+            )
+            if isinstance(cap, dict) and cap.get("ok") and cap.get("clip"):
+                candidate = ROOT / cap["clip"]
+                if candidate.is_file():
+                    clip_path = candidate
+        except Exception as exc:
+            diagnostics.append(f"MP4 capture: {str(exc)[:100]}")
+
+        if clip_path:
+            # 4a. Local Whisper (mlx_whisper / whisper CLI)
+            try:
+                import reel_analyzer
+                local_txt = reel_analyzer.transcribe_draft_local(clip_path)
+                if local_txt:
+                    result["transcript"] = local_txt
+                    result["transcriptSource"] = "whisper-local"
+            except Exception as exc:
+                diagnostics.append(f"Whisper local: {str(exc)[:100]}")
+
+            # 4b. OpenAI Whisper API
+            if not result["transcript"]:
+                oa_txt = _transcribe_mp4_via_openai_whisper(clip_path)
+                if oa_txt:
+                    result["transcript"] = oa_txt
+                    result["transcriptSource"] = "openai-whisper"
+
+            # 4c. Gemini multimodal audio/video transcription
+            if not result["transcript"]:
+                gm_txt = _transcribe_mp4_via_gemini(clip_path)
+                if gm_txt:
+                    result["transcript"] = gm_txt
+                    result["transcriptSource"] = "gemini-audio"
+
+    # Finalize transcriptSource & diagnostics cleanly
+    if result["transcript"]:
+        if result["transcriptSource"] in ("", "none", "caption-only"):
+            result["transcriptSource"] = "tokscript"
+    elif result["caption"] or result["title"]:
+        result["transcriptSource"] = "caption-only"
+    else:
+        result["transcriptSource"] = "none"
+
+    result["transcript_source"] = result["transcriptSource"]
+    if not result["creator_username"]:
+        result["creator_username"] = "custom"
+    if not result["title"] and result["caption"]:
+        result["title"] = result["caption"].splitlines()[0].strip()[:140]
+    result["fetchDiagnostics"] = "; ".join(diagnostics[:4]) if (diagnostics and not result["transcript"]) else ""
+    return result
 
 
 # ──────────────────── FREE LIVE CREATOR DISCOVERY ($0) ────────────────────

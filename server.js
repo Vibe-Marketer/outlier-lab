@@ -46,6 +46,12 @@ import {
   removeWorkspaceMember,
   sanitizeZeroDrivePath,
 } from './zerodrive-adapter.js';
+import {
+  cleanVideoUrl,
+  detectPlatformFromUrl,
+  extractVideoShortcode,
+  fetchSingleVideo,
+} from './video-extractor.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1877,35 +1883,296 @@ app.post('/api/health/test', async (req, res) => {
   });
 });
 
+async function generateBreakdownForVideo(entry, { provider = 'auto', routingConfig = null, workspaceProfile = null } = {}) {
+  const brainText = formatBrainContext(workspaceProfile);
+  const system = [
+    'Analyze the provided short-form video and return strictly valid JSON with keys:',
+    '{ "summary": string, "idea": { "coreAngle": string, "whyItWorked": string }, "hook": { "openingLine": string, "madLib": string, "alignment": string }, "storytelling": { "format": string, "tactics": string[] }, "visual": { "layout": string, "pacing": string }, "kennedyAudit": { "archetype": string, "score": number, "notes": string } }',
+    brainText ? `\nWorkspace Context:\n${brainText}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const prompt = `Break down this video:\n${JSON.stringify(
+    {
+      shortCode: entry.shortCode || '',
+      creator: entry.creator_username || '',
+      title: String(entry.title || '').slice(0, 200),
+      caption: String(entry.caption || '').slice(0, 1500),
+      transcript: String(entry.transcript || '').slice(0, 6000),
+      plays: entry.plays || 0,
+      likes: entry.likes || 0,
+      duration: entry.duration || 0,
+    },
+    null,
+    2
+  )}`;
+  const out = await runTextCompletion({
+    provider: String(provider || 'auto'),
+    routingConfig,
+    system,
+    prompt,
+    jsonMode: true,
+  });
+  return { breakdown: extractJsonFromText(out.text) || { summary: out.text }, engine: out.engine };
+}
+
 app.post('/api/videos/analyze', async (req, res) => {
-  const url = String(req.body?.url || '').trim();
-  if (!url || !/^https?:\/\//i.test(url)) {
+  const rawUrl = String(req.body?.url || '').trim();
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
     return res.status(400).json({ ok: false, message: 'Provide a valid video URL.' });
   }
-  const shortCode = req.body?.id || `vid_${Date.now()}`;
+  const manualTranscript = String(req.body?.transcript || '').trim();
+  const platform = String(req.body?.platform || detectPlatformFromUrl(rawUrl) || 'instagram').slice(0, 24);
+  const cleanUrl = cleanVideoUrl(rawUrl, platform) || rawUrl;
+  const extractedSc = extractVideoShortcode(cleanUrl, platform);
+
+  let fetched = {};
+  if (!manualTranscript || req.body?.autoFetch !== false) {
+    try {
+      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true });
+    } catch (err) {
+      fetched = { fetchDiagnostics: String(err?.message || err).slice(0, 180) };
+    }
+  }
+
+  const transcript = (manualTranscript || String(fetched.transcript || '').trim()).slice(0, 12000);
+  const caption = String(fetched.caption || fetched.title || '').trim();
+  const title = String(fetched.title || (caption ? caption.split(/\r?\n/)[0].trim().slice(0, 140) : '')).trim();
+  const transcriptSource = manualTranscript
+    ? 'manual'
+    : fetched.transcriptSource || (caption || title ? 'caption-only' : 'none');
+  const fetchDiagnostics = String(fetched.fetchDiagnostics || '').trim();
+  const shortCode = String(fetched.shortCode || extractedSc || req.body?.id || `vid_${Date.now()}`);
+  const creator =
+    (fetched.creator_username && fetched.creator_username !== 'custom' ? fetched.creator_username : '') ||
+    String(req.body?.tag || 'custom').replace(/^@+/, '');
+
   const entry = {
     id: shortCode,
     shortCode,
-    url,
-    platform: String(req.body?.platform || 'instagram').slice(0, 24),
+    url: fetched.url || cleanUrl,
+    platform: fetched.platform || platform,
     workspace: String(req.body?.workspace || 'aisimple').slice(0, 60),
-    tag: String(req.body?.tag || '').slice(0, 80),
-    creator_username: String(req.body?.tag || 'custom').replace(/^@+/, ''),
-    title: '',
-    caption: '',
-    transcript: String(req.body?.transcript || '').slice(0, 12000),
-    plays: 0,
-    likes: 0,
-    comments: 0,
-    duration: 0,
-    thumbUrl: '',
+    tag: String(req.body?.tag || fetched.creator_username || '').slice(0, 80),
+    creator_username: creator,
+    title,
+    caption,
+    transcript,
+    transcriptSource,
+    fetchDiagnostics,
+    plays: Number(fetched.plays || 0) || 0,
+    likes: Number(fetched.likes || 0) || 0,
+    comments: Number(fetched.comments || 0) || 0,
+    duration: Number(fetched.duration || 0) || 0,
+    thumbUrl: String(fetched.thumbUrl || ''),
+    videoUrl: String(fetched.videoUrl || ''),
     createdAt: new Date().toISOString(),
   };
+
+  const hasAnalyzableText = Boolean(transcript || caption || title);
+  const transcriptMissing = !hasAnalyzableText;
+  const config = await loadConfig();
+
+  // NEVER hallucinate an "Untitled video" breakdown when no transcript/caption/title was extracted!
+  if (hasAnalyzableText && req.body?.provider) {
+    try {
+      const { breakdown, engine } = await generateBreakdownForVideo(entry, {
+        provider: String(req.body.provider || 'auto'),
+        routingConfig: config.aiRouting,
+        workspaceProfile: req.body?.workspaceProfile || null,
+      });
+      entry.breakdown = breakdown;
+      entry.aiEngine = engine;
+    } catch (err) {
+      entry.aiError = String(err?.message || 'Breakdown failed').slice(0, 200);
+    }
+  }
+
+  const saved = Array.isArray(config.singleVideos) ? config.singleVideos : [];
+  config.singleVideos = [
+    entry,
+    ...saved.filter((v) => v.shortCode !== shortCode && cleanVideoUrl(v.url || '', v.platform || '') !== cleanUrl),
+  ].slice(0, 100);
+  await saveConfig(config);
+
+  const message = transcriptMissing
+    ? `Could not pull spoken transcript or caption automatically (${fetchDiagnostics || 'platform returned login-gated or empty metadata'}). Capture MP4 or paste transcript to run Deep AI Breakdown.`
+    : '';
+
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    video: entry,
+    singleVideos: config.singleVideos,
+    transcriptSource,
+    transcriptMissing,
+    fetchDiagnostics,
+    message,
+  });
+});
+
+app.post('/api/videos/transcribe', async (req, res) => {
+  const data = req.body || {};
+  let shortCode = String(data.shortCode || '').trim();
+  let rawUrl = String(data.url || '').trim();
+  const platform = String(data.platform || detectPlatformFromUrl(rawUrl) || 'instagram').slice(0, 24);
+  const manualTranscript = String(data.transcript || '').trim();
+  const reanalyze = data.reanalyze !== false;
+  const provider = String(data.provider || 'auto').trim();
+
   const config = await loadConfig();
   const saved = Array.isArray(config.singleVideos) ? config.singleVideos : [];
-  config.singleVideos = [entry, ...saved.filter((v) => v.url !== url && v.shortCode !== shortCode)].slice(0, 100);
+  const existing = saved.find(
+    (v) => (shortCode && v.shortCode === shortCode) || (rawUrl && v.url === rawUrl)
+  );
+  if (!rawUrl && existing?.url) rawUrl = String(existing.url).trim();
+  if (!rawUrl && shortCode && platform === 'instagram' && !shortCode.startsWith('vid_')) {
+    rawUrl = `https://www.instagram.com/reel/${shortCode}/`;
+  }
+  if (!rawUrl && !manualTranscript) {
+    return res.status(400).json({ ok: false, message: 'Provide a video url, shortCode, or manual transcript.' });
+  }
+
+  const cleanUrl = rawUrl ? cleanVideoUrl(rawUrl, platform) : '';
+  if (!shortCode) shortCode = cleanUrl ? extractVideoShortcode(cleanUrl, platform) : `vid_${Date.now()}`;
+
+  let fetched = {};
+  let transcript = '';
+  let transcriptSource = 'none';
+  let fetchDiagnostics = '';
+
+  if (manualTranscript) {
+    transcript = manualTranscript.slice(0, 12000);
+    transcriptSource = 'manual';
+  } else {
+    try {
+      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true });
+    } catch (err) {
+      fetched = { fetchDiagnostics: String(err?.message || err).slice(0, 180) };
+    }
+    transcript = String(fetched.transcript || '').trim().slice(0, 12000);
+    transcriptSource = fetched.transcriptSource || (fetched.caption || fetched.title ? 'caption-only' : 'none');
+    fetchDiagnostics = String(fetched.fetchDiagnostics || '').trim();
+    if (fetched.shortCode && shortCode.startsWith('vid_')) {
+      shortCode = fetched.shortCode;
+    }
+  }
+
+  const base = existing
+    ? { ...existing }
+    : {
+        id: shortCode,
+        shortCode,
+        url: cleanUrl || rawUrl,
+        platform,
+        workspace: String(data.workspace || data.workspaceId || 'aisimple').slice(0, 60),
+        creator_username: String(data.tag || 'custom').replace(/^@+/, ''),
+        title: '',
+        caption: '',
+        transcript: '',
+        plays: 0,
+        likes: 0,
+        comments: 0,
+        duration: 0,
+        thumbUrl: '',
+        videoUrl: '',
+        createdAt: new Date().toISOString(),
+      };
+
+  base.id = shortCode;
+  base.shortCode = shortCode;
+  if (cleanUrl) base.url = fetched.url || cleanUrl;
+  for (const fld of ['title', 'caption', 'thumbUrl', 'videoUrl', 'creator_username']) {
+    if (
+      fetched[fld] &&
+      (!base[fld] || base[fld] === 'custom' || (fld === 'caption' && String(fetched[fld]).length > String(base[fld] || '').length))
+    ) {
+      base[fld] = fetched[fld];
+    }
+  }
+  for (const nfld of ['plays', 'likes', 'comments', 'duration']) {
+    if ((Number(fetched[nfld]) || 0) > (Number(base[nfld]) || 0)) {
+      base[nfld] = Number(fetched[nfld]);
+    }
+  }
+  if (transcript) base.transcript = transcript;
+  base.transcriptSource = transcriptSource;
+  base.fetchDiagnostics = fetchDiagnostics;
+
+  const hasAnalyzable = Boolean(
+    String(base.transcript || '').trim() || String(base.caption || '').trim() || String(base.title || '').trim()
+  );
+  const transcriptMissing = !hasAnalyzable;
+
+  let breakdown = base.breakdown || null;
+  if (reanalyze && hasAnalyzable) {
+    try {
+      let wsProfile = data.workspaceProfile && typeof data.workspaceProfile === 'object' ? data.workspaceProfile : null;
+      if (!wsProfile && (data.workspaceId || data.workspace)) {
+        wsProfile = await loadBrain(data.workspaceId || data.workspace);
+      }
+      const resBd = await generateBreakdownForVideo(base, {
+        provider,
+        routingConfig: config.aiRouting,
+        workspaceProfile: wsProfile,
+      });
+      breakdown = resBd.breakdown;
+      base.breakdown = breakdown;
+      base.aiEngine = resBd.engine;
+      delete base.aiError;
+    } catch (err) {
+      base.aiError = String(err?.message || 'Breakdown failed').slice(0, 200);
+    }
+  }
+
+  config.singleVideos = [
+    base,
+    ...saved.filter((v) => v.shortCode !== shortCode && v.shortCode !== existing?.shortCode),
+  ].slice(0, 100);
   await saveConfig(config);
-  res.json({ ok: true, video: entry, singleVideos: config.singleVideos });
+
+  res.set('Cache-Control', 'no-store');
+  if (transcriptMissing) {
+    return res.status(422).json({
+      ok: false,
+      shortCode,
+      transcript: '',
+      transcriptSource: 'none',
+      transcriptMissing: true,
+      fetchDiagnostics,
+      video: base,
+      breakdown: null,
+      singleVideos: config.singleVideos,
+      message: `Could not capture spoken transcript automatically (${fetchDiagnostics || 'platform returned login-gated or empty content'}). Paste transcript below to run Deep AI Breakdown.`,
+    });
+  }
+
+  const labelMap = {
+    tokscript: 'TokScript',
+    'yt-dlp-captions': 'Video Captions',
+    'whisper-local': 'Local Whisper',
+    'openai-whisper': 'OpenAI Whisper',
+    'gemini-audio': 'Gemini Audio',
+    manual: 'Manual Transcript',
+    'caption-only': 'Caption Only',
+  };
+  const srcLabel = labelMap[transcriptSource] || transcriptSource;
+  const message = base.transcript
+    ? `Spoken transcript captured via ${srcLabel}${reanalyze && breakdown ? ' and Deep AI Breakdown updated.' : '.'}`
+    : `Metadata refreshed (${srcLabel}); paste transcript for spoken word analysis.`;
+
+  res.json({
+    ok: true,
+    shortCode,
+    transcript: base.transcript || '',
+    transcriptSource,
+    transcriptMissing: false,
+    fetchDiagnostics,
+    video: base,
+    breakdown,
+    singleVideos: config.singleVideos,
+    message,
+  });
 });
 
 // Fallback for unmigrated optional external scraper / CLI API endpoints
