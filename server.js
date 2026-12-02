@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { ALLOWED_EMAILS, CANONICAL_ORIGIN, CLERK_FRONTEND, isApprovedVideoTeamRequest } from './auth.js';
 import {
   AiConfigError,
+  BridgeJobPendingError,
   authenticateBridgeToken,
   buildAiStatus,
   completeBridgeJob,
@@ -20,10 +21,12 @@ import {
   formatBrainContext,
   getAiConfig,
   getBridgeDevice,
+  getBridgeJobStatus,
   listConnectedBridges,
   normalizeRoutingConfig,
   pollBridge,
   registerBridge,
+  removeBridgeJob,
   runTextCompletion,
   saveAiConfig,
   testAiProvider,
@@ -33,7 +36,9 @@ import {
   videoProviderInfo, videoKeyStorageStatus, updateVideoProvider,
   consumeOpenRouterOAuthState,
   createR2PresignedPut,
+  deleteAiAsyncJob,
   getAccessAllowlistDoc,
+  getAiAsyncJob,
   getCloudKeyPersistenceStatus,
   getEnvValue,
   getPersistenceMode,
@@ -41,6 +46,7 @@ import {
   loadAppDoc,
   loadDurableDoc,
   putAccessAllowlistDoc,
+  putAiAsyncJob,
   putOpenRouterOAuthState,
   saveAppDoc,
   saveDurableDoc,
@@ -77,6 +83,26 @@ import {
   extractVideoShortcode,
   fetchSingleVideo,
 } from './video-extractor.js';
+import {
+  analyzeKeyword,
+  composioConfigure,
+  composioConnect,
+  composioExecute,
+  composioListConnections,
+  composioListToolkits,
+  composioListTools,
+  composioStatus,
+  computeAccountAudit,
+  discoverCreators,
+  extractBrainDocument,
+  findLookalikeCreators,
+  generatePackagingKit,
+  globalSearchVideos,
+  mineBuyerConversations,
+  parseStudioTsv,
+  scoreVideoPackaging,
+  spyBrandDeals,
+} from './cloud-studio-engines.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -895,6 +921,24 @@ app.get('/api/coach/state', async (req, res) => {
   }
 });
 
+app.get('/api/coach/predictions', async (req, res) => {
+  try {
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const state = await getCoachState(wsId);
+    const predictions = Array.isArray(state?.predictions) ? state.predictions : [];
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      workspaceId: wsId,
+      predictions,
+      count: predictions.length,
+      stats: state?.stats || null,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading coach predictions') });
+  }
+});
+
 app.post('/api/coach/predictions/lock', async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -1098,6 +1142,496 @@ app.post('/api/ai/test', async (req, res) => {
   }
 });
 
+function resolveAsyncAiOptions(req) {
+  const body = req?.body && typeof req.body === 'object' ? req.body : {};
+  const asyncCapable =
+    IS_VERCEL || body.async === true || String(req?.headers?.['x-outlier-async'] || '') === '1';
+  const rawWait = Number(body._inlineWaitMs || req?.headers?.['x-outlier-inline-wait-ms'] || 0) || 0;
+  const inlineWaitMs = rawWait > 0 ? Math.max(50, Math.min(25_000, rawWait)) : 0;
+  return { asyncCapable, inlineWaitMs };
+}
+
+function resolveJobOwnerUid(ctx) {
+  if (ctx?.caller?.userId) return String(ctx.caller.userId).trim();
+  if (!IS_VERCEL) return 'local_owner';
+  return '';
+}
+
+async function respondAsyncJobAccepted(res, pendingErr, { routeKind, ctx, workspaceId = 'aisimple', meta = {} } = {}) {
+  const ownerUid = resolveJobOwnerUid(ctx);
+  const wsId = safeWorkspaceId(workspaceId || ctx?.workspaceId || 'aisimple');
+  const startedAt = Date.now() - Math.max(0, Number(pendingErr.elapsedMs) || 0);
+  await putAiAsyncJob({
+    jobId: pendingErr.jobId,
+    bridgeJobId: pendingErr.bridgeJobId || pendingErr.jobId,
+    routeKind: String(routeKind || 'text'),
+    ownerUid,
+    workspaceId: wsId,
+    provider: pendingErr.provider || 'bridge',
+    deviceName: pendingErr.deviceName || 'Local Bridge',
+    status: 'running',
+    createdAt: startedAt,
+    meta: meta && typeof meta === 'object' ? meta : {},
+  });
+  res.set('Cache-Control', 'no-store');
+  return res.status(202).json({
+    ok: true,
+    pending: true,
+    jobId: pendingErr.jobId,
+    status: 'running',
+    provider: pendingErr.provider || 'bridge',
+    deviceName: pendingErr.deviceName || 'Local Bridge',
+    pollUrl: `/api/ai/jobs/${encodeURIComponent(pendingErr.jobId)}`,
+    elapsedMs: Number(pendingErr.elapsedMs) || 0,
+    message: pendingErr.message || `Running on ${pendingErr.deviceName || 'Local Bridge'} (${pendingErr.provider || 'bridge'})…`,
+  });
+}
+
+async function persistBreakdownForShortcode(shortCode, breakdown, engine) {
+  const sc = String(shortCode || '').trim();
+  if (!sc || !breakdown) return null;
+  await saveAppDoc('_ai_breakdowns', sc, breakdown).catch(() => {});
+  const config = await loadConfig();
+  const savedVideos = Array.isArray(config.singleVideos) ? config.singleVideos : [];
+  const hit = savedVideos.find((v) => v && v.shortCode === sc);
+  if (hit) {
+    hit.breakdown = breakdown;
+    hit.aiEngine = engine;
+    delete hit.aiError;
+    await saveConfig(config).catch(() => {});
+  }
+  return config;
+}
+
+function buildWatchFramesPayload({ shortCode, frames, text, engine, visionInspected = false }) {
+  const parsed = extractJsonFromText(text) || { summary: text };
+  const frameNotes = (Array.isArray(frames) ? frames : []).map((f, idx) => {
+    const src = Array.isArray(parsed.frameNotes) && parsed.frameNotes[idx] ? parsed.frameNotes[idx] : {};
+    const txt = String(src.visualNote || src.note || 'Keyframe metadata reviewed (connect multimodal vision provider for pixel inspection).');
+    return { ...f, visualNote: txt, note: txt, onScreenText: String(src.onScreenText || '') };
+  });
+  const sp = parsed.shotPacing && typeof parsed.shotPacing === 'object' ? parsed.shotPacing : {};
+  const risk = String(sp.retentionRisk || sp.notes || '');
+  return {
+    ok: true,
+    shortCode,
+    frames: Array.isArray(frames) ? frames : [],
+    engine,
+    visionInspected: Boolean(visionInspected),
+    visionError: visionInspected ? '' : 'Serverless text fallback used — pixels were not directly inspected.',
+    summary: String(parsed.summary || ''),
+    visualHooks: Array.isArray(parsed.visualHooks) ? parsed.visualHooks : [],
+    onScreenText: Array.isArray(parsed.onScreenText) ? parsed.onScreenText : [],
+    shotPacing: { paceRating: String(sp.paceRating || 'medium'), estimatedCutStyle: String(sp.estimatedCutStyle || ''), retentionRisk: risk, notes: risk },
+    visualProof: Array.isArray(parsed.visualProof) ? parsed.visualProof : [],
+    frameNotes,
+    visualAudit: parsed,
+  };
+}
+
+async function finalizeAnalyzerRunResult({
+  draftId,
+  analysisMode,
+  conversionGoal,
+  parsed,
+  engineUsed,
+  watchedVideo,
+  listenedAudio,
+  visionInspected,
+  twoPassUsed,
+  perceptualLedger,
+  visionError,
+  agenticVideo = false,
+  nicheBenchmarks = null,
+  coachMemoryMeta = null,
+}) {
+  const drafts = await loadDraftsIndex();
+  const draft = drafts.find((d) => d.draftId === draftId);
+  const latestVer = draft && Array.isArray(draft.versions) && draft.versions.length
+    ? draft.versions[draft.versions.length - 1]
+    : null;
+  const rawScores = (parsed && (parsed.scores || parsed.dimensions)) || {};
+  const normScores = {
+    hook: Number(rawScores.hook ?? 70),
+    pacing: Number(rawScores.pacing ?? 70),
+    audio: Number(rawScores.audio ?? (listenedAudio ? 70 : 0)),
+    visuals: Number(rawScores.visuals ?? (watchedVideo ? 70 : 0)),
+    cta: Number(rawScores.cta ?? 70),
+  };
+  const analysis = {
+    analysisMode,
+    conversionGoal,
+    overallScore: Number(parsed?.overallScore ?? 70),
+    scores: normScores,
+    adRubric: analysisMode === 'ad' ? (parsed?.adRubric || null) : null,
+    conversionSignals: analysisMode === 'organic' ? (parsed?.conversionSignals || null) : null,
+    summary: String(parsed?.summary || '').slice(0, 600),
+    predictedViewsRange: parsed?.predictedViewsRange || {
+      low: nicheBenchmarks?.peerAnchors?.p25Views || 1500,
+      high: nicheBenchmarks?.peerAnchors?.p75Views || 8500,
+      confidence: watchedVideo ? 'medium' : 'low',
+      rationale: watchedVideo
+        ? 'Anchored in Watch+Listen inspection and recency-weighted peer-cohort benchmarks.'
+        : 'Script-only estimate — pair your 24/7 Bridge with Aside Browser for full Watch+Listen calibration.',
+    },
+    timeline: Array.isArray(parsed?.timeline) ? parsed.timeline : [],
+    fixesBeforePosting: Array.isArray(parsed?.fixesBeforePosting)
+      ? parsed.fixesBeforePosting
+      : Array.isArray(parsed?.fixBeforePosting)
+        ? parsed.fixBeforePosting
+        : [],
+    rewrittenHooks: Array.isArray(parsed?.rewrittenHooks) ? parsed.rewrittenHooks : [],
+    rewrittenCtas: Array.isArray(parsed?.rewrittenCtas) ? parsed.rewrittenCtas : [],
+    onScreenTextDetected: Array.isArray(parsed?.onScreenTextDetected)
+      ? parsed.onScreenTextDetected
+      : Array.isArray(perceptualLedger?.onScreenTextDetected)
+        ? perceptualLedger.onScreenTextDetected
+        : [],
+  };
+
+  const modalityCoverage = {
+    watchedVideo: Boolean(watchedVideo),
+    listenedAudio: Boolean(listenedAudio),
+    visionInspected: Boolean(visionInspected),
+    twoPassUsed: Boolean(twoPassUsed),
+    agenticVideo: Boolean(watchedVideo && agenticVideo),
+    framesInspected: watchedVideo ? 1 : 0,
+    hasAudio: Boolean(listenedAudio),
+    engine: engineUsed,
+    visionError: String(visionError || ''),
+  };
+
+  const nowIso = new Date().toISOString();
+  if (draft && latestVer) {
+    latestVer.analysis = analysis;
+    latestVer.analyzedAt = nowIso;
+    latestVer.engine = engineUsed;
+    latestVer.visionInspected = Boolean(visionInspected);
+    latestVer.watchedVideo = Boolean(watchedVideo);
+    latestVer.listenedAudio = Boolean(listenedAudio);
+    latestVer.twoPassUsed = Boolean(twoPassUsed);
+    latestVer.modalityCoverage = modalityCoverage;
+    latestVer.perceptualLedger = perceptualLedger || null;
+    latestVer.mediaInspected = Boolean(watchedVideo);
+    draft.overallScore = analysis.overallScore ?? draft.overallScore;
+    draft.analysisMode = analysisMode;
+    draft.conversionGoal = conversionGoal;
+    draft.nicheBenchmarks = nicheBenchmarks || draft.nicheBenchmarks || null;
+    draft.coachMemoryMeta = coachMemoryMeta || draft.coachMemoryMeta || null;
+    draft.modalityCoverage = modalityCoverage;
+    draft.perceptualLedger = perceptualLedger || null;
+    draft.updatedAt = nowIso;
+    await saveDraftsIndex(drafts);
+  }
+
+  return {
+    ok: true,
+    draftId,
+    version: latestVer?.version || 1,
+    analysisMode,
+    conversionGoal,
+    engine: engineUsed,
+    visionInspected: Boolean(visionInspected),
+    watchedVideo: Boolean(watchedVideo),
+    listenedAudio: Boolean(listenedAudio),
+    twoPassUsed: Boolean(twoPassUsed),
+    mediaInspected: Boolean(watchedVideo),
+    modalityCoverage,
+    perceptualLedger: perceptualLedger || null,
+    nicheBenchmarks: draft?.nicheBenchmarks || nicheBenchmarks || null,
+    coachMemoryMeta: draft?.coachMemoryMeta || coachMemoryMeta || null,
+    draft: draft || null,
+    analysis,
+  };
+}
+
+async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
+  const text = String(bridgeJob?.resultText || '');
+  const engine = String(bridgeJob?.resultEngine || asyncJob.provider || 'bridge');
+  const latencyMs = Number(bridgeJob?.resultLatencyMs) || Math.max(0, Date.now() - (Number(asyncJob.createdAt) || Date.now()));
+  const meta = asyncJob.meta && typeof asyncJob.meta === 'object' ? asyncJob.meta : {};
+
+  switch (asyncJob.routeKind) {
+    case 'breakdown': {
+      const reel = meta.reel && typeof meta.reel === 'object' ? meta.reel : {};
+      const parsed = extractJsonFromText(text) || { summary: text };
+      const breakdown = normalizeBreakdownPayload(parsed, reel, engine);
+      const sc = String(meta.shortCode || reel.shortCode || '').trim();
+      if (sc) await persistBreakdownForShortcode(sc, breakdown, engine);
+      return { ok: true, engine, breakdown, latencyMs };
+    }
+    case 'chat':
+      return {
+        ok: true,
+        reply: text,
+        engine,
+        providerId: asyncJob.provider || 'bridge',
+        latencyMs,
+        attempts: [{ provider: asyncJob.provider || 'bridge', status: 'ok', latencyMs }],
+      };
+    case 'script':
+      return {
+        ok: true,
+        engine,
+        result: { text, script: text, reply: text, engine },
+      };
+    case 'arsenal':
+      return {
+        ok: true,
+        engine,
+        fullMarkdown: text,
+        reply: text,
+        latencyMs,
+      };
+    case 'watch_frames':
+      return buildWatchFramesPayload({
+        shortCode: String(meta.shortCode || ''),
+        frames: Array.isArray(meta.frames) ? meta.frames : [],
+        text,
+        engine,
+        visionInspected: Boolean(bridgeJob?.resultData?.visionInspected || bridgeJob?.resultData?.watchedVideo),
+      });
+    case 'videos_analyze': {
+      const entry = meta.entry && typeof meta.entry === 'object' ? { ...meta.entry } : {};
+      const parsed = extractJsonFromText(text) || { summary: text };
+      const breakdown = normalizeBreakdownPayload(parsed, entry, engine);
+      entry.breakdown = breakdown;
+      entry.aiEngine = engine;
+      const sc = String(entry.shortCode || meta.shortCode || '').trim();
+      const cleanUrl = String(meta.cleanUrl || entry.url || '');
+      const config = await loadConfig();
+      const saved = Array.isArray(config.singleVideos) ? config.singleVideos : [];
+      config.singleVideos = [
+        entry,
+        ...saved.filter((v) => v.shortCode !== sc && cleanVideoUrl(v.url || '', v.platform || '') !== cleanUrl),
+      ].slice(0, 100);
+      await saveConfig(config).catch(() => {});
+      if (sc) await saveAppDoc('_ai_breakdowns', sc, breakdown).catch(() => {});
+      return {
+        ok: true,
+        video: entry,
+        singleVideos: config.singleVideos,
+        transcriptSource: entry.transcriptSource || 'none',
+        transcriptMissing: false,
+        fetchDiagnostics: entry.fetchDiagnostics || '',
+        message: '',
+      };
+    }
+    case 'videos_transcribe': {
+      const base = meta.video && typeof meta.video === 'object' ? { ...meta.video } : {};
+      const parsed = extractJsonFromText(text) || { summary: text };
+      const breakdown = normalizeBreakdownPayload(parsed, base, engine);
+      base.breakdown = breakdown;
+      base.aiEngine = engine;
+      delete base.aiError;
+      const sc = String(base.shortCode || meta.shortCode || '').trim();
+      const config = await loadConfig();
+      const saved = Array.isArray(config.singleVideos) ? config.singleVideos : [];
+      config.singleVideos = [
+        base,
+        ...saved.filter((v) => v.shortCode !== sc && v.shortCode !== meta.existingShortCode),
+      ].slice(0, 100);
+      await saveConfig(config).catch(() => {});
+      if (sc) await saveAppDoc('_ai_breakdowns', sc, breakdown).catch(() => {});
+      return {
+        ok: true,
+        shortCode: sc,
+        transcript: base.transcript || '',
+        transcriptSource: base.transcriptSource || 'manual',
+        transcriptMissing: false,
+        fetchDiagnostics: base.fetchDiagnostics || '',
+        video: base,
+        breakdown,
+        singleVideos: config.singleVideos,
+        message: meta.successMessage || 'Deep AI Breakdown updated.',
+      };
+    }
+    case 'analyzer_run': {
+      const parsed = extractJsonFromText(text) || { summary: text };
+      const isAside = Boolean(meta.isAside || bridgeJob?.resultData?.watchedVideo);
+      return finalizeAnalyzerRunResult({
+        draftId: String(meta.draftId || ''),
+        analysisMode: String(meta.analysisMode || 'organic'),
+        conversionGoal: String(meta.conversionGoal || 'balanced'),
+        parsed,
+        engineUsed: isAside ? engine : `${engine} (script-only)`,
+        watchedVideo: isAside,
+        listenedAudio: isAside,
+        visionInspected: isAside,
+        twoPassUsed: Boolean(meta.twoPassUsed),
+        perceptualLedger: meta.perceptualLedger || null,
+        visionError: String(meta.visionError || ''),
+        agenticVideo: Boolean(meta.agenticVideo),
+        nicheBenchmarks: meta.nicheBenchmarks || null,
+        coachMemoryMeta: meta.coachMemoryMeta || null,
+      });
+    }
+    default:
+      return { ok: true, text, reply: text, engine, latencyMs };
+  }
+}
+
+app.get('/api/ai/jobs/:jobId', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const jobId = String(req.params.jobId || '').trim();
+  if (!jobId) {
+    return res.status(400).json({ ok: false, pending: false, status: 'invalid', message: 'Missing jobId.' });
+  }
+  const [ctx, asyncJob] = await Promise.all([resolveAiRequestContext(req), getAiAsyncJob(jobId)]);
+  if (!asyncJob) {
+    return res.status(404).json({
+      ok: false,
+      pending: false,
+      jobId,
+      status: 'not_found',
+      message: 'AI job not found or expired.',
+    });
+  }
+  const callerUid = resolveJobOwnerUid(ctx);
+  if (asyncJob.ownerUid && asyncJob.ownerUid !== callerUid) {
+    return res.status(403).json({
+      ok: false,
+      pending: false,
+      jobId,
+      status: 'forbidden',
+      message: 'You do not have permission to access this AI job.',
+    });
+  }
+
+  const elapsedMs = Math.max(0, Date.now() - (Number(asyncJob.createdAt) || Date.now()));
+  if (asyncJob.status === 'completed' && asyncJob.result) {
+    return res.json({
+      ok: true,
+      pending: false,
+      jobId,
+      status: 'completed',
+      provider: asyncJob.provider || 'bridge',
+      deviceName: asyncJob.deviceName || 'Local Bridge',
+      elapsedMs: Number(asyncJob.elapsedMs) || elapsedMs,
+      result: asyncJob.result,
+    });
+  }
+  if (asyncJob.status === 'failed') {
+    return res.json({
+      ok: false,
+      pending: false,
+      jobId,
+      status: 'failed',
+      provider: asyncJob.provider || 'bridge',
+      deviceName: asyncJob.deviceName || 'Local Bridge',
+      elapsedMs: Number(asyncJob.elapsedMs) || elapsedMs,
+      message: asyncJob.error || 'AI job failed.',
+      error: asyncJob.error || 'AI job failed.',
+    });
+  }
+
+  const bridgeJob = await getBridgeJobStatus(asyncJob.bridgeJobId || jobId);
+  if (!bridgeJob) {
+    const errMsg = 'Local bridge job expired before completing.';
+    await putAiAsyncJob({ ...asyncJob, status: 'failed', elapsedMs, error: errMsg }).catch(() => {});
+    return res.json({
+      ok: false,
+      pending: false,
+      jobId,
+      status: 'failed',
+      provider: asyncJob.provider || 'bridge',
+      deviceName: asyncJob.deviceName || 'Local Bridge',
+      elapsedMs,
+      message: errMsg,
+      error: errMsg,
+    });
+  }
+
+  if (bridgeJob.status === 'queued' || bridgeJob.status === 'claimed') {
+    if (bridgeJob.expiresAt && bridgeJob.expiresAt <= Date.now()) {
+      const errMsg = `Local bridge timed out after ${Math.round(elapsedMs / 1000)}s.`;
+      await removeBridgeJob(bridgeJob.jobId).catch(() => {});
+      await putAiAsyncJob({ ...asyncJob, status: 'failed', elapsedMs, error: errMsg }).catch(() => {});
+      return res.json({
+        ok: false,
+        pending: false,
+        jobId,
+        status: 'failed',
+        provider: asyncJob.provider || 'bridge',
+        deviceName: asyncJob.deviceName || 'Local Bridge',
+        elapsedMs,
+        message: errMsg,
+        error: errMsg,
+      });
+    }
+    return res.json({
+      ok: true,
+      pending: true,
+      jobId,
+      status: 'running',
+      provider: asyncJob.provider || 'bridge',
+      deviceName: asyncJob.deviceName || 'Local Bridge',
+      elapsedMs,
+      message: `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})… (${Math.round(elapsedMs / 1000)}s)`,
+    });
+  }
+
+  if (bridgeJob.status === 'error') {
+    const errMsg = String(bridgeJob.error || 'Local bridge execution failed.');
+    await removeBridgeJob(bridgeJob.jobId).catch(() => {});
+    await putAiAsyncJob({ ...asyncJob, status: 'failed', elapsedMs, error: errMsg }).catch(() => {});
+    return res.json({
+      ok: false,
+      pending: false,
+      jobId,
+      status: 'failed',
+      provider: asyncJob.provider || 'bridge',
+      deviceName: asyncJob.deviceName || 'Local Bridge',
+      elapsedMs,
+      message: errMsg,
+      error: errMsg,
+    });
+  }
+
+  if (bridgeJob.status === 'done') {
+    try {
+      const result = await finalizeAsyncAiJob(asyncJob, bridgeJob);
+      await removeBridgeJob(bridgeJob.jobId).catch(() => {});
+      await putAiAsyncJob({ ...asyncJob, status: 'completed', elapsedMs, result }).catch(() => {});
+      return res.json({
+        ok: true,
+        pending: false,
+        jobId,
+        status: 'completed',
+        provider: asyncJob.provider || 'bridge',
+        deviceName: asyncJob.deviceName || 'Local Bridge',
+        elapsedMs,
+        result,
+      });
+    } catch (err) {
+      const errMsg = String(err?.message || 'Failed finalizing AI job result.');
+      await putAiAsyncJob({ ...asyncJob, status: 'failed', elapsedMs, error: errMsg }).catch(() => {});
+      return res.json({
+        ok: false,
+        pending: false,
+        jobId,
+        status: 'failed',
+        provider: asyncJob.provider || 'bridge',
+        deviceName: asyncJob.deviceName || 'Local Bridge',
+        elapsedMs,
+        message: errMsg,
+        error: errMsg,
+      });
+    }
+  }
+
+  return res.json({
+    ok: true,
+    pending: true,
+    jobId,
+    status: 'running',
+    provider: asyncJob.provider || 'bridge',
+    deviceName: asyncJob.deviceName || 'Local Bridge',
+    elapsedMs,
+    message: `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})…`,
+  });
+});
+
 app.post('/api/ai/chat', async (req, res) => {
   const data = req.body || {};
   let messages = Array.isArray(data.messages) ? data.messages : [];
@@ -1143,6 +1677,7 @@ app.post('/api/ai/chat', async (req, res) => {
       system,
       prompt: transcript,
       ...ctx,
+      ...resolveAsyncAiOptions(req),
     });
     res.json({
       ok: true,
@@ -1153,6 +1688,9 @@ app.post('/api/ai/chat', async (req, res) => {
       attempts: out.attempts,
     });
   } catch (err) {
+    if (err instanceof BridgeJobPendingError) {
+      return respondAsyncJobAccepted(res, err, { routeKind: 'chat', ctx, workspaceId: chatWs });
+    }
     res.status(503).json({
       ok: false,
       message: String(err?.message || 'Chat request failed'),
@@ -1191,6 +1729,7 @@ app.post('/api/ai/script', async (req, res) => {
       system,
       prompt,
       ...ctx,
+      ...resolveAsyncAiOptions(req),
     });
     res.json({
       ok: true,
@@ -1198,6 +1737,9 @@ app.post('/api/ai/script', async (req, res) => {
       result: { text: out.text, script: out.text, reply: out.text, engine: out.engine },
     });
   } catch (err) {
+    if (err instanceof BridgeJobPendingError) {
+      return respondAsyncJobAccepted(res, err, { routeKind: 'script', ctx });
+    }
     res.status(503).json({ ok: false, message: String(err?.message || 'Script generation failed') });
   }
 });
@@ -1507,30 +2049,41 @@ app.post('/api/ai/breakdown', async (req, res) => {
   const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   const reel = data.reel && typeof data.reel === 'object' ? { ...data.reel } : {};
   if (data.shortCode && !reel.shortCode) reel.shortCode = String(data.shortCode);
+  const sc = String(data.shortCode || reel.shortCode || '').trim();
 
   try {
     const { breakdown, engine, latencyMs } = await generateDeepBreakdown(reel, {
       provider: String(data.provider || 'auto'),
       routingConfig: config.aiRouting,
       workspaceProfile: data.workspaceProfile || null,
-      aiCtx: ctx,
+      aiCtx: { ...ctx, ...resolveAsyncAiOptions(req) },
     });
 
     // Best-effort durable persistence so reloading keeps the breakdown
-    const sc = String(data.shortCode || reel.shortCode || '').trim();
     if (sc) {
-      await saveAppDoc('_ai_breakdowns', sc, breakdown).catch(() => {});
-      const savedVideos = Array.isArray(config.singleVideos) ? config.singleVideos : [];
-      const hit = savedVideos.find((v) => v && v.shortCode === sc);
-      if (hit) {
-        hit.breakdown = breakdown;
-        hit.aiEngine = engine;
-        await saveConfig(config).catch(() => {});
-      }
+      await persistBreakdownForShortcode(sc, breakdown, engine);
     }
 
     res.json({ ok: true, engine, breakdown, latencyMs });
   } catch (err) {
+    if (err instanceof BridgeJobPendingError) {
+      return respondAsyncJobAccepted(res, err, {
+        routeKind: 'breakdown',
+        ctx,
+        meta: {
+          shortCode: sc,
+          reel: {
+            shortCode: sc,
+            creator_username: reel.creator_username || reel.creator || '',
+            platform: reel.platform || 'instagram',
+            duration: reel.duration || 0,
+            caption: String(reel.caption || '').slice(0, 1600),
+            title: String(reel.title || '').slice(0, 300),
+            transcript: String(reel.transcript || '').slice(0, 8000),
+          },
+        },
+      });
+    }
     res.status(503).json({ ok: false, message: String(err?.message || 'Video breakdown failed') });
   }
 });
@@ -1560,6 +2113,7 @@ app.post('/api/ai/arsenal', async (req, res) => {
       system,
       prompt,
       ...ctx,
+      ...resolveAsyncAiOptions(req),
     });
     res.json({
       ok: true,
@@ -1569,6 +2123,9 @@ app.post('/api/ai/arsenal', async (req, res) => {
       latencyMs: out.latencyMs,
     });
   } catch (err) {
+    if (err instanceof BridgeJobPendingError) {
+      return respondAsyncJobAccepted(res, err, { routeKind: 'arsenal', ctx, workspaceId: data.workspaceId || 'aisimple' });
+    }
     res.status(503).json({ ok: false, message: String(err?.message || 'Arsenal generation failed') });
   }
 });
@@ -1851,6 +2408,7 @@ app.post('/api/media/watch-frames', async (req, res) => {
       modality: 'vision',
       routingConfig: config.aiRouting,
       ...ctx,
+      ...resolveAsyncAiOptions(req),
       system:
         'You are a short-form visual pacing auditor. Return strictly valid JSON: { "summary": string, "visualHooks": string[], "onScreenText": string[], "shotPacing": { "paceRating": "fast"|"medium"|"slow", "estimatedCutStyle": string, "retentionRisk": string }, "visualProof": string[], "frameNotes": [{ "index": number, "sec": number, "timeLabel": string, "visualNote": string }] }.',
       prompt: `Review visual story beats for clip "${shortCode}" (${frames.length} extracted frames).\nCaption: ${String(
@@ -1858,31 +2416,23 @@ app.post('/api/media/watch-frames', async (req, res) => {
       ).slice(0, 800)}\nTranscript: ${String(reel.transcript || '').slice(0, 2000)}`,
       jsonMode: true,
     });
-    const parsed = extractJsonFromText(out.text) || { summary: out.text };
-    const visionInspected = Boolean(out.visionInspected);
-    const frameNotes = frames.map((f, idx) => {
-      const src = Array.isArray(parsed.frameNotes) && parsed.frameNotes[idx] ? parsed.frameNotes[idx] : {};
-      const txt = String(src.visualNote || src.note || 'Keyframe metadata reviewed (connect multimodal vision provider for pixel inspection).');
-      return { ...f, visualNote: txt, note: txt, onScreenText: String(src.onScreenText || '') };
-    });
-    const sp = parsed.shotPacing && typeof parsed.shotPacing === 'object' ? parsed.shotPacing : {};
-    const risk = String(sp.retentionRisk || sp.notes || '');
-    return res.json({
-      ok: true,
-      shortCode,
-      frames,
-      engine: out.engine,
-      visionInspected,
-      visionError: visionInspected ? '' : 'Serverless text fallback used — pixels were not directly inspected.',
-      summary: String(parsed.summary || ''),
-      visualHooks: Array.isArray(parsed.visualHooks) ? parsed.visualHooks : [],
-      onScreenText: Array.isArray(parsed.onScreenText) ? parsed.onScreenText : [],
-      shotPacing: { paceRating: String(sp.paceRating || 'medium'), estimatedCutStyle: String(sp.estimatedCutStyle || ''), retentionRisk: risk, notes: risk },
-      visualProof: Array.isArray(parsed.visualProof) ? parsed.visualProof : [],
-      frameNotes,
-      visualAudit: parsed,
-    });
+    return res.json(
+      buildWatchFramesPayload({
+        shortCode,
+        frames,
+        text: out.text,
+        engine: out.engine,
+        visionInspected: Boolean(out.visionInspected),
+      })
+    );
   } catch (err) {
+    if (err instanceof BridgeJobPendingError) {
+      return respondAsyncJobAccepted(res, err, {
+        routeKind: 'watch_frames',
+        ctx,
+        meta: { shortCode, frames },
+      });
+    }
     return res.status(503).json({
       ok: false,
       shortCode,
@@ -2463,6 +3013,7 @@ app.post('/api/analyzer/run', async (req, res) => {
     .join('\n\n');
 
   // Path 1 (Primary Cloud Watch+Listen): Dispatch directly to user's paired 24/7 Bridge -> Aside Browser (Gemini 4 Neon + Agentic Video Understanding)
+  const asyncOpts = resolveAsyncAiOptions(req);
   if (canUseAsideBridge && (videoDownloadUrl || latestVer.localPath)) {
     const aiStudioModel = asideSettings.aiStudioModel || 'gemini-4-neon';
     const agenticVideo = asideSettings.agenticVideoUnderstanding !== false;
@@ -2484,6 +3035,7 @@ app.post('/api/analyzer/run', async (req, res) => {
           accessCtx: ctx,
           targetBridgeId: asideSettings.preferredBridgeId || '',
           timeoutMs: IS_VERCEL ? 55_000 : 180_000,
+          ...asyncOpts,
         });
         perceptualLedger = extractJsonFromText(p1.text) || { opening3sVisual: String(p1.text || '').slice(0, 600) };
         watchedVideo = true;
@@ -2497,6 +3049,7 @@ app.post('/api/analyzer/run', async (req, res) => {
           prompt: p2Prompt,
           jsonMode: true,
           ...ctx,
+          ...asyncOpts,
         });
         parsed = extractJsonFromText(p2.text);
         engineUsed = `${p1.engine} -> ${p2.engine} (2-pass)`;
@@ -2517,6 +3070,7 @@ app.post('/api/analyzer/run', async (req, res) => {
           accessCtx: ctx,
           targetBridgeId: asideSettings.preferredBridgeId || '',
           timeoutMs: IS_VERCEL ? 55_000 : 180_000,
+          ...asyncOpts,
         });
         parsed = extractJsonFromText(asideOut.text);
         engineUsed = asideOut.engine || `bridge:aside_gemini (${aiStudioModel})`;
@@ -2525,6 +3079,24 @@ app.post('/api/analyzer/run', async (req, res) => {
         visionInspected = true;
       }
     } catch (asideErr) {
+      if (asideErr instanceof BridgeJobPendingError) {
+        return respondAsyncJobAccepted(res, asideErr, {
+          routeKind: 'analyzer_run',
+          ctx,
+          workspaceId: wsId,
+          meta: {
+            draftId: draft.draftId,
+            analysisMode,
+            conversionGoal,
+            isAside: true,
+            twoPassUsed: twoPass,
+            perceptualLedger,
+            agenticVideo,
+            nicheBenchmarks: nichePkt?.summary || null,
+            coachMemoryMeta: coachPkt?.meta || null,
+          },
+        });
+      }
       visionError = String(asideErr?.message || 'Aside Bridge watch+listen failed').slice(0, 280);
       if (!scriptHint && !latestVer.transcript) {
         return res.status(503).json({
@@ -2546,10 +3118,29 @@ app.post('/api/analyzer/run', async (req, res) => {
         prompt: fullAuditPrompt,
         jsonMode: true,
         ...ctx,
+        ...asyncOpts,
       });
       parsed = extractJsonFromText(out.text);
       engineUsed = `${out.engine} (script-only)`;
     } catch (err) {
+      if (err instanceof BridgeJobPendingError) {
+        return respondAsyncJobAccepted(res, err, {
+          routeKind: 'analyzer_run',
+          ctx,
+          workspaceId: wsId,
+          meta: {
+            draftId: draft.draftId,
+            analysisMode,
+            conversionGoal,
+            isAside: false,
+            twoPassUsed: false,
+            perceptualLedger: null,
+            visionError,
+            nicheBenchmarks: nichePkt?.summary || null,
+            coachMemoryMeta: coachPkt?.meta || null,
+          },
+        });
+      }
       return res.status(503).json({
         ok: false,
         message: String(err?.message || 'Draft analysis failed — connect your 24/7 Bridge or configure an AI provider in Settings.'),
@@ -2650,11 +3241,209 @@ app.post('/api/analyzer/run', async (req, res) => {
   });
 });
 
-app.get('/api/mcp/servers', (_req, res) => {
-  res.json({ ok: true, servers: [] });
+async function loadMcpServersDoc(workspaceId = 'aisimple') {
+  const wsId = safeWorkspaceId(workspaceId);
+  const doc = await loadDurableDoc('_mcp_servers', wsId, { servers: [] });
+  return Array.isArray(doc?.servers) ? doc.servers : [];
+}
+
+app.get('/api/mcp/servers', async (req, res) => {
+  try {
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const servers = await loadMcpServersDoc(wsId);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      servers: servers.map(({ apiKey: _k, ...safe }) => safe),
+      count: servers.length,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, servers: [], message: String(err?.message || 'Failed listing MCP servers') });
+  }
+});
+
+app.post('/api/mcp/connect', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const name = String(body.name || '').trim().slice(0, 80);
+    const url = String(body.url || '').trim().slice(0, 400);
+    const authType = ['oauth', 'api_key', 'bearer', 'none'].includes(String(body.authType || '').toLowerCase())
+      ? String(body.authType).toLowerCase()
+      : 'oauth';
+    if (!name || !url || !/^https?:\/\//i.test(url)) {
+      return res.status(400).json({ ok: false, message: 'Provide a valid MCP server name and https:// URL.' });
+    }
+    const existing = await loadMcpServersDoc(wsId);
+    const id = `mcp_${crypto.createHash('sha1').update(`${wsId}:${name.toLowerCase()}`).digest('hex').slice(0, 10)}`;
+    const entry = {
+      id,
+      name,
+      url,
+      authType,
+      hasApiKey: Boolean(String(body.apiKey || '').trim()),
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+    };
+    const next = [entry, ...existing.filter((s) => s && s.id !== id && String(s.name || '').toLowerCase() !== name.toLowerCase())].slice(0, 25);
+    await saveDurableDoc('_mcp_servers', wsId, { workspaceId: wsId, servers: next });
+    res.json({
+      ok: true,
+      server: entry,
+      servers: next,
+      message: `Connected MCP server "${name}"`,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed connecting MCP server') });
+  }
+});
+
+app.post('/api/mcp/sync-brain', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const [brain, servers] = await Promise.all([loadBrain(wsId), loadMcpServersDoc(wsId)]);
+    const docs = Array.isArray(brain?.assets) ? brain.assets : [];
+    const memories = Array.isArray(brain?.memories) ? brain.memories : [];
+    res.json({
+      ok: true,
+      workspaceId: wsId,
+      source: String(body.source || 'workspace_brain'),
+      syncedAt: new Date().toISOString(),
+      brain: brain || {},
+      documents: docs,
+      memories,
+      mcpServers: servers.map(({ apiKey: _k, ...safe }) => safe),
+      message: `Synced workspace brain (${memories.length} memories, ${docs.length} docs).`,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Brain sync failed') });
+  }
+});
+
+app.post('/api/mcp/ask', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+  let messages = Array.isArray(body.messages) ? body.messages : [];
+  if (!messages.length && body.message) {
+    messages = [{ role: 'user', content: String(body.message) }];
+  }
+  if (!messages.length) {
+    return res.status(400).json({ ok: false, message: 'Provide messages or a message prompt.' });
+  }
+  const [config, ctx, brain, servers] = await Promise.all([
+    loadConfig(),
+    resolveAiRequestContext(req, wsId),
+    loadBrain(wsId),
+    loadMcpServersDoc(wsId),
+  ]);
+  const mode = String(body.mode || 'all_mcps').trim();
+  const brainText = formatBrainContext(brain);
+  const serverSummary = servers.length
+    ? `Connected MCP Servers: ${servers.map((s) => `${s.name} (${s.url})`).join(', ')}`
+    : 'No external MCP servers connected yet — answering with Workspace Brain & Outlier Lab intelligence.';
+  const system = [
+    `You are Outlier Lab's Chief of Staff operating in ${mode} mode.`,
+    serverSummary,
+    brainText ? `\nWorkspace Brain:\n${brainText}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const prompt = messages
+    .slice(-16)
+    .map((m) => `${String(m.role || 'user').toUpperCase()}: ${String(m.content || '')}`)
+    .join('\n\n');
+  try {
+    const out = await runTextCompletion({
+      provider: String(body.provider || 'auto'),
+      routingConfig: config.aiRouting,
+      system,
+      prompt,
+      ...ctx,
+      ...resolveAsyncAiOptions(req),
+    });
+    res.json({
+      ok: true,
+      reply: out.text,
+      engine: out.engine,
+      providerId: out.providerId,
+      mode,
+      mcpServersUsed: servers.map((s) => s.name),
+      latencyMs: out.latencyMs,
+    });
+  } catch (err) {
+    if (err instanceof BridgeJobPendingError) {
+      return respondAsyncJobAccepted(res, err, { routeKind: 'chat', ctx, workspaceId: wsId });
+    }
+    res.status(503).json({ ok: false, message: String(err?.message || 'MCP ask failed') });
+  }
 });
 
 // ───────────────────────── ZeroDrive Primary Storage & Small-Team SQL Routes ─────────────────────────
+
+app.post('/api/zerodrive/connect', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const origin = resolveRequestOrigin(req);
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const status = await adapter.getStatus().catch(() => ({ ok: true, connected: false }));
+    let authUrl = '';
+    if (!status.connected) {
+      const auth = await createZeroDriveAuthorizeUrl({
+        workspaceId: wsId,
+        caller,
+        origin,
+        accessMode: req.body?.accessMode,
+        returnTo: req.body?.returnTo || '/#/settings',
+      }).catch(() => null);
+      authUrl = auth?.authorizeUrl || auth?.url || '';
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ...status,
+      ok: true,
+      vaultRoot: String(req.body?.vaultRoot || status.rootFolder || '_APPS/OutlierLab'),
+      authorizeUrl: authUrl,
+    });
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.post('/api/zerodrive/save', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.saveTextFile({
+      category: String(body.category || 'brain'),
+      filename: String(body.filename || 'document.md'),
+      content: String(body.content ?? ''),
+      driveId: String(body.driveId || body.drive_id || ''),
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.get('/api/zerodrive/read', async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const relPath = String(req.query.path || '').trim();
+    const driveId = String(req.query.driveId || req.query.drive_id || '').trim();
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.readTextFile(relPath, { driveId });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
 
 app.post('/api/zerodrive/authorize', async (req, res) => {
   try {
@@ -3473,25 +4262,605 @@ app.delete('/api/team/access/:email', async (req, res) => {
   }
 });
 
-app.get('/api/composio/status', async (_req, res) => {
+// ───────────────────────── Composio v3 Cloud Client Routes ─────────────────────────
+
+async function resolveComposioCredentials(req, explicitApiKey = '', explicitUserId = '') {
+  let apiKey = String(explicitApiKey || '').trim();
+  let source = apiKey ? 'request' : 'none';
+  if (!apiKey) {
+    try {
+      const access = await videoTeamAccess(req).catch(() => ({ ok: false }));
+      if (access?.ok) {
+        const info = await videoProviderInfo('composio');
+        if (info?.key) {
+          apiKey = info.key;
+          source = info.source || 'saved';
+        }
+      }
+    } catch {}
+  }
+  if (!apiKey) {
+    const envKey = getEnvValue('COMPOSIO_API_KEY');
+    if (envKey) {
+      apiKey = envKey;
+      source = 'env';
+    }
+  }
+  const settingsDoc = await loadDurableDoc('_composio_settings', 'default', {}).catch(() => ({}));
+  const caller = await resolveAuthenticatedCaller(req).catch(() => null);
+  const userId =
+    String(explicitUserId || settingsDoc?.userId || caller?.userId || 'outlier-lab-default')
+      .trim()
+      .slice(0, 120) || 'outlier-lab-default';
+  return { apiKey, userId, source };
+}
+
+app.get('/api/composio/status', async (req, res) => {
   try {
-    const { key: _k, ...info } = await videoProviderInfo('composio');
-    res.json({ ok: true, configured: Boolean(info.configured), connected: Boolean(info.configured), source: info.source, masked: info.masked });
-  } catch {
-    res.json({ ok: true, configured: false, connected: false, source: 'none', masked: '' });
+    const { apiKey, userId, source } = await resolveComposioCredentials(req);
+    const st = await composioStatus({ apiKey, userId });
+    res.set('Cache-Control', 'no-store');
+    res.json({ ...st, connected: Boolean(st.configured), source });
+  } catch (err) {
+    res.json({ ok: true, configured: false, connected: false, source: 'none', masked: '', message: String(err?.message || '') });
   }
 });
 
-app.get('/api/composio/toolkits', (_req, res) => {
-  res.json({ ok: true, toolkits: [] });
+app.post('/api/composio/configure', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawKey = String(body.apiKey || '').trim();
+    const rawUserId = String(body.userId || '').trim();
+    const existing = await resolveComposioCredentials(req, rawKey, rawUserId);
+    const effectiveKey = rawKey || existing.apiKey;
+    const effectiveUserId = rawUserId || existing.userId;
+
+    const result = await composioConfigure({ apiKey: effectiveKey, userId: effectiveUserId });
+    if (rawUserId) {
+      await saveDurableDoc('_composio_settings', 'default', { userId: effectiveUserId }).catch(() => {});
+    }
+    if (rawKey && result.ok) {
+      const access = await videoTeamAccess(req).catch(() => ({ ok: false }));
+      if (access?.ok && videoKeyStorageStatus().durable) {
+        await updateVideoProvider('composio', 'save', rawKey).catch(() => {});
+      }
+    }
+    res.set('Cache-Control', 'no-store');
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Composio configuration failed') });
+  }
 });
 
-app.get('/api/composio/connections', (_req, res) => {
-  res.json({ ok: true, connections: [] });
+app.get('/api/composio/toolkits', async (req, res) => {
+  try {
+    const { apiKey } = await resolveComposioCredentials(req);
+    const q = String(req.query.q || req.query.search || '').trim();
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit || 30) || 30));
+    const result = await composioListToolkits({ apiKey, query: q, search: q, limit });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, toolkits: [], message: String(err?.message || 'Failed listing Composio toolkits') });
+  }
 });
 
-app.get('/api/composio/tools', (_req, res) => {
-  res.json({ ok: true, tools: [] });
+app.get('/api/composio/connections', async (req, res) => {
+  try {
+    const { apiKey, userId } = await resolveComposioCredentials(req, '', String(req.query.userId || ''));
+    const result = await composioListConnections({ apiKey, userId });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, connections: [], count: 0, message: String(err?.message || 'Failed listing Composio connections') });
+  }
+});
+
+app.get('/api/composio/tools', async (req, res) => {
+  try {
+    const { apiKey } = await resolveComposioCredentials(req);
+    const toolkit = String(req.query.toolkit || req.query.toolkitSlug || '').trim();
+    const q = String(req.query.q || req.query.search || '').trim();
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit || 25) || 25));
+    const result = await composioListTools({ apiKey, toolkit, toolkitSlug: toolkit, query: q, search: q, limit });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, tools: [], message: String(err?.message || 'Failed listing Composio tools') });
+  }
+});
+
+app.post('/api/composio/connect', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { apiKey, userId } = await resolveComposioCredentials(req, '', String(body.userId || ''));
+    const result = await composioConnect({
+      apiKey,
+      toolkit: String(body.toolkit || body.toolkitSlug || '').trim(),
+      toolkitSlug: String(body.toolkitSlug || body.toolkit || '').trim(),
+      userId,
+      redirectUrl: String(body.redirectUrl || body.callbackUrl || '').trim(),
+      authConfigId: String(body.authConfigId || '').trim(),
+      credentials: body.credentials && typeof body.credentials === 'object' ? body.credentials : undefined,
+      authScheme: String(body.authScheme || '').trim(),
+    });
+    res.set('Cache-Control', 'no-store');
+    res.status(result.ok || result.requiresCustomAuth || result.noAuth ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Composio connect failed') });
+  }
+});
+
+app.post('/api/composio/execute', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { apiKey, userId } = await resolveComposioCredentials(req, '', String(body.userId || ''));
+    const result = await composioExecute({
+      apiKey,
+      toolSlug: String(body.toolSlug || body.tool || '').trim(),
+      userId,
+      arguments: body.arguments && typeof body.arguments === 'object' ? body.arguments : {},
+      connectedAccountId: String(body.connectedAccountId || '').trim(),
+    });
+    res.set('Cache-Control', 'no-store');
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Composio tool execution failed') });
+  }
+});
+
+// ───────────────────────── Cloud SEO, Research, Discovery, Socials, Media & Brain Extract Routes ─────────────────────────
+
+function buildStudioAiComplete(routingConfig, ctx, { provider = 'auto', deadlineMs = IS_VERCEL ? 20_000 : 45_000 } = {}) {
+  return async ({ system = '', prompt = '', jsonMode = false } = {}) => {
+    const out = await runTextCompletion({
+      provider: String(provider || 'auto'),
+      routingConfig,
+      system,
+      prompt,
+      jsonMode,
+      ...ctx,
+      deadlineMs,
+    });
+    return { text: out.text, provider: out.engine };
+  };
+}
+
+async function loadKnownWorkspaceCatalog(workspaceId = 'aisimple') {
+  const config = await loadConfig();
+  const knownReels = [];
+  const knownCreators = [];
+  if (Array.isArray(config.singleVideos)) {
+    for (const v of config.singleVideos) {
+      if (v && typeof v === 'object') knownReels.push(v);
+    }
+  }
+  const creators = Array.isArray(config.creators) ? config.creators : [];
+  for (const c of creators) {
+    if (c && typeof c === 'object') knownCreators.push(c);
+  }
+  // Load synced socials for this workspace if any
+  const wsId = safeWorkspaceId(workspaceId || 'aisimple');
+  const syncedDoc = await loadDurableDoc('_synced_socials', wsId, { accounts: [] }).catch(() => ({ accounts: [] }));
+  if (Array.isArray(syncedDoc?.accounts)) {
+    for (const acc of syncedDoc.accounts) {
+      if (acc && typeof acc === 'object') {
+        knownCreators.push({
+          handle: acc.handle,
+          name: acc.name || acc.handle,
+          platform: acc.platform || 'youtube',
+          followers: Number(acc.followers || 0) || 0,
+          medianViews: Number(acc.medianViews || 0) || 0,
+          url: acc.url || '',
+        });
+        if (Array.isArray(acc.items)) {
+          for (const it of acc.items) {
+            if (it && typeof it === 'object') knownReels.push(it);
+          }
+        }
+      }
+    }
+  }
+  // Load local creator JSON snapshots when present (e.g. data/sferro.ai_posts.json)
+  try {
+    const dataDir = path.join(__dirname, 'data');
+    const files = await fs.readdir(dataDir);
+    for (const f of files.filter((n) => n.endsWith('_posts.json')).slice(0, 12)) {
+      const raw = await fs.readFile(path.join(dataDir, f), 'utf8').catch(() => '');
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.posts) ? parsed.posts : [];
+      for (const p of arr.slice(0, 60)) {
+        if (p && typeof p === 'object') knownReels.push(p);
+      }
+    }
+  } catch {}
+  return { config, knownReels, knownCreators };
+}
+
+app.get('/api/seo/keyword', async (req, res) => {
+  try {
+    const q = String(req.query.q || req.query.keyword || '').trim();
+    if (!q) return res.status(400).json({ ok: false, message: 'Provide a keyword query (?q=...).' });
+    const result = await analyzeKeyword(q);
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Keyword analysis failed') });
+  }
+});
+
+app.post('/api/seo/score', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const result = await scoreVideoPackaging(body);
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'SEO packaging score failed') });
+  }
+});
+
+app.post('/api/seo/package', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, { provider: body.provider || 'auto' });
+    const result = await generatePackagingKit({
+      topic: String(body.topic || body.keyword || '').trim(),
+      hook: String(body.hook || '').trim(),
+      keyword: String(body.keyword || body.topic || '').trim(),
+      platform: String(body.platform || 'youtube').trim(),
+      workspaceProfile: body.workspaceProfile || null,
+      aiComplete,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'SEO package generation failed') });
+  }
+});
+
+app.post('/api/research/lookalikes', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const seed = String(body.seed || body.handle || body.query || '').trim();
+    if (!seed) return res.status(400).json({ ok: false, message: 'Provide a seed creator handle or topic.' });
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const [{ config, knownReels }, ctx] = await Promise.all([
+      loadKnownWorkspaceCatalog(wsId),
+      resolveAiRequestContext(req, wsId),
+    ]);
+    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, { provider: body.provider || 'auto', deadlineMs: 14_000 });
+    const result = await findLookalikeCreators({
+      seed,
+      platform: String(body.platform || 'all'),
+      limit: Math.max(1, Math.min(30, Number(body.limit || 12) || 12)),
+      knownReels,
+      aiComplete,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, creators: [], message: String(err?.message || 'Lookalike creator search failed') });
+  }
+});
+
+app.post('/api/research/brand-deals', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const brand = String(body.brand || body.query || '').trim();
+    if (!brand) return res.status(400).json({ ok: false, message: 'Provide a brand or product name.' });
+    const result = await spyBrandDeals({
+      brand,
+      platform: String(body.platform || 'all'),
+      limit: Math.max(1, Math.min(30, Number(body.limit || 15) || 15)),
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, creators: [], deals: [], message: String(err?.message || 'Brand deal spy failed') });
+  }
+});
+
+app.post('/api/research/conversations', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const topic = String(body.topic || body.query || '').trim();
+    if (!topic) return res.status(400).json({ ok: false, message: 'Provide a research topic or query.' });
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
+    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, { provider: body.provider || 'auto', deadlineMs: 15_000 });
+    const result = await mineBuyerConversations({
+      topic,
+      productA: String(body.productA || body.brandA || body.compareA || '').trim(),
+      productB: String(body.productB || body.brandB || body.compareB || '').trim(),
+      limit: Math.max(1, Math.min(25, Number(body.limit || 12) || 12)),
+      aiComplete,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, pains: [], desires: [], objections: [], message: String(err?.message || 'Buyer conversation mining failed') });
+  }
+});
+
+app.post('/api/reports/account-audit', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    let rows = Array.isArray(body.rows) ? body.rows : Array.isArray(body.videos) ? body.videos : [];
+    if (!rows.length) {
+      const { knownReels } = await loadKnownWorkspaceCatalog(wsId);
+      const handle = String(body.handle || '').replace(/^@+/, '').toLowerCase();
+      rows = handle
+        ? knownReels.filter((r) => String(r.creator_username || r.creator || r.handle || '').replace(/^@+/, '').toLowerCase() === handle)
+        : knownReels;
+      if (!rows.length) rows = knownReels;
+    }
+    const result = computeAccountAudit({
+      rows,
+      handle: String(body.handle || 'creator'),
+      socialsMeta: body.socialsMeta || body.account || null,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Account audit failed') });
+  }
+});
+
+app.post('/api/videos/global-search', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const query = String(body.query || body.q || '').trim();
+    if (!query) return res.status(400).json({ ok: false, items: [], message: 'Provide a search query.' });
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const { knownReels } = await loadKnownWorkspaceCatalog(wsId);
+    const result = await globalSearchVideos({
+      query,
+      platform: String(body.platform || 'all'),
+      limit: Math.max(1, Math.min(48, Number(body.limit || 24) || 24)),
+      knownReels,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, items: [], sources: [], message: String(err?.message || 'Global video search failed') });
+  }
+});
+
+app.get('/api/creators/discover', async (req, res) => {
+  try {
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const { knownCreators } = await loadKnownWorkspaceCatalog(wsId);
+    const result = await discoverCreators({
+      query: String(req.query.q || req.query.query || '').trim(),
+      platform: String(req.query.platform || 'youtube').trim(),
+      niche: String(req.query.niche || '').trim(),
+      mode: String(req.query.mode || 'search').trim(),
+      limit: Math.max(1, Math.min(30, Number(req.query.limit || 12) || 12)),
+      knownCreators,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, creators: [], message: String(err?.message || 'Creator discovery failed') });
+  }
+});
+
+app.post('/api/socials/sync', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const platform = String(body.platform || 'youtube').trim().toLowerCase();
+    const rawHandle = String(body.handle || body.username || '').trim();
+    if (!rawHandle) return res.status(400).json({ ok: false, message: 'Provide a social handle or profile URL.' });
+    const cleanHandle = rawHandle.replace(/^https?:\/\/[^/]+\/@?/i, '').replace(/^@+/, '').replace(/\/.*$/, '').trim() || rawHandle;
+    const role = String(body.role || 'owned').trim();
+    const limit = Math.max(1, Math.min(30, Number(body.limit || 18) || 18));
+
+    const { knownReels, knownCreators } = await loadKnownWorkspaceCatalog(wsId);
+    let items = [];
+    let profileFollowers = 0;
+    let displayName = cleanHandle;
+
+    if (/^https?:\/\//i.test(rawHandle) && /\/(reel|p|video|shorts|watch)\b/i.test(rawHandle)) {
+      const single = await fetchSingleVideo(rawHandle, { platform, enrichStats: true, ...(await videoCredentialOptions(req)) }).catch(() => null);
+      if (single && (single.shortCode || single.title)) items.push(single);
+    } else {
+      const [searchRes, discRes] = await Promise.all([
+        globalSearchVideos({ query: cleanHandle, platform, limit, knownReels }).catch(() => ({ items: [] })),
+        discoverCreators({ query: cleanHandle, platform, mode: 'search', limit: 5, knownCreators }).catch(() => ({ creators: [] })),
+      ]);
+      const matchedCreator = (discRes?.creators || []).find(
+        (c) => String(c.handle || '').replace(/^@+/, '').toLowerCase() === cleanHandle.toLowerCase()
+      ) || (discRes?.creators || [])[0];
+      if (matchedCreator) {
+        profileFollowers = Number(matchedCreator.followers || 0) || 0;
+        displayName = String(matchedCreator.name || cleanHandle);
+      }
+      items = (searchRes?.items || []).slice(0, limit).map((it) => ({
+        ...it,
+        platform: it.platform || platform,
+        creator_username: it.creator_username || cleanHandle,
+      }));
+    }
+
+    const playsList = items.map((i) => Number(i.plays || i.views || 0) || 0).filter((n) => n > 0).sort((a, b) => a - b);
+    const medianViews = playsList.length ? playsList[Math.floor(playsList.length / 2)] : 0;
+    const totalViews = playsList.reduce((a, b) => a + b, 0);
+    const account = {
+      id: `${platform}:${cleanHandle.toLowerCase()}`,
+      platform,
+      handle: `@${cleanHandle}`,
+      name: displayName,
+      role,
+      followers: profileFollowers,
+      medianViews,
+      totalViews,
+      videoCount: items.length,
+      syncedAt: new Date().toISOString(),
+      items,
+    };
+
+    const existingDoc = await loadDurableDoc('_synced_socials', wsId, { accounts: [] }).catch(() => ({ accounts: [] }));
+    const prev = Array.isArray(existingDoc?.accounts) ? existingDoc.accounts : [];
+    const nextAccounts = [
+      account,
+      ...prev.filter((a) => !(String(a.platform || '').toLowerCase() === platform && String(a.handle || '').replace(/^@+/, '').toLowerCase() === cleanHandle.toLowerCase())),
+    ].slice(0, 40);
+    await saveDurableDoc('_synced_socials', wsId, { workspaceId: wsId, accounts: nextAccounts }).catch(() => {});
+
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      workspaceId: wsId,
+      account,
+      items,
+      count: items.length,
+      message: `Synced @${cleanHandle} on ${platform} (${items.length} videos).`,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, items: [], message: String(err?.message || 'Social account sync failed') });
+  }
+});
+
+app.post('/api/socials/import-tsv', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const rawTsv = String(body.tsv || body.content || '').trim();
+    if (!rawTsv) return res.status(400).json({ ok: false, message: 'Provide TSV or CSV spreadsheet content.' });
+    const parsed = parseStudioTsv(rawTsv, wsId);
+    if (parsed.ok && Array.isArray(parsed.accounts) && parsed.accounts.length) {
+      const existingDoc = await loadDurableDoc('_synced_socials', wsId, { accounts: [] }).catch(() => ({ accounts: [] }));
+      const prev = Array.isArray(existingDoc?.accounts) ? existingDoc.accounts : [];
+      const merged = [...parsed.accounts];
+      for (const p of prev) {
+        const dup = merged.some(
+          (a) =>
+            String(a.platform || '').toLowerCase() === String(p.platform || '').toLowerCase() &&
+            String(a.handle || '').replace(/^@+/, '').toLowerCase() === String(p.handle || '').replace(/^@+/, '').toLowerCase()
+        );
+        if (!dup) merged.push(p);
+      }
+      await saveDurableDoc('_synced_socials', wsId, { workspaceId: wsId, accounts: merged.slice(0, 50) }).catch(() => {});
+    }
+    res.set('Cache-Control', 'no-store');
+    res.status(parsed.ok ? 200 : 400).json(parsed);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'TSV import failed') });
+  }
+});
+
+app.post('/api/socials/disconnect', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const platform = String(body.platform || '').trim().toLowerCase();
+    const handle = String(body.handle || '').replace(/^@+/, '').trim().toLowerCase();
+    const existingDoc = await loadDurableDoc('_synced_socials', wsId, { accounts: [] }).catch(() => ({ accounts: [] }));
+    const prev = Array.isArray(existingDoc?.accounts) ? existingDoc.accounts : [];
+    const remaining = prev.filter(
+      (a) => !(String(a.platform || '').toLowerCase() === platform && String(a.handle || '').replace(/^@+/, '').toLowerCase() === handle)
+    );
+    await saveDurableDoc('_synced_socials', wsId, { workspaceId: wsId, accounts: remaining }).catch(() => {});
+    res.json({ ok: true, workspaceId: wsId, disconnected: { platform, handle }, remainingCount: remaining.length });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Social disconnect failed') });
+  }
+});
+
+app.post('/api/media/capture', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const shortCode = String(body.shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    const rawUrl = String(body.url || body.videoUrl || '').trim();
+    const platform = String(body.platform || detectPlatformFromUrl(rawUrl) || 'instagram').trim();
+    let thumbUrl = String(body.thumbUrl || '').trim();
+    let videoUrl = String(body.videoUrl || '').trim();
+    let transcript = '';
+    if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+      const fetched = await fetchSingleVideo(rawUrl, { platform, enrichStats: true, ...(await videoCredentialOptions(req)) }).catch(() => ({}));
+      if (fetched?.thumbUrl) thumbUrl = String(fetched.thumbUrl);
+      if (fetched?.videoUrl) videoUrl = String(fetched.videoUrl);
+      if (fetched?.transcript) transcript = String(fetched.transcript);
+    }
+    const captured = Boolean(thumbUrl || videoUrl);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      shortCode,
+      platform,
+      thumbUrl,
+      videoUrl,
+      transcript,
+      captured,
+      hasLocalMp4: false,
+      message: captured
+        ? 'Captured live media preview & metadata.'
+        : 'Preview metadata refreshed. Connect your 24/7 Local Bridge for full MP4 Watch+Listen capture.',
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, captured: false, message: String(err?.message || 'Media capture failed') });
+  }
+});
+
+app.post('/api/media/backfill-thumbs', async (req, res) => {
+  try {
+    const config = await loadConfig();
+    const vids = Array.isArray(config.singleVideos) ? config.singleVideos : [];
+    const credOpts = await videoCredentialOptions(req).catch(() => ({}));
+    let captured = 0;
+    let checked = 0;
+    for (const v of vids.slice(0, 12)) {
+      if (!v || v.thumbUrl || !v.url || !/^https?:\/\//i.test(v.url)) continue;
+      checked += 1;
+      const fetched = await fetchSingleVideo(v.url, { platform: v.platform || 'instagram', enrichStats: false, ...credOpts }).catch(() => null);
+      if (fetched?.thumbUrl) {
+        v.thumbUrl = String(fetched.thumbUrl);
+        captured += 1;
+      }
+    }
+    if (captured > 0) await saveConfig(config).catch(() => {});
+    let totalThumbsOnDisk = 0;
+    try {
+      const files = await fs.readdir(path.join(__dirname, 'thumbs'));
+      totalThumbsOnDisk = files.filter((f) => /\.(?:jpe?g|png|webp)$/i.test(f)).length;
+    } catch {}
+    res.json({
+      ok: true,
+      captured,
+      checked,
+      totalThumbsOnDisk,
+      message: `Checked ${checked} videos, captured ${captured} new preview thumbnails (${totalThumbsOnDisk} cached on disk).`,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, captured: 0, message: String(err?.message || 'Thumbnail backfill failed') });
+  }
+});
+
+app.post('/api/brain/extract-file', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
+    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, { provider: body.provider || 'auto', deadlineMs: 18_000 });
+    const result = await extractBrainDocument({
+      filename: String(body.filename || 'document.txt'),
+      contentBase64: body.contentBase64 ? String(body.contentBase64) : '',
+      text: body.text !== undefined ? String(body.text) : '',
+      content: body.content !== undefined ? String(body.content) : '',
+      target: String(body.target || 'asset'),
+      workspaceId: wsId,
+      aiComplete,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Brain file extraction failed') });
+  }
 });
 
 app.post('/api/health/test', async (req, res) => {
@@ -3537,6 +4906,8 @@ app.post('/api/health/test', async (req, res) => {
     }
   }
 
+  const compCreds = await resolveComposioCredentials(req).catch(() => ({ apiKey: '', userId: '' }));
+  const compSt = await composioStatus(compCreds);
   res.json({
     ok: aiResult.ok,
     engine: aiResult.engine,
@@ -3549,7 +4920,7 @@ app.post('/api/health/test', async (req, res) => {
       bridge: { ok: status.bridgeCount > 0, count: status.bridgeCount },
       storage: status.storage,
       zerodrive: { ok: Boolean(status.storage?.zerodriveConnected || status.storage?.r2Configured), connected: Boolean(status.storage?.zerodriveConnected || status.storage?.r2Configured) },
-      composio: { ok: false, configured: false },
+      composio: { ok: Boolean(compSt.configured), configured: Boolean(compSt.configured) },
     },
   });
 });
@@ -3622,11 +4993,26 @@ app.post('/api/videos/analyze', async (req, res) => {
         provider: String(req.body.provider || 'auto'),
         routingConfig: config.aiRouting,
         workspaceProfile: req.body?.workspaceProfile || null,
-        aiCtx: ctx,
+        aiCtx: { ...ctx, ...resolveAsyncAiOptions(req) },
       });
       entry.breakdown = breakdown;
       entry.aiEngine = engine;
     } catch (err) {
+      if (err instanceof BridgeJobPendingError) {
+        // Save extracted video metadata immediately so reloading shows it while AI finishes
+        const saved = Array.isArray(config.singleVideos) ? config.singleVideos : [];
+        config.singleVideos = [
+          entry,
+          ...saved.filter((v) => v.shortCode !== shortCode && cleanVideoUrl(v.url || '', v.platform || '') !== cleanUrl),
+        ].slice(0, 100);
+        await saveConfig(config).catch(() => {});
+        return respondAsyncJobAccepted(res, err, {
+          routeKind: 'videos_analyze',
+          ctx,
+          workspaceId: entry.workspace,
+          meta: { shortCode, cleanUrl, entry },
+        });
+      }
       entry.aiError = String(err?.message || 'Breakdown failed').slice(0, 200);
     }
   }
@@ -3749,23 +5135,44 @@ app.post('/api/videos/transcribe', async (req, res) => {
 
   let breakdown = base.breakdown || null;
   if (reanalyze && hasAnalyzable) {
+    let ctx = null;
     try {
       let wsProfile = data.workspaceProfile && typeof data.workspaceProfile === 'object' ? data.workspaceProfile : null;
       if (!wsProfile && (data.workspaceId || data.workspace)) {
         wsProfile = await loadBrain(data.workspaceId || data.workspace);
       }
-      const ctx = await resolveAiRequestContext(req);
+      ctx = await resolveAiRequestContext(req);
       const resBd = await generateBreakdownForVideo(base, {
         provider,
         routingConfig: config.aiRouting,
         workspaceProfile: wsProfile,
-        aiCtx: ctx,
+        aiCtx: { ...ctx, ...resolveAsyncAiOptions(req) },
       });
       breakdown = resBd.breakdown;
       base.breakdown = breakdown;
       base.aiEngine = resBd.engine;
       delete base.aiError;
     } catch (err) {
+      if (err instanceof BridgeJobPendingError) {
+        config.singleVideos = [
+          base,
+          ...saved.filter((v) => v.shortCode !== shortCode && v.shortCode !== existing?.shortCode),
+        ].slice(0, 100);
+        await saveConfig(config).catch(() => {});
+        return respondAsyncJobAccepted(res, err, {
+          routeKind: 'videos_transcribe',
+          ctx: ctx || (await resolveAiRequestContext(req)),
+          workspaceId: base.workspace,
+          meta: {
+            shortCode,
+            existingShortCode: existing?.shortCode || '',
+            video: base,
+            successMessage: base.transcript
+              ? `Spoken transcript captured and Deep AI Breakdown updated.`
+              : `Metadata refreshed and Deep AI Breakdown updated.`,
+          },
+        });
+      }
       base.aiError = String(err?.message || 'Breakdown failed').slice(0, 200);
     }
   }

@@ -774,27 +774,70 @@ function detectedLabels(capabilities) {
 
 function runCliWithStdin(bin, cliArgs, inputText, timeoutMs = 120000) {
   return new Promise((resolve, reject) => {
-    const child = execFile(
-      bin,
-      cliArgs,
-      {
-        timeout: timeoutMs,
-        maxBuffer: 8 * 1024 * 1024,
-        windowsHide: true,
-        env: { ...process.env, PATH: ENHANCED_PATH },
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          const detail = (stderr || stdout || err.message || 'CLI execution failed').trim();
-          reject(new Error(detail.slice(0, 600)));
-          return;
-        }
-        resolve(String(stdout || '').trim());
+    const useStdin = inputText !== null && inputText !== undefined;
+    const child = spawn(bin, cliArgs, {
+      stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env, PATH: ENHANCED_PATH },
+    });
+
+    const maxBytes = 8 * 1024 * 1024;
+    let outLen = 0;
+    let errLen = 0;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let settled = false;
+
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+      setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, 1500).unref?.();
+      finish(reject, new Error(\`\${bin} timed out after \${Math.round(timeoutMs / 1000)}s\`));
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk) => {
+      if (outLen < maxBytes) {
+        stdoutChunks.push(chunk);
+        outLen += chunk.length;
       }
-    );
-    if (child.stdin) {
-      child.stdin.write(inputText);
-      child.stdin.end();
+    });
+    child.stderr?.on('data', (chunk) => {
+      if (errLen < maxBytes) {
+        stderrChunks.push(chunk);
+        errLen += chunk.length;
+      }
+    });
+
+    child.on('error', (err) => {
+      finish(reject, new Error(String(err?.message || 'CLI execution failed').slice(0, 600)));
+    });
+
+    child.on('close', (code) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code !== 0) {
+        const detail = (stderr || stdout || \`\${bin} exited with code \${code}\`).trim();
+        finish(reject, new Error(detail.slice(0, 600)));
+        return;
+      }
+      finish(resolve, stdout.trim());
+    });
+
+    if (useStdin && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(String(inputText));
     }
   });
 }
@@ -1167,20 +1210,31 @@ async function executeJob(job, capabilities, ollamaUrl, conn = {}) {
 
   if (provider === 'bridge:codex') {
     if (!capabilities.codex) throw new Error('codex CLI not found in PATH on this machine.');
-    const cliArgs = ['exec', '--skip-git-repo-check'];
+    const outFile = path.join(
+      os.tmpdir(),
+      \`outlier-codex-\${process.pid}-\${Date.now()}-\${crypto.randomBytes(4).toString('hex')}.txt\`
+    );
+    const cliArgs = ['exec', '--skip-git-repo-check', '-o', outFile];
     if (explicitModel) cliArgs.push('-m', explicitModel);
     const imgs = Array.isArray(job?.payload?.imagePaths) ? job.payload.imagePaths.slice(0, 8) : [];
     for (const imgPath of imgs) {
       if (typeof imgPath === 'string' && imgPath.trim()) cliArgs.push('-i', imgPath.trim());
     }
     cliArgs.push('-');
-    const text = await runCliWithStdin('codex', cliArgs, combinedPrompt);
-    return { text, engine: 'bridge:codex', latencyMs: Date.now() - started };
+    try {
+      const stdoutText = await runCliWithStdin('codex', cliArgs, combinedPrompt);
+      const fileText = await fs.readFile(outFile, 'utf8').catch(() => '');
+      const text = String(fileText || stdoutText || '').trim();
+      if (!text) throw new Error('codex CLI returned an empty response.');
+      return { text, engine: 'bridge:codex', latencyMs: Date.now() - started };
+    } finally {
+      await fs.unlink(outFile).catch(() => {});
+    }
   }
 
   if (provider === 'bridge:claude') {
     if (!capabilities.claude) throw new Error('claude CLI not found in PATH on this machine.');
-    const cliArgs = ['-p', '--output-format', 'text'];
+    const cliArgs = ['-p', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--output-format', 'text'];
     if (explicitModel) cliArgs.push('--model', explicitModel);
     const text = await runCliWithStdin('claude', cliArgs, combinedPrompt);
     return { text, engine: 'bridge:claude', latencyMs: Date.now() - started };
@@ -1190,7 +1244,7 @@ async function executeJob(job, capabilities, ollamaUrl, conn = {}) {
     if (!capabilities.gemini_cli) throw new Error('gemini CLI not found in PATH on this machine.');
     const cliArgs = ['-p', combinedPrompt];
     if (explicitModel) cliArgs.unshift('-m', explicitModel);
-    const text = await runCliWithStdin('gemini', cliArgs, '');
+    const text = await runCliWithStdin('gemini', cliArgs, null);
     return { text, engine: 'bridge:gemini', latencyMs: Date.now() - started };
   }
 

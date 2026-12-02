@@ -209,10 +209,13 @@
   function safeApi(path, payload) {
     if (cos().safeApi) return cos().safeApi(path, payload);
     if (typeof OL.api === 'function') return payload === undefined ? OL.api(path) : OL.api(path, payload);
-    return fetch(path, payload === undefined ? { method: 'GET' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+    return fetch(path, payload === undefined ? { method: 'GET', headers: { Accept: 'application/json' } } : { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(payload) })
       .then(async (r) => {
         const d = await r.json().catch(() => ({}));
         if (!r.ok) {
+          if (r.status === 504) {
+            throw new Error('The request timed out before finishing. If your Local CLI Bridge is connected, check its Menu Bar icon or try again — long AI runs automatically continue in background polling.');
+          }
           const msg = typeof OL.extractMessage === 'function'
             ? OL.extractMessage(d.message != null ? d.message : d.error, `HTTP ${r.status}`)
             : String((d && (typeof d.message === 'string' ? d.message : typeof d.error === 'string' ? d.error : d.error?.message)) || `HTTP ${r.status}`);

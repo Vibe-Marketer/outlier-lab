@@ -167,6 +167,14 @@
   }
 
   function extractHttpErr(data, status, path) {
+    if (status === 504) {
+      return "The request timed out before finishing. If your Local CLI Bridge is connected, check its Menu Bar icon or try again — long AI runs automatically continue in background polling.";
+    }
+    const rawStr = data && typeof data.raw === "string" ? data.raw.trim() : "";
+    const looksLikeHtml = /^<!doctype\s+html|^<html\b|^<head\b/i.test(rawStr);
+    if ((status === 503 || status === 502) && (!data || looksLikeHtml || (!data.message && !data.error))) {
+      return `The server is temporarily busy or restarting (HTTP ${status}). Please try again in a few seconds.`;
+    }
     const isRemoteStatic = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "");
     if (status === 413) {
       return readableText(data && (data.message != null ? data.message : data.error), "Upload payload exceeded direct request limit (413) — connect ZeroDrive in Settings for unlimited direct multipart video uploads.");
@@ -174,7 +182,9 @@
     if (isRemoteStatic && (status === 404 || status === 405) && String(path || "").startsWith("/api/")) {
       return readableText(data && (data.message != null ? data.message : data.error), `Cloud API route ${path} returned HTTP ${status}.`);
     }
-    return readableText(data && (data.message != null ? data.message : data.error), `Request failed (${status})`);
+    return looksLikeHtml
+      ? `Request failed (${status})`
+      : readableText(data && (data.message != null ? data.message : data.error), `Request failed (${status})`);
   }
 
   /* White-label sanitizer for any upstream text returned by local backend engines */
@@ -214,8 +224,31 @@
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(payload || {}),
     });
-    const data = await res.json().catch(() => ({}));
+    const rawText = await res.text();
+    let data = {};
+    if (rawText) {
+      try { data = JSON.parse(rawText); } catch (_) { data = { raw: rawText }; }
+    }
     if (!res.ok) throw new Error(extractHttpErr(data, res.status, path));
+    if ((res.status === 202 || (data && data.pending === true)) && data && data.jobId) {
+      if (typeof OL.pollAsyncAiJob === "function") {
+        return OL.pollAsyncAiJob(data, path);
+      }
+      const pollUrl = data.pollUrl || ("/api/ai/jobs/" + encodeURIComponent(data.jobId));
+      const deadline = Date.now() + 240000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 2200));
+        const pr = await fetch(pollUrl, { headers: { Accept: "application/json" } });
+        const pd = await pr.json().catch(() => ({}));
+        if (!pr.ok) throw new Error(extractHttpErr(pd, pr.status, pollUrl));
+        if (pd.pending === true || pd.status === "running" || pd.status === "queued") continue;
+        if (pd.status === "failed" || pd.ok === false) {
+          throw new Error(extractHttpErr(pd, pr.status, pollUrl));
+        }
+        return (pd.result && typeof pd.result === "object") ? pd.result : pd;
+      }
+      throw new Error("The background AI job took longer than 4 minutes without completing. Check your Local CLI Bridge Menu Bar icon or try again.");
+    }
     return data;
   }
 
@@ -1503,7 +1536,35 @@
     let analyzingDeepAi = false;
     let deepAiNotice = "";
     let deepAiError = "";
+    let deepAiProgressTitle = "⏳ Running Deep AI Breakdown across all 6 tabs…";
+    let deepAiProgressSub = "Analyzing transcript beats, core idea angle, hook formula, storytelling format, visual layout & SEO packaging. Long Local Bridge runs continue automatically in background polling.";
+    let deepAiStartedAt = 0;
+    let deepAiProgressTimer = null;
+    let deepAiJobUnsub = null;
     let flashUpdated = false;
+
+    const stopDeepAiProgressTrackers = () => {
+      if (deepAiProgressTimer) {
+        clearInterval(deepAiProgressTimer);
+        deepAiProgressTimer = null;
+      }
+      if (typeof deepAiJobUnsub === "function") {
+        try { deepAiJobUnsub(); } catch (_) {}
+        deepAiJobUnsub = null;
+      }
+    };
+
+    const syncDeepAiProgressDom = () => {
+      const box = document.getElementById("vs-deep-ai-progress");
+      if (!box) return;
+      const titleEl = box.querySelector("[data-deep-ai-title]");
+      const subEl = box.querySelector("[data-deep-ai-sub]");
+      const secs = deepAiStartedAt ? Math.max(1, Math.round((Date.now() - deepAiStartedAt) / 1000)) : 0;
+      if (titleEl) {
+        titleEl.textContent = secs ? `${deepAiProgressTitle} (${secs}s)` : deepAiProgressTitle;
+      }
+      if (subEl) subEl.textContent = deepAiProgressSub;
+    };
 
     const persistUpdatedReel = (updated) => {
       const st = getStudioState();
@@ -1627,8 +1688,8 @@
             <section class="vs-bd-right" id="vs-bd-right">
               ${analyzingDeepAi ? `
                 <div class="vs-card-box vs-tint-butter vs-mb-12" id="vs-deep-ai-progress" role="status" aria-live="polite">
-                  <strong>⏳ Running Deep AI Breakdown across all 6 tabs…</strong>
-                  <div class="vs-muted-sm vs-mt-4">Analyzing transcript beats, core idea angle, hook formula, storytelling format, visual layout &amp; SEO packaging. This usually takes 5–15 seconds.</div>
+                  <strong data-deep-ai-title>${esc(deepAiProgressTitle)}</strong>
+                  <div class="vs-muted-sm vs-mt-4" data-deep-ai-sub>${esc(deepAiProgressSub)}</div>
                 </div>
               ` : ""}
               ${!analyzingDeepAi && deepAiNotice ? `
@@ -1676,6 +1737,7 @@
         </div>`;
 
       const close = () => {
+        stopDeepAiProgressTrackers();
         cleanupKeys();
         overlay.remove();
       };
@@ -1759,11 +1821,34 @@
 
       const doDeepAi = async () => {
         if (analyzingDeepAi) return;
+        stopDeepAiProgressTrackers();
         analyzingDeepAi = true;
         deepAiNotice = "";
         deepAiError = "";
+        deepAiStartedAt = Date.now();
+        deepAiProgressTitle = "⏳ Running Deep AI Breakdown across all 6 tabs…";
+        deepAiProgressSub = "Analyzing transcript beats, core idea angle, hook formula, storytelling format, visual layout & SEO packaging. Long Local Bridge runs continue automatically in background polling.";
         flashUpdated = false;
         renderOverlay();
+        syncDeepAiProgressDom();
+        deepAiProgressTimer = setInterval(syncDeepAiProgressDom, 1000);
+        if (typeof OL.on === "function") {
+          deepAiJobUnsub = OL.on("ai:job-progress", (ev) => {
+            if (!ev || !analyzingDeepAi) return;
+            if (ev.path && !String(ev.path).includes("/api/ai/breakdown")) return;
+            const host = ev.deviceName || ev.provider || "";
+            if (host) {
+              deepAiProgressTitle = `⏳ Running Deep AI Breakdown on ${host}…`;
+            }
+            if (ev.message) {
+              deepAiProgressSub = `${ev.message} (background polling active — no timeout)`;
+            }
+            if (ev.elapsedMs && Number(ev.elapsedMs) > 0) {
+              deepAiStartedAt = Math.min(deepAiStartedAt, Date.now() - Number(ev.elapsedMs));
+            }
+            syncDeepAiProgressDom();
+          });
+        }
         try {
           const ws = activeWorkspace();
           const res = await apiPost("/api/ai/breakdown", {
@@ -1775,6 +1860,7 @@
           if (res && res.breakdown) {
             const normalizedBd = normalizeBreakdownData(res.breakdown, current);
             persistUpdatedReel({ ...current, breakdown: normalizedBd });
+            stopDeepAiProgressTrackers();
             analyzingDeepAi = false;
             flashUpdated = true;
             deepAiNotice = `Deep AI Breakdown updated across all 6 tabs (${normalizedBd.engine || res.engine || "AI"})`;
@@ -1789,6 +1875,7 @@
             throw new Error("No breakdown returned from server");
           }
         } catch (err) {
+          stopDeepAiProgressTrackers();
           analyzingDeepAi = false;
           deepAiError = readableText(err, "AI breakdown failed — verify your AI Engine & Bridge connection in Settings.");
           toast(deepAiError, "error");
@@ -8188,6 +8275,7 @@
       .vs-metric-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
 
       .vs-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+      .vs-bd-shell .vs-pill { white-space: normal; word-break: break-word; max-width: 100%; line-height: 1.35; border-radius: 12px; }
       .vs-pill-green { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); }
       .vs-pill-blue { background: var(--blue-soft, rgba(29,78,216,0.11)); color: var(--blue, #1d4ed8); }
       .vs-pill-amber { background: var(--amber-soft, rgba(180,83,9,0.12)); color: var(--amber, #b45309); }

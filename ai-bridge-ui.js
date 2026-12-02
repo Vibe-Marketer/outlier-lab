@@ -871,10 +871,16 @@
       throw err;
     }
     if (!res.ok && data.ok !== false) {
-      const err = new Error(extractMsg(data.message != null ? data.message : data.error, `HTTP ${res.status}`));
+      const msg = res.status === 504
+        ? 'The request timed out before finishing. If your Local CLI Bridge is connected, check its Menu Bar icon or try again — long AI runs automatically continue in background polling.'
+        : extractMsg(data.message != null ? data.message : data.error, `HTTP ${res.status}`);
+      const err = new Error(msg);
       err.status = res.status;
       err.payload = data;
       throw err;
+    }
+    if ((res.status === 202 || (data && data.pending === true)) && data && data.jobId && window.OL && typeof window.OL.pollAsyncAiJob === 'function') {
+      return window.OL.pollAsyncAiJob(data, url);
     }
     return data;
   }

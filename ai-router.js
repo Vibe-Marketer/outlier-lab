@@ -44,6 +44,20 @@ export class AiConfigError extends Error {
   }
 }
 
+export class BridgeJobPendingError extends Error {
+  constructor({ jobId, bridgeJobId, provider, deviceName = 'Local Bridge', elapsedMs = 0, message = '' } = {}) {
+    const cleanMsg = message || `Running on ${deviceName} (${provider || 'bridge'})…`;
+    super(cleanMsg);
+    this.name = 'BridgeJobPendingError';
+    this.status = 202;
+    this.jobId = jobId;
+    this.bridgeJobId = bridgeJobId || jobId;
+    this.provider = provider || 'bridge';
+    this.deviceName = deviceName || 'Local Bridge';
+    this.elapsedMs = Number(elapsedMs) || 0;
+  }
+}
+
 // ───────────────────────── Modality Lanes & Provider Catalog ─────────────────────────
 
 export const MODALITY_LANES = [
@@ -311,10 +325,14 @@ const PROVIDER_ALIASES = {
 };
 
 const ALLOWED_MODES = new Set(['bridge_first', 'bridge_only', 'cloud_first']);
-const BRIDGE_TTL_MS = 65_000;
+export const BRIDGE_TTL_MS = 65_000;
 const BRIDGE_DEVICE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30d credential retention so sleep/reboot never requires re-pairing
 const PAIR_TTL_MS = 10 * 60_000;
 const JOB_TIMEOUT_MS = IS_VERCEL ? 50_000 : 120_000;
+export const BRIDGE_INLINE_WAIT_MS = 25_000;
+export const BRIDGE_ASYNC_JOB_TTL_MS = 180_000; // 3m for long local CLI runs behind 202 polling
+export const CLOUD_FAILOVER_BUDGET_MS = 44_000;
+export const CLOUD_ATTEMPT_TIMEOUT_MS = 22_000;
 const POLL_WAIT_MS = IS_VERCEL ? 4_000 : 20_000;
 
 const bridgeEvents = new EventEmitter();
@@ -1014,9 +1032,30 @@ async function findBridgeForProvider(providerId, cachedDevices = null, accessCtx
   return eligible[0];
 }
 
+export async function getBridgeJobStatus(jobId) {
+  if (!jobId) return null;
+  return getJob(jobId);
+}
+
+export async function removeBridgeJob(jobId) {
+  if (!jobId) return false;
+  return deleteJob(jobId);
+}
+
 export async function dispatchToBridge(
   providerId,
-  { prompt = '', system = '', model = '', jobType = 'text', payload = null, accessCtx = null, targetBridgeId = '', timeoutMs = 0 }
+  {
+    prompt = '',
+    system = '',
+    model = '',
+    jobType = 'text',
+    payload = null,
+    accessCtx = null,
+    targetBridgeId = '',
+    timeoutMs = 0,
+    asyncCapable = false,
+    inlineWaitMs = 0,
+  }
 ) {
   const canon = canonicalProviderId(providerId);
   const bridge = await findBridgeForProvider(canon, null, accessCtx, targetBridgeId);
@@ -1025,11 +1064,19 @@ export async function dispatchToBridge(
   }
 
   const effectiveTimeout = Math.max(15_000, Number(timeoutMs || JOB_TIMEOUT_MS));
+  const waitBudgetMs = asyncCapable
+    ? Math.max(50, Number(inlineWaitMs || BRIDGE_INLINE_WAIT_MS))
+    : effectiveTimeout;
+  const jobTtlMs = asyncCapable
+    ? Math.max(BRIDGE_ASYNC_JOB_TTL_MS, effectiveTimeout + 60_000)
+    : effectiveTimeout + 15_000;
+
   const jobId = `job_${crypto.randomBytes(8).toString('hex')}`;
   const now = Date.now();
   const job = {
     jobId,
     bridgeId: bridge.bridgeId,
+    deviceName: bridge.deviceName || 'Local Bridge',
     jobType,
     provider: canon,
     model: model && model !== 'default' ? model : '',
@@ -1038,16 +1085,16 @@ export async function dispatchToBridge(
     payload,
     status: 'queued',
     createdAt: now,
-    expiresAt: now + effectiveTimeout + 15_000,
+    expiresAt: now + jobTtlMs,
   };
 
   await putJob(job);
   bridgeEvents.emit(`job:${bridge.bridgeId}`, jobId);
 
-  const deadline = Date.now() + effectiveTimeout;
+  const deadline = Date.now() + waitBudgetMs;
   while (Date.now() < deadline) {
     await new Promise((resolve) => {
-      const waitMs = Math.min(400, Math.max(50, deadline - Date.now()));
+      const waitMs = Math.min(400, Math.max(20, deadline - Date.now()));
       const onDone = () => {
         clearTimeout(timer);
         resolve();
@@ -1070,6 +1117,7 @@ export async function dispatchToBridge(
         engine: String(latest.resultEngine || canon),
         latencyMs: Number(latest.resultLatencyMs) || Date.now() - now,
         data: latest.resultData || null,
+        deviceName: bridge.deviceName || 'Local Bridge',
       };
     }
     if (latest.status === 'error') {
@@ -1078,8 +1126,36 @@ export async function dispatchToBridge(
     }
   }
 
+  // Re-check once right at boundary in case result landed just as timer fired
+  const finalCheck = await getJob(jobId);
+  if (finalCheck?.status === 'done') {
+    await deleteJob(jobId).catch(() => {});
+    return {
+      text: String(finalCheck.resultText || ''),
+      engine: String(finalCheck.resultEngine || canon),
+      latencyMs: Number(finalCheck.resultLatencyMs) || Date.now() - now,
+      data: finalCheck.resultData || null,
+      deviceName: bridge.deviceName || 'Local Bridge',
+    };
+  }
+  if (finalCheck?.status === 'error') {
+    await deleteJob(jobId).catch(() => {});
+    throw new Error(String(finalCheck.error || 'Local bridge execution failed'));
+  }
+
+  if (asyncCapable) {
+    // Leave _bridge_jobs/{jobId} intact so the Local Bridge can complete and GET /api/ai/jobs/:jobId returns the result!
+    throw new BridgeJobPendingError({
+      jobId,
+      bridgeJobId: jobId,
+      provider: canon,
+      deviceName: bridge.deviceName || 'Local Bridge',
+      elapsedMs: Date.now() - now,
+    });
+  }
+
   await deleteJob(jobId).catch(() => {});
-  throw new Error(`Local bridge timed out waiting for ${canon} (${Math.round(JOB_TIMEOUT_MS / 1000)}s).`);
+  throw new Error(`Local bridge timed out waiting for ${canon} (${Math.round(effectiveTimeout / 1000)}s).`);
 }
 
 // ───────────────────────── Server-Side Cloud Backup Providers ─────────────────────────
@@ -1095,23 +1171,39 @@ function getGeminiClient(apiKey) {
   return _geminiClients.get(apiKey);
 }
 
-async function callGemini({ prompt, system, model, jsonMode, apiKey }) {
+async function callGemini({ prompt, system, model, jsonMode, apiKey, timeoutMs = CLOUD_ATTEMPT_TIMEOUT_MS }) {
   const ai = getGeminiClient(apiKey);
   const chosenModel = model || 'gemini-2.5-flash';
   const config = {};
   if (system) config.systemInstruction = system;
   if (jsonMode) config.responseMimeType = 'application/json';
-  const response = await ai.models.generateContent({
-    model: chosenModel,
-    contents: prompt,
-    config,
+  const ac = new AbortController();
+  config.abortSignal = ac.signal;
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      ac.abort();
+      reject(new Error(`Gemini API timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
   });
-  const text = (response.text ?? '').trim();
-  if (!text) throw new Error('Gemini returned an empty response.');
-  return { text, engine: `gemini (${chosenModel})` };
+  try {
+    const response = await Promise.race([
+      ai.models.generateContent({
+        model: chosenModel,
+        contents: prompt,
+        config,
+      }),
+      timeoutPromise,
+    ]);
+    const text = (response.text ?? '').trim();
+    if (!text) throw new Error('Gemini returned an empty response.');
+    return { text, engine: `gemini (${chosenModel})` };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-async function callAnthropic({ prompt, system, model, apiKey }) {
+async function callAnthropic({ prompt, system, model, apiKey, timeoutMs = CLOUD_ATTEMPT_TIMEOUT_MS }) {
   if (!apiKey) throw new Error('Anthropic API key is not configured.');
   const chosenModel = model || 'claude-sonnet-4-20250514';
   const res = await fetch('https://api.anthropic.com/v1/messages', {
@@ -1127,6 +1219,7 @@ async function callAnthropic({ prompt, system, model, apiKey }) {
       ...(system ? { system } : {}),
       messages: [{ role: 'user', content: prompt }],
     }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -1139,7 +1232,7 @@ async function callAnthropic({ prompt, system, model, apiKey }) {
   return { text, engine: `anthropic (${chosenModel})` };
 }
 
-async function callOpenAI({ prompt, system, model, jsonMode, apiKey }) {
+async function callOpenAI({ prompt, system, model, jsonMode, apiKey, timeoutMs = CLOUD_ATTEMPT_TIMEOUT_MS }) {
   if (!apiKey) throw new Error('OpenAI API key is not configured.');
   const chosenModel = model || 'gpt-4.1-mini';
   const messages = [];
@@ -1154,6 +1247,7 @@ async function callOpenAI({ prompt, system, model, jsonMode, apiKey }) {
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -1164,7 +1258,7 @@ async function callOpenAI({ prompt, system, model, jsonMode, apiKey }) {
   return { text, engine: `openai (${chosenModel})` };
 }
 
-async function callOpenRouter({ prompt, system, model, apiKey }) {
+async function callOpenRouter({ prompt, system, model, apiKey, timeoutMs = CLOUD_ATTEMPT_TIMEOUT_MS }) {
   if (!apiKey) throw new Error('OpenRouter API key is not configured.');
   const chosenModel = model || 'anthropic/claude-sonnet-4';
   const messages = [];
@@ -1178,6 +1272,7 @@ async function callOpenRouter({ prompt, system, model, apiKey }) {
       'X-Title': 'AI Simple Outlier Lab',
     },
     body: JSON.stringify({ model: chosenModel, messages }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -1188,7 +1283,7 @@ async function callOpenRouter({ prompt, system, model, apiKey }) {
   return { text, engine: `openrouter (${chosenModel})` };
 }
 
-async function testFalConnectivity({ apiKey, model }) {
+async function testFalConnectivity({ apiKey, model, timeoutMs = 15_000 }) {
   if (!apiKey) throw new Error('Fal.ai API key (FAL_KEY) is not configured.');
   const chosenModel = model || 'fal-ai/flux-pro/v1.1';
   if (!/^[a-zA-Z0-9._/-]+$/.test(chosenModel) || chosenModel.includes('..') || chosenModel.startsWith('/')) {
@@ -1202,6 +1297,7 @@ async function testFalConnectivity({ apiKey, model }) {
       Authorization: `Key ${apiKey}`,
       Accept: 'application/json',
     },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (res.status === 401 || res.status === 403) {
     const errBody = await res.json().catch(() => ({}));
@@ -1917,6 +2013,9 @@ export async function runTextCompletion({
   caller = null,
   workspaceId = 'aisimple',
   isWorkspaceMember = true,
+  asyncCapable = false,
+  inlineWaitMs = 0,
+  deadlineMs = 0,
 }) {
   const safeModality = modality === 'vision' ? 'vision' : 'text';
   const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
@@ -1942,6 +2041,9 @@ export async function runTextCompletion({
   const candidates = resolveCandidateOrder(routing, provider, safeModality);
   const devices = await listDevices();
   const attempts = [];
+  const totalBudgetMs =
+    Number(deadlineMs) > 0 ? Number(deadlineMs) : IS_VERCEL ? CLOUD_FAILOVER_BUDGET_MS : 120_000;
+  const totalDeadline = Date.now() + totalBudgetMs;
 
   const keyFor = (id) =>
     resolveScopedKeyInfo({
@@ -1960,6 +2062,7 @@ export async function runTextCompletion({
     const chosenModel = resolveModelForRun(routing, id, safeModality);
 
     if (isBridge) {
+      // Instant 0ms skip for offline / stale (>65s lastSeenAt) bridges
       const bridge = await findBridgeForProvider(id, devices, accessCtx);
       if (!bridge) {
         attempts.push({ provider: id, status: 'skipped', reason: 'Local bridge offline' });
@@ -1975,23 +2078,41 @@ export async function runTextCompletion({
         });
         continue;
       }
+      const remainingBeforeAttempt = totalDeadline - Date.now();
+      if (remainingBeforeAttempt < 1_000) {
+        attempts.push({
+          provider: id,
+          status: 'skipped',
+          reason: `Failover budget exhausted (${Math.round(totalBudgetMs / 1000)}s limit)`,
+        });
+        break;
+      }
     }
 
     const t0 = Date.now();
     try {
       let result;
       if (isBridge) {
-        result = await dispatchToBridge(id, { prompt, system, model: chosenModel, accessCtx });
+        result = await dispatchToBridge(id, {
+          prompt,
+          system,
+          model: chosenModel,
+          accessCtx,
+          asyncCapable,
+          inlineWaitMs,
+        });
       } else {
+        const remainingMs = Math.max(500, totalDeadline - Date.now());
+        const attemptTimeoutMs = Math.min(CLOUD_ATTEMPT_TIMEOUT_MS, remainingMs);
         const { key: apiKey } = keyFor(id);
         if (id === 'gemini') {
-          result = await callGemini({ prompt, system, model: chosenModel, jsonMode, apiKey });
+          result = await callGemini({ prompt, system, model: chosenModel, jsonMode, apiKey, timeoutMs: attemptTimeoutMs });
         } else if (id === 'anthropic') {
-          result = await callAnthropic({ prompt, system, model: chosenModel, apiKey });
+          result = await callAnthropic({ prompt, system, model: chosenModel, apiKey, timeoutMs: attemptTimeoutMs });
         } else if (id === 'openai') {
-          result = await callOpenAI({ prompt, system, model: chosenModel, jsonMode, apiKey });
+          result = await callOpenAI({ prompt, system, model: chosenModel, jsonMode, apiKey, timeoutMs: attemptTimeoutMs });
         } else if (id === 'openrouter') {
-          result = await callOpenRouter({ prompt, system, model: chosenModel, apiKey });
+          result = await callOpenRouter({ prompt, system, model: chosenModel, apiKey, timeoutMs: attemptTimeoutMs });
         } else {
           continue;
         }
@@ -2009,6 +2130,10 @@ export async function runTextCompletion({
         attempts,
       };
     } catch (err) {
+      // Never swallow BridgeJobPendingError — propagate straight up so server.js returns HTTP 202!
+      if (err instanceof BridgeJobPendingError) {
+        throw err;
+      }
       const latencyMs = Date.now() - t0;
       attempts.push({
         provider: id,

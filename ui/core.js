@@ -985,14 +985,145 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
   }
 
   // ------------------------------------------------------------------------
-  // Clean Fetch Wrapper (never silently swallows errors)
+  // Clean Fetch Wrapper with Transparent 202 Async AI Job Polling
   // ------------------------------------------------------------------------
+  function formatGatewayError(status, data, path) {
+    if (status === 504) {
+      return "The request timed out before finishing. If your Local CLI Bridge is connected, check its Menu Bar icon or try again — long AI runs automatically continue in background polling.";
+    }
+    const rawStr = data && typeof data.raw === "string" ? data.raw.trim() : "";
+    const looksLikeHtml = /^<!doctype\s+html|^<html\b|^<head\b/i.test(rawStr);
+    if (status === 503 || status === 502) {
+      if (!data || looksLikeHtml || (!data.message && !data.error)) {
+        return `The server is temporarily busy or restarting (HTTP ${status}). Please try again in a few seconds.`;
+      }
+    }
+    const candidate = data && (data.message != null ? data.message : data.error);
+    if (candidate != null && !looksLikeHtml) {
+      return extractMessage(candidate, "HTTP " + status + " from " + path);
+    }
+    return "HTTP " + status + " from " + path;
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function pollAsyncAiJob(initialData, sourcePath, opts) {
+    const options = opts || {};
+    const jobId = String((initialData && initialData.jobId) || "").trim();
+    if (!jobId) return initialData;
+    const pollUrl = (initialData && initialData.pollUrl) || ("/api/ai/jobs/" + encodeURIComponent(jobId));
+    const pollIntervalMs = Math.max(500, Number(options.pollIntervalMs || 2200));
+    const maxPollMs = Math.max(15000, Number(options.maxPollMs || 240000));
+    const initialElapsed = Math.max(0, Number((initialData && initialData.elapsedMs) || 0));
+    const startedAt = Date.now() - initialElapsed;
+    const deadline = Date.now() + maxPollMs;
+    let transientErrors = 0;
+
+    emit("ai:job-progress", {
+      jobId,
+      path: sourcePath || "",
+      status: (initialData && initialData.status) || "running",
+      provider: (initialData && initialData.provider) || "",
+      deviceName: (initialData && initialData.deviceName) || "",
+      elapsedMs: initialElapsed,
+      message: (initialData && initialData.message) || "Running AI job in background…",
+    });
+
+    while (Date.now() < deadline) {
+      await sleepMs(pollIntervalMs);
+      let res;
+      try {
+        res = await fetch(pollUrl, { method: "GET", headers: { Accept: "application/json" } });
+      } catch (netErr) {
+        transientErrors += 1;
+        if (transientErrors > 4) {
+          throw new Error("Lost connection while polling background AI job — please try again.");
+        }
+        continue;
+      }
+
+      const text = await res.text();
+      let poll = {};
+      if (text) {
+        try {
+          poll = JSON.parse(text);
+        } catch (_) {
+          poll = { raw: text };
+        }
+      }
+
+      if (!res.ok) {
+        if ((res.status === 502 || res.status === 503 || res.status === 504) && transientErrors < 4) {
+          transientErrors += 1;
+          continue;
+        }
+        const err = new Error(formatGatewayError(res.status, poll, pollUrl));
+        err.status = res.status;
+        err.data = poll;
+        throw err;
+      }
+
+      transientErrors = 0;
+      const elapsedMs = Math.max(Number(poll.elapsedMs || 0), Date.now() - startedAt);
+      const status = String(poll.status || (poll.pending ? "running" : (poll.ok === false ? "failed" : "completed")));
+
+      if (poll.pending === true || status === "running" || status === "queued") {
+        emit("ai:job-progress", {
+          jobId,
+          path: sourcePath || "",
+          status,
+          provider: poll.provider || (initialData && initialData.provider) || "",
+          deviceName: poll.deviceName || (initialData && initialData.deviceName) || "",
+          elapsedMs,
+          message: poll.message || (initialData && initialData.message) || "Running AI job…",
+        });
+        continue;
+      }
+
+      if (status === "failed" || poll.ok === false) {
+        const failMsg = extractMessage(poll.message != null ? poll.message : poll.error, "AI job failed");
+        emit("ai:job-progress", {
+          jobId,
+          path: sourcePath || "",
+          status: "failed",
+          provider: poll.provider || (initialData && initialData.provider) || "",
+          deviceName: poll.deviceName || (initialData && initialData.deviceName) || "",
+          elapsedMs,
+          message: failMsg,
+        });
+        const err = new Error(failMsg);
+        err.status = res.status;
+        err.data = poll;
+        throw err;
+      }
+
+      emit("ai:job-progress", {
+        jobId,
+        path: sourcePath || "",
+        status: "completed",
+        provider: poll.provider || (initialData && initialData.provider) || "",
+        deviceName: poll.deviceName || (initialData && initialData.deviceName) || "",
+        elapsedMs,
+        message: "Completed",
+      });
+
+      if (poll.result && typeof poll.result === "object") {
+        return poll.result;
+      }
+      return poll;
+    }
+
+    throw new Error("The background AI job took longer than 4 minutes without completing. Check your Local CLI Bridge Menu Bar icon or try again.");
+  }
+
   async function api(path, payload, opts) {
     const options = opts || {};
     const method = options.method || (payload !== undefined ? "POST" : "GET");
     const fetchOpts = {
       method,
-      headers: {},
+      headers: { Accept: "application/json" },
     };
 
     if (payload !== undefined && method !== "GET") {
@@ -1015,7 +1146,7 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
       if (timer) clearTimeout(timer);
       const msg = err && err.name === "AbortError"
         ? "Request timed out (" + path + ")"
-        : "Network error reaching " + path + " — is the local studio server running?";
+        : "Network error reaching " + path + " — check your internet connection or Studio server.";
       throw new Error(msg);
     }
     if (timer) clearTimeout(timer);
@@ -1032,7 +1163,7 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
 
     if (!res.ok) {
       const isRemoteStatic = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "");
-      let serverMsg = extractMessage(data && (data.message != null ? data.message : data.error), "HTTP " + res.status + " from " + path);
+      let serverMsg = formatGatewayError(res.status, data, path);
       if (isRemoteStatic && res.status === 413 && String(path || "").startsWith("/api/")) {
         serverMsg = "Upload exceeded direct request limit (413) — connect ZeroDrive in Settings → Storage for unlimited multipart video uploads.";
       } else if (isRemoteStatic && (res.status === 404 || res.status === 405) && String(path || "").startsWith("/api/")) {
@@ -1049,6 +1180,10 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
       err.status = res.status;
       err.data = data;
       throw err;
+    }
+
+    if ((res.status === 202 || (data && data.pending === true)) && data && data.jobId && options.noPoll !== true) {
+      return pollAsyncAiJob(data, path, options);
     }
 
     return data;
@@ -2603,6 +2738,7 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     deepClone,
     toast,
     api,
+    pollAsyncAiJob,
     copyText,
     downloadFile,
     on,

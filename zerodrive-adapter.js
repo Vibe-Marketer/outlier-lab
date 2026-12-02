@@ -1428,6 +1428,129 @@ export class ZeroDriveStorageAdapter {
     return { ok: true, deleted: true, driveId: cleanDriveId || 'primary', path: safePath };
   }
 
+  async saveTextFile({ category = 'brain', filename = 'document.md', content = '', driveId = '' } = {}) {
+    await this._requireMember();
+    const cleanCat = String(category || 'brain')
+      .toLowerCase()
+      .replace(/[^a-z0-9/_-]+/g, '-')
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/\.\./g, '') || 'brain';
+    const cleanName = path
+      .basename(String(filename || 'document.md'))
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .slice(0, 120) || 'document.md';
+    const textContent = String(content ?? '');
+    const cleanDriveId = sanitizeDriveId(driveId);
+    const conn = await getZeroDriveConnection(this.workspaceId);
+    const relAppPath = `${DEFAULT_ROOT_FOLDER}/${cleanCat}/${cleanName}`;
+
+    if (conn && conn.encryptedTokens?.accessToken && conn.status !== 'disconnected') {
+      const scopeInfo = resolveConnectionScope(conn);
+      const vaultPath = sanitizeVaultPath(`${scopeInfo.appFolder}/${cleanCat}/${cleanName}`, {
+        rootFolder: scopeInfo.rootFolder,
+      });
+      await this._withSdk((client) =>
+        client.files.write(vaultPath, textContent, {
+          contentType: cleanName.endsWith('.json') ? 'application/json' : 'text/markdown; charset=utf-8',
+          ...(cleanDriveId ? { driveId: cleanDriveId } : {}),
+        })
+      );
+      return {
+        ok: true,
+        syncedToCloud: true,
+        storage: 'zerodrive',
+        driveId: cleanDriveId || 'primary',
+        vaultPath,
+        path: vaultPath,
+        bytes: Buffer.byteLength(textContent, 'utf8'),
+      };
+    }
+
+    // Durable fallback when ZeroDrive OAuth is not connected yet
+    if (!IS_VERCEL) {
+      const mirrorPath = path.join(MIRROR_ROOT, safeWorkspaceId(this.workspaceId), cleanCat, cleanName);
+      await fs.mkdir(path.dirname(mirrorPath), { recursive: true });
+      await fs.writeFile(mirrorPath, textContent, 'utf8');
+      return {
+        ok: true,
+        syncedToCloud: false,
+        storage: 'local_mirror',
+        vaultPath: relAppPath,
+        path: relAppPath,
+        bytes: Buffer.byteLength(textContent, 'utf8'),
+      };
+    }
+    const { saveAppDoc } = await import('./bridge-store.js');
+    const docKey = crypto.createHash('sha1').update(`${this.workspaceId}:${relAppPath}`).digest('hex').slice(0, 24);
+    await saveAppDoc('_zerodrive_docs', docKey, {
+      workspaceId: this.workspaceId,
+      path: relAppPath,
+      content: textContent,
+      updatedAt: new Date().toISOString(),
+    });
+    return {
+      ok: true,
+      syncedToCloud: false,
+      storage: 'firestore_mirror',
+      vaultPath: relAppPath,
+      path: relAppPath,
+      bytes: Buffer.byteLength(textContent, 'utf8'),
+    };
+  }
+
+  async readTextFile(relPath, { driveId = '' } = {}) {
+    await this._requireMember();
+    const rawPath = String(relPath || '').trim().replace(/^\/+/, '');
+    if (!rawPath || rawPath.includes('..')) {
+      throw new ZeroDriveStorageError(400, { code: 'invalid_path', message: 'Provide a valid file path.' });
+    }
+    const cleanDriveId = sanitizeDriveId(driveId);
+    const conn = await getZeroDriveConnection(this.workspaceId);
+
+    if (conn && conn.encryptedTokens?.accessToken && conn.status !== 'disconnected') {
+      const scopeInfo = resolveConnectionScope(conn);
+      const safePath = sanitizeVaultPath(rawPath, { rootFolder: scopeInfo.rootFolder });
+      const { data } = await this._withSdk((client) =>
+        client.files.read(safePath, cleanDriveId ? { driveId: cleanDriveId } : {})
+      );
+      const content =
+        typeof data === 'string'
+          ? data
+          : String(data?.content ?? data?.text ?? data?.data ?? '');
+      return {
+        ok: true,
+        source: 'zerodrive',
+        driveId: cleanDriveId || 'primary',
+        path: safePath,
+        content,
+        bytes: Buffer.byteLength(content, 'utf8'),
+      };
+    }
+
+    // Fallback to local mirror or Firestore doc mirror
+    const stripped = rawPath.replace(new RegExp(`^${DEFAULT_ROOT_FOLDER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`), '');
+    if (!IS_VERCEL) {
+      const candidates = [
+        path.join(MIRROR_ROOT, safeWorkspaceId(this.workspaceId), stripped),
+        path.join(MIRROR_ROOT, stripped),
+      ];
+      for (const fp of candidates) {
+        try {
+          const content = await fs.readFile(fp, 'utf8');
+          return { ok: true, source: 'local_mirror', path: rawPath, content, bytes: Buffer.byteLength(content, 'utf8') };
+        } catch {}
+      }
+    }
+    const { loadAppDoc } = await import('./bridge-store.js');
+    const normPath = rawPath.startsWith(`${DEFAULT_ROOT_FOLDER}/`) ? rawPath : `${DEFAULT_ROOT_FOLDER}/${rawPath}`;
+    const docKey = crypto.createHash('sha1').update(`${this.workspaceId}:${normPath}`).digest('hex').slice(0, 24);
+    const doc = await loadAppDoc('_zerodrive_docs', docKey, null);
+    if (doc && typeof doc.content === 'string') {
+      return { ok: true, source: 'firestore_mirror', path: normPath, content: doc.content, bytes: Buffer.byteLength(doc.content, 'utf8') };
+    }
+    throw new ZeroDriveStorageError(404, { code: 'not_found', message: `File not found in ZeroDrive: ${rawPath}` });
+  }
+
   async transferFile({
     action = 'copy',
     sourceDriveId = 'primary',

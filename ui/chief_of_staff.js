@@ -366,11 +366,14 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       return payload === undefined ? OL.api(path) : OL.api(path, payload);
     }
     const opts = payload === undefined
-      ? { method: 'GET' }
-      : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) };
+      ? { method: 'GET', headers: { Accept: 'application/json' } }
+      : { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(payload) };
     return fetch(path, opts).then(async (r) => {
       const data = await r.json().catch(() => ({}));
       if (!r.ok) {
+        if (r.status === 504) {
+          throw new Error('The request timed out before finishing. If your Local CLI Bridge is connected, check its Menu Bar icon or try again — long AI runs automatically continue in background polling.');
+        }
         const msg = typeof OL.extractMessage === 'function'
           ? OL.extractMessage(data.message != null ? data.message : data.error, `HTTP ${r.status}`)
           : String((data && (typeof data.message === 'string' ? data.message : typeof data.error === 'string' ? data.error : data.error?.message)) || `HTTP ${r.status}`);
@@ -858,7 +861,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           `;
         }).join('') + (_chatSending ? `
           <div class="cos-msg cos-msg--assistant">
-            <div class="cos-msg-bubble" style="color:#686469;">${esc(thinkingText)}</div>
+            <div class="cos-msg-bubble" id="cos-chat-thinking-bubble" style="color:#686469;">${esc(thinkingText)}</div>
           </div>
         ` : '');
 
@@ -1049,6 +1052,20 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       persistChat(chat);
       draw();
 
+      let unsubJob = null;
+      if (typeof OL.on === 'function') {
+        unsubJob = OL.on('ai:job-progress', (ev) => {
+          if (!ev || !_chatSending) return;
+          const bubble = document.getElementById('cos-chat-thinking-bubble');
+          if (!bubble) return;
+          const secs = ev.elapsedMs ? Math.max(1, Math.round(Number(ev.elapsedMs) / 1000)) : 0;
+          const where = ev.deviceName || ev.provider || 'AI engine';
+          bubble.textContent = ev.message
+            ? `⏳ ${ev.message}${secs ? ` (${secs}s)` : ''}`
+            : `⏳ Running on ${where}…${secs ? ` (${secs}s)` : ''}`;
+        });
+      }
+
       try {
         const curBrain = normalizeBrain();
         const isMcpMode = chat.mode === 'remote_cos' || chat.mode === 'all_mcps';
@@ -1087,6 +1104,9 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         });
         OL.toast(`AI chat error: ${err.message}`, 'error');
       } finally {
+        if (typeof unsubJob === 'function') {
+          try { unsubJob(); } catch (_) {}
+        }
         _chatSending = false;
         draw();
       }

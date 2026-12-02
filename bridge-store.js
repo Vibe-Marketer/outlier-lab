@@ -25,6 +25,7 @@ const ZERODRIVE_OAUTH_CLIENT_FILE = path.join(CACHE_DIR, 'zerodrive-oauth-client
 const OPENROUTER_OAUTH_STATES_FILE = path.join(CACHE_DIR, 'openrouter-oauth-states.json');
 const ACCESS_ALLOWLIST_FILE = path.join(CACHE_DIR, 'access-allowlist.json');
 const WORKSPACE_MEMBERS_FILE = path.join(CACHE_DIR, 'workspace-members.json');
+const AI_ASYNC_JOBS_FILE = path.join(CACHE_DIR, 'ai-async-jobs.json');
 const ENV_FILE = path.join(__dirname, '.env');
 
 export const CLOUD_KEY_SPECS = {
@@ -513,12 +514,14 @@ async function readLocalBridgeState() {
 }
 
 async function mutateLocalBridgeState(mutator) {
-  return serializeFileOp(async () => {
-    const state = await readLocalBridgeState();
-    const result = await mutator(state);
-    await writeJsonFileAtomic(BRIDGE_STATE_FILE, state);
-    return result;
-  });
+  return serializeFileOp(() =>
+    withLocalFileLock(BRIDGE_STATE_FILE, async () => {
+      const state = await readLocalBridgeState();
+      const result = await mutator(state);
+      await writeJsonFileAtomic(BRIDGE_STATE_FILE, state);
+      return result;
+    })
+  );
 }
 
 // ───────────────────────── Bridge Store Public API ─────────────────────────
@@ -1713,4 +1716,63 @@ export async function deleteDurableDoc(collection, docId) {
   } catch {
     return false;
   }
+}
+
+// ───────────────────────── Durable Async AI Job Store (_ai_async_jobs) ─────────────────────────
+
+const AI_ASYNC_JOB_TTL_MS = 60 * 60_000; // 1 hour retention
+
+export async function putAiAsyncJob(job) {
+  const jobId = safeScopeId(job?.jobId, '');
+  if (!jobId) throw new Error('Missing async AI jobId.');
+  const now = Date.now();
+  const record = {
+    ...job,
+    jobId,
+    createdAt: Number(job.createdAt) || now,
+    updatedAt: now,
+    expiresAt: Number(job.expiresAt) || now + AI_ASYNC_JOB_TTL_MS,
+  };
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_ai_async_jobs', jobId, record);
+    return record;
+  }
+  await serializeFileOp(async () => {
+    const all = await readJsonFile(AI_ASYNC_JOBS_FILE, {});
+    for (const [k, v] of Object.entries(all)) {
+      if ((v?.expiresAt && v.expiresAt <= now) || (v?.createdAt && now - v.createdAt > AI_ASYNC_JOB_TTL_MS)) {
+        delete all[k];
+      }
+    }
+    all[jobId] = record;
+    await writeJsonFileAtomic(AI_ASYNC_JOBS_FILE, all);
+  });
+  return record;
+}
+
+export async function getAiAsyncJob(jobId) {
+  const safeId = safeScopeId(jobId, '');
+  if (!safeId) return null;
+  if (isFirestoreConfigured()) {
+    return fsGetDoc('_ai_async_jobs', safeId).catch(() => null);
+  }
+  const all = await readJsonFile(AI_ASYNC_JOBS_FILE, {});
+  return all[safeId] || null;
+}
+
+export async function deleteAiAsyncJob(jobId) {
+  const safeId = safeScopeId(jobId, '');
+  if (!safeId) return false;
+  if (isFirestoreConfigured()) {
+    return fsDeleteDoc('_ai_async_jobs', safeId).catch(() => false);
+  }
+  return serializeFileOp(async () => {
+    const all = await readJsonFile(AI_ASYNC_JOBS_FILE, {});
+    const existed = Boolean(all[safeId]);
+    if (existed) {
+      delete all[safeId];
+      await writeJsonFileAtomic(AI_ASYNC_JOBS_FILE, all);
+    }
+    return existed;
+  });
 }
