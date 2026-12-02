@@ -993,6 +993,9 @@ export async function pollBridge(bridge, capabilities, { signal } = {}) {
     }
   }
   upsertDeviceInCache(updatedDevice);
+  if (quotaHit) {
+    return { ok: true, job: null, pollAfterMs: 30_000, quotaDegraded: true };
+  }
 
   const safeClaim = async () => {
     try {
