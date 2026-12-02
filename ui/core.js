@@ -1000,7 +1000,11 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     }
     const candidate = data && (data.message != null ? data.message : data.error);
     if (candidate != null && !looksLikeHtml) {
-      return extractMessage(candidate, "HTTP " + status + " from " + path);
+      const msg = extractMessage(candidate, "HTTP " + status + " from " + path);
+      if (/Firestore\s+\w+\s+.*failed\s*\(429\)|RESOURCE_EXHAUSTED|Quota limit exceeded/i.test(msg)) {
+        return "Cloud storage daily quota is temporarily throttled. Wait briefly, check Settings → AI Engine & Bridge, or use a connected Local Bridge / server API key.";
+      }
+      return msg;
     }
     return "HTTP " + status + " from " + path;
   }
@@ -1032,13 +1036,14 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     });
 
     while (Date.now() < deadline) {
-      await sleepMs(pollIntervalMs);
+      const backoffMs = transientErrors > 0 ? Math.min(8000, pollIntervalMs * (transientErrors + 1)) : pollIntervalMs;
+      await sleepMs(backoffMs);
       let res;
       try {
         res = await fetch(pollUrl, { method: "GET", headers: { Accept: "application/json" } });
       } catch (netErr) {
         transientErrors += 1;
-        if (transientErrors > 4) {
+        if (transientErrors > 6) {
           throw new Error("Lost connection while polling background AI job — please try again.");
         }
         continue;
@@ -1055,7 +1060,7 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
       }
 
       if (!res.ok) {
-        if ((res.status === 502 || res.status === 503 || res.status === 504) && transientErrors < 4) {
+        if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && transientErrors < 6) {
           transientErrors += 1;
           continue;
         }
@@ -2254,6 +2259,8 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
   function closeVideoBreakdown() {
     const root = document.getElementById("video-breakdown-root");
     if (root) root.innerHTML = "";
+    const vsOverlay = document.getElementById("vs-breakdown-overlay");
+    if (vsOverlay) vsOverlay.remove();
   }
 
   // ------------------------------------------------------------------------
@@ -2363,11 +2370,20 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
 
     // Workspace dropdown options
     const optsEl = document.getElementById("ws-options");
+    const countForWs = (w) => {
+      if (window.OL && typeof window.OL.getStudioVideoCount === "function") {
+        try {
+          const n = window.OL.getStudioVideoCount(w);
+          if (Number.isFinite(n)) return n;
+        } catch (_) {}
+      }
+      return getWorkspaceRows(w).length;
+    };
     if (optsEl) {
       optsEl.innerHTML = _workspaces
         .map((w) => {
           const isActive = w.id === ws.id;
-          const count = getWorkspaceRows(w).length;
+          const count = countForWs(w);
           return `
             <button type="button" class="ws-option ${isActive ? "active" : ""}" data-ws-id="${esc(w.id)}" role="menuitem">
               <span class="ws-badge" style="background:${esc(w.accent)};color:${esc(w.accentInk)}">${esc(w.initials)}</span>
@@ -2400,7 +2416,7 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
 
     // Nav Badges
     const vidCountEl = document.getElementById("nav-count-videos");
-    if (vidCountEl) vidCountEl.textContent = String(rows.length);
+    if (vidCountEl) vidCountEl.textContent = String(countForWs(ws));
 
     const ideaCountEl = document.getElementById("nav-count-ideas");
     if (ideaCountEl) ideaCountEl.textContent = String((brain.ideas || []).length);
@@ -2463,7 +2479,7 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
   async function probeAiStatus() {
     const dot = document.getElementById("sidebar-ai-status");
     try {
-      const res = await api("/api/ai/status", undefined, { timeout: 3500 });
+      const res = await api("/api/ai/status", undefined, { timeout: 8000 });
       window.__LIVE_STUDIO__ = true;
       _aiStatus = { checked: true, live: true, online: true, ...res };
       const providerReady = Array.isArray(res.providers) && res.providers.some((p) => p && p.ready);
@@ -2484,19 +2500,39 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
       if (dot) {
         dot.classList.remove("warn", "off");
         dot.classList.add(hasProvider ? "ok" : "warn");
-        dot.title = hasProvider ? ("Live AI ready (" + (res.default || "connected") + ")") : "Server connected — configure Local Bridge or Backup AI";
+        dot.title = res.degradedQuota
+          ? "Server connected — cloud storage quota throttled (check Settings → AI Engine & Bridge)"
+          : (hasProvider ? ("Live AI ready (" + (res.default || "connected") + ")") : "Server connected — configure Local Bridge or Backup AI");
       }
       emit("ai:status", _aiStatus);
       // Hydrate active workspace brain from server once live studio confirmed
       loadBrain(_activeWsId);
     } catch (_) {
-      _aiStatus = { checked: true, live: false, online: false, default: null };
-      if (dot) {
-        dot.classList.remove("ok");
-        dot.classList.add("warn");
-        dot.title = "Offline static mode — start local server for live AI";
+      // Fallback health probe so a transient AI status 500/timeout during cold start never drops live mode
+      let serverAlive = false;
+      try {
+        const h = await api("/api/health", undefined, { timeout: 4500 });
+        serverAlive = Boolean(h && h.ok);
+      } catch (__) {}
+      if (serverAlive) {
+        window.__LIVE_STUDIO__ = true;
+        _aiStatus = { checked: true, live: true, online: true, default: null, degradedQuota: true };
+        if (dot) {
+          dot.classList.remove("ok", "off");
+          dot.classList.add("warn");
+          dot.title = "Server online — AI status temporarily throttled (check Settings → AI Engine & Bridge)";
+        }
+        emit("ai:status", _aiStatus);
+        loadBrain(_activeWsId);
+      } else {
+        _aiStatus = { checked: true, live: false, online: false, default: null };
+        if (dot) {
+          dot.classList.remove("ok");
+          dot.classList.add("warn");
+          dot.title = "Offline static mode — connect to Outlier Lab server for live AI";
+        }
+        emit("ai:status", _aiStatus);
       }
-      emit("ai:status", _aiStatus);
     }
     return _aiStatus;
   }

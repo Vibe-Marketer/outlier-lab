@@ -369,6 +369,7 @@ function parseArgs(argv) {
     else if (arg === '--no-auto-update') out.noAutoUpdate = true;
     else if (arg === '--restart') out.restart = true;
     else if (arg === '--uninstall') out.uninstall = true;
+    else if (arg === '--probe-media' && argv[i + 1]) out.probeMedia = argv[++i];
   }
   return out;
 }
@@ -516,9 +517,9 @@ async function detectAside() {
     const { stdout } = await execFileAsync(bin, ['host', 'list'], { timeout: 5000 });
     for (const line of String(stdout || '').split(/\\r?\\n/)) {
       const s = line.trim();
-      if (!s || /^DEFAULT\\s/i.test(s)) continue;
+      if (!s || /^(DEFAULT|HOST|ID)[\\t\\s]/i.test(s)) continue;
       const clean = s.startsWith('*') ? s.slice(1).trim() : s;
-      const parts = clean.split(/\\s{2,}/);
+      const parts = clean.split(/\\t+|\\s{2,}/).filter(Boolean);
       if (parts[0]) {
         hosts.push({
           id: parts[0].trim().slice(0, 80),
@@ -710,14 +711,15 @@ async function discoverGeminiCliModels(geminiBin) {
 }
 
 async function scanCapabilities(ollamaUrl) {
-  const [codexBin, claudeBin, geminiBin, ollama, aside, zerodrive, ffmpeg] = await Promise.all([
+  const [codexBin, claudeBin, geminiBin, ollama, aside, zerodrive, ffmpegBin, ffprobeBin] = await Promise.all([
     findCommand('codex'),
     findCommand('claude'),
     findCommand('gemini'),
     detectOllama(ollamaUrl),
     detectAside(),
     detectZeroDrive(),
-    commandExists('ffmpeg'),
+    findCommand('ffmpeg'),
+    findCommand('ffprobe'),
   ]);
   const [codexModels, claudeModels, geminiModels] = await Promise.all([
     discoverCodexModels(codexBin),
@@ -748,7 +750,8 @@ async function scanCapabilities(ollamaUrl) {
     asideProfiles: aside.profiles,
     asideHosts: aside.hosts,
     zerodrive,
-    ffmpeg,
+    ffmpeg: Boolean(ffmpegBin),
+    ffprobe: Boolean(ffprobeBin),
     platform: process.platform,
     arch: process.arch,
     nodeVersion: process.version,
@@ -767,6 +770,7 @@ function detectedLabels(capabilities) {
     'Ollama Vision': Boolean(capabilities.ollamaVisionModels && capabilities.ollamaVisionModels.length),
     'ZeroDrive CLI': capabilities.zerodrive,
     'ffmpeg': capabilities.ffmpeg,
+    'ffprobe': capabilities.ffprobe,
   })
     .filter(([, ok]) => ok)
     .map(([name]) => name);
@@ -1049,6 +1053,303 @@ function serveOneShotLoopbackFile(filePath) {
   });
 }
 
+function runMediaTool(bin, cliArgs, timeoutMs = 2400) {
+  return new Promise((resolve) => {
+    const child = spawn(bin, cliArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env, PATH: ENHANCED_PATH },
+    });
+    const maxBytes = 2 * 1024 * 1024;
+    let outLen = 0;
+    let errLen = 0;
+    const outChunks = [];
+    const errChunks = [];
+    let timedOut = false;
+    let settled = false;
+
+    const done = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        code: typeof code === 'number' ? code : -1,
+        timedOut,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGKILL'); } catch {}
+      setTimeout(() => done(-1), 80).unref?.();
+    }, timeoutMs);
+
+    child.stdout?.on('data', (c) => {
+      if (outLen < maxBytes) { outChunks.push(c); outLen += c.length; }
+    });
+    child.stderr?.on('data', (c) => {
+      if (errLen < maxBytes) { errChunks.push(c); errLen += c.length; }
+    });
+    child.on('error', () => done(-1));
+    child.on('close', (code) => done(code));
+  });
+}
+
+function parseMediaFps(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s === '0/0') return null;
+  if (s.includes('/')) {
+    const [num, den] = s.split('/').map(Number);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return Math.round((num / den) * 100) / 100;
+    }
+    return null;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null;
+}
+
+async function collectBridgeMediaTelemetry(videoPath, capabilities = null) {
+  if (!videoPath) return null;
+  try {
+    await fs.access(videoPath);
+  } catch {
+    return null;
+  }
+
+  const t0 = Date.now();
+  const [ffprobeBin, ffmpegBin] = await Promise.all([
+    capabilities && capabilities.ffprobe === false ? Promise.resolve('') : findCommand('ffprobe'),
+    capabilities && capabilities.ffmpeg === false ? Promise.resolve('') : findCommand('ffmpeg'),
+  ]);
+  if (!ffprobeBin && !ffmpegBin) return null;
+
+  const round2 = (n) => Math.round(n * 100) / 100;
+  let durationSec = null;
+  let hasAudio = false;
+  let resolution = '';
+  let fps = null;
+  let videoCodec = '';
+  let audioCodec = '';
+  let fileSizeBytes = null;
+
+  try {
+    const st = await fs.stat(videoPath);
+    if (st.isFile()) fileSizeBytes = st.size;
+  } catch {}
+
+  if (ffprobeBin) {
+    const probe = await runMediaTool(
+      ffprobeBin,
+      ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', videoPath],
+      1100
+    );
+    if (probe.stdout) {
+      try {
+        const parsed = JSON.parse(probe.stdout);
+        const fmt = parsed?.format || {};
+        const streams = Array.isArray(parsed?.streams) ? parsed.streams : [];
+        const vStream = streams.find((s) => s?.codec_type === 'video') || null;
+        const aStream = streams.find((s) => s?.codec_type === 'audio') || null;
+        const rawDur = Number(fmt.duration || vStream?.duration || aStream?.duration || 0);
+        if (Number.isFinite(rawDur) && rawDur > 0) durationSec = round2(rawDur);
+        hasAudio = Boolean(aStream);
+        if (vStream) {
+          if (vStream.width && vStream.height) resolution = \`\${vStream.width}x\${vStream.height}\`;
+          fps = parseMediaFps(vStream.avg_frame_rate || vStream.r_frame_rate);
+          videoCodec = String(vStream.codec_name || '');
+        }
+        if (aStream) {
+          audioCodec = String(aStream.codec_name || '');
+        }
+      } catch {}
+    }
+  }
+
+  let integratedLufs = null;
+  let loudnessRangeLu = null;
+  let truePeakDbfs = null;
+  let silenceGaps = [];
+  let sceneCutTimestamps = [];
+
+  const remainingBudget = Math.max(800, 2600 - (Date.now() - t0));
+  if (ffmpegBin && remainingBudget > 300) {
+    const audioTask = hasAudio || !ffprobeBin
+      ? runMediaTool(
+          ffmpegBin,
+          [
+            '-hide_banner',
+            '-nostats',
+            '-i', videoPath,
+            '-t', '120',
+            '-vn',
+            '-af', 'silencedetect=noise=-35dB:d=0.6,ebur128=peak=true',
+            '-f', 'null',
+            '-',
+          ],
+          remainingBudget
+        )
+      : Promise.resolve(null);
+
+    const sceneTask = runMediaTool(
+      ffmpegBin,
+      [
+        '-hide_banner',
+        '-nostats',
+        '-threads', '0',
+        '-i', videoPath,
+        '-t', '120',
+        '-an',
+        '-vf', "fps=4,scale=240:-2,select='gt(scene,0.28)',showinfo",
+        '-f', 'null',
+        '-',
+      ],
+      remainingBudget
+    );
+
+    const [audioRes, sceneRes] = await Promise.all([audioTask, sceneTask]);
+
+    if (audioRes && audioRes.stderr) {
+      const errTxt = audioRes.stderr;
+      if (!ffprobeBin && /Audio:/i.test(errTxt)) hasAudio = true;
+      if (durationSec === null) {
+        const dm = errTxt.match(/Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)/);
+        if (dm) {
+          const secs = Number(dm[1]) * 3600 + Number(dm[2]) * 60 + Number(dm[3]);
+          if (Number.isFinite(secs) && secs > 0) durationSec = round2(secs);
+        }
+      }
+      const sumIdx = errTxt.lastIndexOf('Summary:');
+      const summaryBlock = sumIdx >= 0 ? errTxt.slice(sumIdx) : errTxt;
+      const lufsMatches = [...summaryBlock.matchAll(/\\bI:\\s*(-?\\d+(?:\\.\\d+)?)\\s*LUFS/gi)];
+      if (lufsMatches.length) {
+        const val = Number(lufsMatches[lufsMatches.length - 1][1]);
+        if (Number.isFinite(val) && val > -69.5) integratedLufs = round2(val);
+      }
+      const lraMatch = summaryBlock.match(/\\bLRA:\\s*(-?\\d+(?:\\.\\d+)?)\\s*LU\\b/i);
+      if (lraMatch && Number.isFinite(Number(lraMatch[1]))) {
+        loudnessRangeLu = round2(Number(lraMatch[1]));
+      }
+      const peakMatch = summaryBlock.match(/True peak:[\\s\\S]{0,80}?Peak:\\s*(-?\\d+(?:\\.\\d+)?)\\s*dBFS/i);
+      if (peakMatch && Number.isFinite(Number(peakMatch[1]))) {
+        truePeakDbfs = round2(Number(peakMatch[1]));
+      }
+
+      const gaps = [];
+      let pendingStart = null;
+      for (const line of errTxt.split(/\\r?\\n/)) {
+        const sm = line.match(/silence_start:\\s*(-?\\d+(?:\\.\\d+)?)/i);
+        if (sm) {
+          const stVal = Math.max(0, Number(sm[1]));
+          if (Number.isFinite(stVal)) pendingStart = stVal;
+          continue;
+        }
+        const em = line.match(/silence_end:\\s*(-?\\d+(?:\\.\\d+)?)(?:\\s*\\|\\s*silence_duration:\\s*(-?\\d+(?:\\.\\d+)?))?/i);
+        if (em) {
+          const endVal = Math.max(0, Number(em[1]));
+          const durVal = em[2] !== undefined ? Number(em[2]) : pendingStart !== null ? Math.max(0, endVal - pendingStart) : 0;
+          const startVal = pendingStart !== null ? pendingStart : Math.max(0, endVal - durVal);
+          if (Number.isFinite(endVal) && Number.isFinite(durVal) && durVal >= 0.55) {
+            gaps.push({
+              start: round2(startVal),
+              end: round2(endVal),
+              duration: round2(durVal),
+            });
+          }
+          pendingStart = null;
+        }
+      }
+      if (pendingStart !== null && durationSec !== null && durationSec - pendingStart >= 0.6) {
+        gaps.push({
+          start: round2(pendingStart),
+          end: round2(durationSec),
+          duration: round2(durationSec - pendingStart),
+        });
+      }
+      silenceGaps = gaps.slice(0, 30);
+    }
+
+    if (sceneRes && sceneRes.stderr) {
+      const rawCuts = [];
+      for (const line of sceneRes.stderr.split(/\\r?\\n/)) {
+        if (!line.includes('Parsed_showinfo') && !line.includes('showinfo')) continue;
+        const pm = line.match(/pts_time:\\s*(\\d+(?:\\.\\d+)?)/);
+        if (!pm) continue;
+        const ts = Number(pm[1]);
+        if (!Number.isFinite(ts) || ts <= 0.15) continue;
+        if (!rawCuts.length || ts - rawCuts[rawCuts.length - 1] >= 0.35) {
+          rawCuts.push(round2(ts));
+        }
+      }
+      sceneCutTimestamps = rawCuts.slice(0, 60);
+    }
+  }
+
+  const effectiveDuration = durationSec && durationSec > 0 ? durationSec : null;
+  const analyzedDuration = effectiveDuration ? Math.min(effectiveDuration, 120) : null;
+  const sceneCutCount = sceneCutTimestamps.length;
+  const cutsPer10s = analyzedDuration ? round2((sceneCutCount / analyzedDuration) * 10) : 0;
+
+  let longestStaticStretchSec = effectiveDuration ? round2(effectiveDuration) : null;
+  if (analyzedDuration && sceneCutTimestamps.length) {
+    const anchors = [0, ...sceneCutTimestamps.filter((t) => t > 0 && t < analyzedDuration), analyzedDuration];
+    let maxStretch = 0;
+    for (let i = 1; i < anchors.length; i++) {
+      const diff = anchors[i] - anchors[i - 1];
+      if (diff > maxStretch) maxStretch = diff;
+    }
+    longestStaticStretchSec = round2(maxStretch);
+  }
+
+  const visualPaceBand =
+    cutsPer10s >= 4.0 ? 'rapid' : cutsPer10s >= 2.0 ? 'dynamic' : cutsPer10s >= 0.8 ? 'steady' : 'static';
+  const audioEnergyBand = !hasAudio
+    ? 'silent'
+    : integratedLufs === null
+      ? 'unknown'
+      : integratedLufs >= -12
+        ? 'punchy'
+        : integratedLufs >= -18
+          ? 'balanced'
+          : integratedLufs >= -26
+            ? 'moderate'
+            : 'quiet';
+  const totalSilenceSec = round2(silenceGaps.reduce((sum, g) => sum + (Number(g.duration) || 0), 0));
+
+  return {
+    available: true,
+    source: 'bridge_ffmpeg',
+    elapsedMs: Date.now() - t0,
+    durationSec: effectiveDuration,
+    hasAudio,
+    resolution,
+    fps,
+    videoCodec,
+    audioCodec,
+    fileSizeBytes,
+    integratedLufs,
+    loudnessRangeLu,
+    truePeakDbfs,
+    audioEnergyBand,
+    cutsPer10s,
+    sceneCutCount,
+    sceneCutTimestamps,
+    longestStaticStretchSec,
+    visualPaceBand,
+    silenceGaps,
+    audioDipCount: silenceGaps.length,
+    totalSilenceSec,
+    audioDips: silenceGaps.map((g) => ({
+      startSec: g.start,
+      endSec: g.end,
+      durationSec: g.duration,
+      label: \`Silence / dead air (\${g.start.toFixed(1)}s–\${g.end.toFixed(1)}s)\`,
+    })),
+  };
+}
+
 async function executeAsideJob(job, capabilities, conn = {}) {
   const started = Date.now();
   const asideInfo = await detectAside();
@@ -1070,17 +1371,30 @@ async function executeAsideJob(job, capabilities, conn = {}) {
         videoPath = '';
       }
     }
-    // If videoDownloadUrl points to our Outlier Lab cloud server (/api/bridge/media/*),
-    // fetch it with bridge token auth and serve it via 1-shot loopback to Aside REPL
-    if (!videoPath && videoFetchUrl && conn?.server && conn?.token && videoFetchUrl.startsWith(conn.server)) {
-      const dlRes = await fetch(videoFetchUrl, { headers: authHeaders(conn.token), redirect: 'follow' });
-      if (!dlRes.ok) {
-        throw new Error(\`Failed downloading cloud video media (HTTP \${dlRes.status})\`);
+    // Download remote video URL (Outlier Lab cloud media OR ZeroDrive presigned URL) once onto
+    // the local bridge host so BOTH fast <3s ffprobe/ffmpeg telemetry and Aside REPL share it.
+    if (!videoPath && videoFetchUrl && /^https?:\\/\\//i.test(videoFetchUrl) && !videoFetchUrl.startsWith('http://127.0.0.1:')) {
+      const isOwnServer = Boolean(conn?.server && conn?.token && videoFetchUrl.startsWith(conn.server));
+      try {
+        const dlRes = await fetch(videoFetchUrl, {
+          headers: isOwnServer ? authHeaders(conn.token) : {},
+          redirect: 'follow',
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!dlRes.ok) {
+          if (isOwnServer) throw new Error(\`Failed downloading cloud video media (HTTP \${dlRes.status})\`);
+        } else {
+          const contentLen = Number(dlRes.headers.get('content-length') || 0);
+          if (!contentLen || contentLen <= 250 * 1024 * 1024) {
+            tempVideo = path.join(os.tmpdir(), \`outlier-aside-media-\${Date.now()}-\${crypto.randomBytes(3).toString('hex')}.mp4\`);
+            await fs.writeFile(tempVideo, Buffer.from(await dlRes.arrayBuffer()));
+            videoPath = tempVideo;
+            videoFetchUrl = '';
+          }
+        }
+      } catch (dlErr) {
+        if (isOwnServer) throw dlErr;
       }
-      tempVideo = path.join(os.tmpdir(), \`outlier-aside-cloud-\${Date.now()}.mp4\`);
-      await fs.writeFile(tempVideo, Buffer.from(await dlRes.arrayBuffer()));
-      videoPath = tempVideo;
-      videoFetchUrl = '';
     }
     if (!videoFetchUrl && videoPath) {
       loopbackSrv = await serveOneShotLoopbackFile(videoPath);
@@ -1091,9 +1405,19 @@ async function executeAsideJob(job, capabilities, conn = {}) {
     const asideProfile = String(p.asideProfile || '').trim();
     const aiModel = String(p.aiStudioModel || job.model || 'gemini-4-neon').trim() || 'gemini-4-neon';
     const enableAgentic = p.agenticVideoUnderstanding !== false;
-    const promptText = String(job.prompt || p.prompt || 'Confirm Google AI Studio is online in under 10 words.').trim();
+    const systemText = String(job.system || p.system || '').trim();
+    const rawPromptText = String(job.prompt || p.prompt || 'Confirm Google AI Studio is online in under 10 words.').trim();
+    const promptText = systemText
+      ? \`SYSTEM INSTRUCTIONS:\\n\${systemText}\\n\\nUSER REQUEST:\\n\${rawPromptText}\`
+      : rawPromptText;
     const hasVideo = Boolean(videoFetchUrl || videoPath);
     const safeVideoFilename = (videoPath ? path.basename(videoPath) : 'video.mp4').replace(/[^a-zA-Z0-9._-]+/g, '_') || 'video.mp4';
+
+    // Run fast (<3s) objective ffprobe/ffmpeg telemetry concurrently with Aside Watch+Listen (zero added wall time!)
+    const telemetryPromise =
+      hasVideo && videoPath
+        ? collectBridgeMediaTelemetry(videoPath, capabilities).catch(() => null)
+        : Promise.resolve(null);
 
     // Path A (Primary): Deterministic battle-tested Aside REPL script (Gemini 4 Neon + Agentic video understanding)
     const replScript = buildDeterministicAiStudioReplScript({
@@ -1120,6 +1444,7 @@ async function executeAsideJob(job, capabilities, conn = {}) {
       if (m) {
         const parsed = JSON.parse(m[1]);
         if (parsed && parsed.ok && parsed.text) {
+          const mediaTelemetry = await telemetryPromise;
           return {
             text: String(parsed.text).trim(),
             engine: \`bridge:aside_gemini (\${aiModel} · deterministic-repl on \${deviceLabel})\`,
@@ -1133,6 +1458,7 @@ async function executeAsideJob(job, capabilities, conn = {}) {
               asideHost: asideHost || 'local',
               asideProfile,
               aiStudioModel: aiModel,
+              ...(mediaTelemetry ? { mediaTelemetry } : {}),
             },
           };
         }
@@ -1168,6 +1494,7 @@ async function executeAsideJob(job, capabilities, conn = {}) {
         windowsHide: true,
         env: { ...process.env, PATH: ENHANCED_PATH },
       });
+      const mediaTelemetry = (await telemetryPromise) || (hasVideo && videoPath ? await collectBridgeMediaTelemetry(videoPath, capabilities).catch(() => null) : null);
       return {
         text: String(stdout || stderr || '').trim(),
         engine: \`bridge:aside_gemini (\${aiModel} · exec-fallback on \${deviceLabel})\`,
@@ -1182,6 +1509,7 @@ async function executeAsideJob(job, capabilities, conn = {}) {
           asideHost: asideHost || 'local',
           asideProfile,
           aiStudioModel: aiModel,
+          ...(mediaTelemetry ? { mediaTelemetry } : {}),
         },
       };
     }
@@ -1998,11 +2326,23 @@ async function runPollLoop({ server, bridgeId, token, deviceName, ollamaUrl, dae
           payload = { jobId: job.jobId, ok: false, error: err.message };
         }
         await publish('connected');
-        await fetch(\`\${server}/api/bridge/result\`, {
-          method: 'POST',
-          headers: authHeaders(token, { 'Content-Type': 'application/json' }),
-          body: JSON.stringify(payload),
-        });
+        let submitted = false;
+        for (let attempt = 1; attempt <= 3 && !submitted; attempt++) {
+          try {
+            const resSubmit = await fetch(\`\${server}/api/bridge/result\`, {
+              method: 'POST',
+              headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+              body: JSON.stringify(payload),
+            });
+            if (resSubmit.ok || resSubmit.status < 500 && resSubmit.status !== 429) {
+              submitted = true;
+            } else if (attempt < 3) {
+              await new Promise((r) => setTimeout(r, attempt * 1500));
+            }
+          } catch {
+            if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 1500));
+          }
+        }
       }
 
       // Zero-touch silent auto-update when idle (preserves ~/.outlier-lab/bridge.json pairing!)
@@ -2023,10 +2363,24 @@ async function runPollLoop({ server, bridgeId, token, deviceName, ollamaUrl, dae
           break;
         }
       }
+
+      // Honor server-directed idle poll pacing (prevents serverless Firestore quota exhaustion!)
+      if (!job && !stopped) {
+        const serverDelay = Number(pollData?.pollAfterMs);
+        const idleDelayMs = Number.isFinite(serverDelay)
+          ? Math.max(0, Math.min(60000, serverDelay))
+          : 2000;
+        if (idleDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, idleDelayMs));
+        }
+      }
     } catch (err) {
       if (!stopped) {
-        errorStreak = Math.min(errorStreak + 1, 5);
-        const baseDelay = Math.min(15000, 1500 * Math.pow(2, errorStreak - 1));
+        errorStreak = Math.min(errorStreak + 1, 6);
+        const isQuota = /429|quota/i.test(String(err?.message || ''));
+        const baseDelay = isQuota
+          ? Math.min(60000, 15000 * errorStreak)
+          : Math.min(30000, 2000 * Math.pow(2, errorStreak - 1));
         const jitter = Math.floor(Math.random() * 600);
         const waitMs = baseDelay + jitter;
         await publish('reconnecting', err.message);
@@ -2097,6 +2451,11 @@ async function runForeground() {
 }
 
 async function main() {
+  if (args.probeMedia) {
+    const telemetry = await collectBridgeMediaTelemetry(args.probeMedia);
+    console.log(JSON.stringify(telemetry || { available: false }));
+    return;
+  }
   if (args.status) return runStatus();
   if (args.update) return runUpdate();
   if (args.syncMenu) return runSyncMenu();

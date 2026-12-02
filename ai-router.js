@@ -23,6 +23,7 @@ import {
   getDevice,
   getJob,
   getStorageStatus,
+  isFirestoreConfigured,
   listDevices,
   loadUserAiConfigDoc,
   loadWorkspaceAiConfigDoc,
@@ -460,6 +461,45 @@ export function normalizeRoutingConfig(raw) {
 
 // ───────────────────────── Scoped AI Config & BYOK Persistence ─────────────────────────
 
+const AI_CONFIG_CACHE_TTL_MS = 60_000;
+const _aiConfigDocCache = new Map(); // "user:<id>" | "workspace:<id>" -> { doc, fetchedAt }
+
+export function isFirestoreQuotaError(err) {
+  const msg = String(err?.message || err || '');
+  return /\b429\b|quota\s*limit\s*exceeded|resource_exhausted|too many requests|rate\s*limit/i.test(msg);
+}
+
+function setAiConfigDocCache(scope, id, doc) {
+  if (!id) return;
+  _aiConfigDocCache.set(`${scope}:${id}`, {
+    doc: doc && typeof doc === 'object' ? doc : {},
+    fetchedAt: Date.now(),
+  });
+  if (_aiConfigDocCache.size > 128) {
+    _aiConfigDocCache.delete(_aiConfigDocCache.keys().next().value);
+  }
+}
+
+async function loadScopedAiConfigCached(scope, id) {
+  if (!id) return { doc: {}, degradedQuota: false };
+  const useCache = isFirestoreConfigured();
+  const key = `${scope}:${id}`;
+  const cached = useCache ? _aiConfigDocCache.get(key) : null;
+  if (cached && Date.now() - cached.fetchedAt < AI_CONFIG_CACHE_TTL_MS) {
+    return { doc: cached.doc, degradedQuota: false };
+  }
+  try {
+    const doc = scope === 'workspace' ? await loadWorkspaceAiConfigDoc(id) : await loadUserAiConfigDoc(id);
+    if (useCache) setAiConfigDocCache(scope, id, doc);
+    return { doc, degradedQuota: false };
+  } catch (err) {
+    if (useCache && isFirestoreQuotaError(err)) {
+      return { doc: cached ? cached.doc : {}, degradedQuota: true };
+    }
+    throw err;
+  }
+}
+
 function resolveCallerUid(caller) {
   if (caller?.userId) return safeScopeId(caller.userId, '');
   if (!IS_VERCEL) return 'local_owner';
@@ -481,10 +521,13 @@ export async function getAiConfig(
     });
   }
 
-  const [userDoc, workspaceDoc] = await Promise.all([
-    userId ? loadUserAiConfigDoc(userId) : Promise.resolve({}),
-    isWorkspaceMember ? loadWorkspaceAiConfigDoc(wsId) : Promise.resolve({}),
+  const [userRes, workspaceRes] = await Promise.all([
+    userId ? loadScopedAiConfigCached('user', userId) : Promise.resolve({ doc: {}, degradedQuota: false }),
+    isWorkspaceMember ? loadScopedAiConfigCached('workspace', wsId) : Promise.resolve({ doc: {}, degradedQuota: false }),
   ]);
+  const userDoc = userRes.doc;
+  const workspaceDoc = workspaceRes.doc;
+  const degradedQuota = Boolean(userRes.degradedQuota || workspaceRes.degradedQuota);
 
   const routingSource =
     safeScope === 'workspace'
@@ -521,6 +564,7 @@ export async function getAiConfig(
     persistence: keyStorage.persistence,
     durable: keyStorage.durable,
     keyStorage,
+    degradedQuota,
     _userDoc: userDoc,
     _workspaceDoc: workspaceDoc,
     _userId: userId,
@@ -624,6 +668,7 @@ export async function saveAiConfig(
 
     return { routing, encryptedKeys };
   });
+  setAiConfigDocCache(safeScope, scopeId, savedDoc);
   const routing = savedDoc.routing;
 
   const keys = buildScopedMaskedKeysSummary({
@@ -733,6 +778,7 @@ function sanitizeCapabilities(raw) {
       : [],
     zerodrive: Boolean(c.zerodrive),
     ffmpeg: Boolean(c.ffmpeg),
+    ffprobe: Boolean(c.ffprobe),
     platform: String(c.platform || '').slice(0, 32),
     arch: String(c.arch || '').slice(0, 32),
     nodeVersion: String(c.nodeVersion || '').slice(0, 32),
@@ -749,8 +795,62 @@ export function extractBridgeTokenFromHeaders(headers = {}) {
   return match ? match[1].toLowerCase() : null;
 }
 
-export async function createPairingCode(deviceLabel = '', origin = '', { ownerUid = '', workspaceId = 'aisimple' } = {}) {
+const DEVICES_CACHE_TTL_MS = 45_000;
+const HEARTBEAT_WRITE_INTERVAL_MS = 35_000;
+const PRUNE_INTERVAL_FIRESTORE_MS = 10 * 60_000;
+const PRUNE_INTERVAL_LOCAL_MS = 60_000;
+
+let _devicesCache = { devices: null, fetchedAt: 0 };
+let _lastPruneAt = 0;
+const _deviceLastWriteAt = new Map();
+const _deviceCapsSignature = new Map();
+
+function upsertDeviceInCache(device) {
+  if (!device?.bridgeId || !Array.isArray(_devicesCache.devices)) return;
+  const clean = { ...device };
+  delete clean._id;
+  const idx = _devicesCache.devices.findIndex((d) => d.bridgeId === clean.bridgeId);
+  if (idx >= 0) _devicesCache.devices[idx] = clean;
+  else _devicesCache.devices.push(clean);
+}
+
+function removeDeviceFromCache(bridgeId) {
+  if (!bridgeId || !Array.isArray(_devicesCache.devices)) return;
+  _devicesCache.devices = _devicesCache.devices.filter((d) => d.bridgeId !== bridgeId);
+  _deviceLastWriteAt.delete(bridgeId);
+  _deviceCapsSignature.delete(bridgeId);
+}
+
+async function listDevicesCached({ force = false } = {}) {
+  if (!isFirestoreConfigured()) {
+    return listDevices();
+  }
+  const now = Date.now();
+  if (!force && Array.isArray(_devicesCache.devices) && now - _devicesCache.fetchedAt < DEVICES_CACHE_TTL_MS) {
+    return _devicesCache.devices;
+  }
+  try {
+    const devices = await listDevices();
+    _devicesCache = { devices: Array.isArray(devices) ? devices : [], fetchedAt: Date.now() };
+    return _devicesCache.devices;
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      return Array.isArray(_devicesCache.devices) ? _devicesCache.devices : [];
+    }
+    throw err;
+  }
+}
+
+async function maybePruneExpiredRecords() {
+  const now = Date.now();
+  const minInterval = isFirestoreConfigured() ? PRUNE_INTERVAL_FIRESTORE_MS : PRUNE_INTERVAL_LOCAL_MS;
+  if (now - _lastPruneAt < minInterval) return;
+  _lastPruneAt = now;
   await pruneExpiredRecords(BRIDGE_DEVICE_RETENTION_MS).catch(() => {});
+}
+
+export async function createPairingCode(deviceLabel = '', origin = '', { ownerUid = '', workspaceId = 'aisimple' } = {}) {
+  await maybePruneExpiredRecords();
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const bytes = crypto.randomBytes(8);
   let part1 = '';
@@ -787,7 +887,7 @@ export async function createPairingCode(deviceLabel = '', origin = '', { ownerUi
 }
 
 export async function registerBridge({ pairCode, deviceName, capabilities }) {
-  await pruneExpiredRecords(BRIDGE_DEVICE_RETENTION_MS).catch(() => {});
+  await maybePruneExpiredRecords();
   const normalizedCode = String(pairCode || '').trim().toUpperCase();
   const pairing = await consumePairing(normalizedCode);
   if (!pairing || (pairing.expiresAt && pairing.expiresAt <= Date.now())) {
@@ -814,6 +914,9 @@ export async function registerBridge({ pairCode, deviceName, capabilities }) {
     lastSeenAt: now,
   };
   await putDevice(device);
+  upsertDeviceInCache(device);
+  _deviceLastWriteAt.set(bridgeId, now);
+  _deviceCapsSignature.set(bridgeId, JSON.stringify(safeCaps));
 
   return { ok: true, bridgeId, token };
 }
@@ -828,13 +931,24 @@ export async function authenticateBridgeToken(authHeaderOrHeaders) {
   }
   if (!token) return null;
 
-  const devices = await listDevices();
-  const now = Date.now();
-  for (const d of devices) {
-    if (d.lastSeenAt && now - d.lastSeenAt > BRIDGE_DEVICE_RETENTION_MS) continue;
-    if (timingSafeHexMatch(token, d.tokenHashHex)) {
-      return d;
+  const findMatch = (devices) => {
+    const now = Date.now();
+    for (const d of devices) {
+      if (d.lastSeenAt && now - d.lastSeenAt > BRIDGE_DEVICE_RETENTION_MS) continue;
+      if (timingSafeHexMatch(token, d.tokenHashHex)) {
+        return d;
+      }
     }
+    return null;
+  };
+
+  const devices = await listDevicesCached();
+  const match = findMatch(devices);
+  if (match) return match;
+
+  if (isFirestoreConfigured()) {
+    const refreshed = await listDevicesCached({ force: true });
+    return findMatch(refreshed);
   }
   return null;
 }
@@ -845,24 +959,113 @@ function sleep(ms) {
 
 export async function pollBridge(bridge, capabilities, { signal } = {}) {
   const now = Date.now();
+  const nextCaps =
+    capabilities && typeof capabilities === 'object'
+      ? sanitizeCapabilities(capabilities)
+      : bridge.capabilities;
   const updatedDevice = {
     ...bridge,
-    capabilities:
-      capabilities && typeof capabilities === 'object'
-        ? sanitizeCapabilities(capabilities)
-        : bridge.capabilities,
+    capabilities: nextCaps,
     lastSeenAt: now,
   };
   delete updatedDevice._id;
-  await putDevice(updatedDevice);
 
-  const immediate = await claimNextQueuedJob(bridge.bridgeId);
+  const firestoreMode = isFirestoreConfigured();
+  const capsSig = JSON.stringify(nextCaps || {});
+  const prevCapsSig = _deviceCapsSignature.get(bridge.bridgeId) || JSON.stringify(bridge.capabilities || {});
+  const lastWriteAt = _deviceLastWriteAt.get(bridge.bridgeId) || 0;
+  const staleInStore = !bridge.lastSeenAt || now - Number(bridge.lastSeenAt) >= HEARTBEAT_WRITE_INTERVAL_MS;
+  const needsHeartbeatWrite =
+    !firestoreMode ||
+    capsSig !== prevCapsSig ||
+    staleInStore ||
+    now - lastWriteAt >= HEARTBEAT_WRITE_INTERVAL_MS;
+
+  let quotaHit = false;
+  if (needsHeartbeatWrite) {
+    try {
+      await putDevice(updatedDevice);
+      _deviceLastWriteAt.set(bridge.bridgeId, now);
+      _deviceCapsSignature.set(bridge.bridgeId, capsSig);
+    } catch (err) {
+      if (!firestoreMode || !isFirestoreQuotaError(err)) throw err;
+      quotaHit = true;
+    }
+  }
+  upsertDeviceInCache(updatedDevice);
+
+  const safeClaim = async () => {
+    try {
+      return await claimNextQueuedJob(bridge.bridgeId);
+    } catch (err) {
+      if (firestoreMode && isFirestoreQuotaError(err)) {
+        quotaHit = true;
+        return null;
+      }
+      throw err;
+    }
+  };
+
+  const immediate = await safeClaim();
   if (immediate) {
-    return { ok: true, job: sanitizeOutboundJob(immediate) };
+    return { ok: true, job: sanitizeOutboundJob(immediate), pollAfterMs: 0 };
+  }
+  if (quotaHit) {
+    return { ok: true, job: null, pollAfterMs: 30_000, quotaDegraded: true };
+  }
+
+  // On Vercel + Firestore, avoid tight 400ms Firestore loops (which caused 429 quota exhaustion).
+  // Wait for in-process wake events with zero extra Firestore reads and pace idle polls to stay well inside daily quota.
+  if (IS_VERCEL && firestoreMode) {
+    let wakeReason = 'timeout';
+    await new Promise((resolve) => {
+      const onWake = () => {
+        wakeReason = 'job';
+        cleanup();
+        resolve();
+      };
+      const onDisconnect = () => {
+        wakeReason = 'disconnect';
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        wakeReason = 'abort';
+        cleanup();
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, POLL_WAIT_MS);
+      const cleanup = () => {
+        clearTimeout(timer);
+        bridgeEvents.off(`job:${bridge.bridgeId}`, onWake);
+        bridgeEvents.off(`disconnect:${bridge.bridgeId}`, onDisconnect);
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+      bridgeEvents.once(`job:${bridge.bridgeId}`, onWake);
+      bridgeEvents.once(`disconnect:${bridge.bridgeId}`, onDisconnect);
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    if (wakeReason === 'abort' || signal?.aborted) {
+      return { ok: true, job: null, pollAfterMs: 1000 };
+    }
+    if (wakeReason === 'disconnect') {
+      return { ok: false, disconnected: true, job: null };
+    }
+    if (wakeReason === 'job') {
+      const claimed = await safeClaim();
+      if (claimed) {
+        return { ok: true, job: sanitizeOutboundJob(claimed), pollAfterMs: 0 };
+      }
+    }
+    return { ok: true, job: null, pollAfterMs: 6000 };
   }
 
   const deadline = Date.now() + POLL_WAIT_MS;
-  const pollInterval = IS_VERCEL ? 400 : 500;
+  const pollInterval = IS_VERCEL ? 1500 : 500;
 
   while (Date.now() < deadline) {
     if (signal?.aborted) {
@@ -908,9 +1111,9 @@ export async function pollBridge(bridge, capabilities, { signal } = {}) {
       return { ok: false, disconnected: true, job: null };
     }
 
-    const claimed = await claimNextQueuedJob(bridge.bridgeId);
+    const claimed = await safeClaim();
     if (claimed) {
-      return { ok: true, job: sanitizeOutboundJob(claimed) };
+      return { ok: true, job: sanitizeOutboundJob(claimed), pollAfterMs: 0 };
     }
     if (woken && IS_VERCEL) {
       await sleep(50);
@@ -924,7 +1127,8 @@ export async function pollBridge(bridge, capabilities, { signal } = {}) {
   finalDevice.lastSeenAt = Date.now();
   delete finalDevice._id;
   await putDevice(finalDevice);
-  return { ok: true, job: null };
+  upsertDeviceInCache(finalDevice);
+  return { ok: true, job: null, pollAfterMs: IS_VERCEL ? 3000 : 0 };
 }
 
 function sanitizeOutboundJob(job) {
@@ -950,7 +1154,11 @@ export async function completeBridgeJob(bridge, payload) {
 
   const updatedDevice = { ...bridge, lastSeenAt: Date.now() };
   delete updatedDevice._id;
-  await putDevice(updatedDevice).catch(() => {});
+  if (!isFirestoreConfigured() || Date.now() - (_deviceLastWriteAt.get(bridge.bridgeId) || 0) >= HEARTBEAT_WRITE_INTERVAL_MS) {
+    await putDevice(updatedDevice).catch(() => {});
+    _deviceLastWriteAt.set(bridge.bridgeId, Date.now());
+  }
+  upsertDeviceInCache(updatedDevice);
 
   const now = Date.now();
   const completed = {
@@ -986,8 +1194,8 @@ export async function getBridgeDevice(bridgeId) {
 }
 
 export async function listConnectedBridges(accessCtx = null) {
-  await pruneExpiredRecords(BRIDGE_DEVICE_RETENTION_MS).catch(() => {});
-  const devices = await listDevices();
+  await maybePruneExpiredRecords();
+  const devices = await listDevicesCached();
   const now = Date.now();
   return devices
     .filter((d) => (!d.lastSeenAt || now - d.lastSeenAt <= BRIDGE_TTL_MS) && isDeviceAccessibleToCaller(d, accessCtx))
@@ -1005,6 +1213,7 @@ export async function listConnectedBridges(accessCtx = null) {
 
 export async function disconnectBridge(bridgeId) {
   const removed = await deleteDevice(bridgeId);
+  removeDeviceFromCache(bridgeId);
   await failJobsForBridge(bridgeId, 'Local bridge disconnected.').catch(() => {});
   bridgeEvents.emit(`disconnect:${bridgeId}`);
   return removed;
@@ -1014,7 +1223,7 @@ async function findBridgeForProvider(providerId, cachedDevices = null, accessCtx
   const canon = canonicalProviderId(providerId);
   const meta = PROVIDER_BY_ID.get(canon);
   if (!meta || meta.tier !== 'bridge') return null;
-  const devices = cachedDevices || (await listDevices());
+  const devices = cachedDevices || (await listDevicesCached());
   const now = Date.now();
   const eligible = [];
   for (const b of devices) {
@@ -1091,10 +1300,11 @@ export async function dispatchToBridge(
   await putJob(job);
   bridgeEvents.emit(`job:${bridge.bridgeId}`, jobId);
 
+  const pollIntervalMs = IS_VERCEL && isFirestoreConfigured() ? 1500 : 400;
   const deadline = Date.now() + waitBudgetMs;
   while (Date.now() < deadline) {
     await new Promise((resolve) => {
-      const waitMs = Math.min(400, Math.max(20, deadline - Date.now()));
+      const waitMs = Math.min(pollIntervalMs, Math.max(20, deadline - Date.now()));
       const onDone = () => {
         clearTimeout(timer);
         resolve();
@@ -1106,7 +1316,17 @@ export async function dispatchToBridge(
       bridgeEvents.once(`done:${jobId}`, onDone);
     });
 
-    const latest = await getJob(jobId);
+    let latest = null;
+    try {
+      latest = await getJob(jobId);
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        // Transient quota throttle while polling: back off and keep waiting rather than aborting a running job
+        await sleep(Math.min(2000, Math.max(50, deadline - Date.now())));
+        continue;
+      }
+      throw err;
+    }
     if (!latest) {
       throw new Error('Local bridge job disappeared before completion.');
     }
@@ -1127,7 +1347,14 @@ export async function dispatchToBridge(
   }
 
   // Re-check once right at boundary in case result landed just as timer fired
-  const finalCheck = await getJob(jobId);
+  let finalCheck = null;
+  try {
+    finalCheck = await getJob(jobId);
+  } catch (err) {
+    if (!isFirestoreQuotaError(err) || !asyncCapable) {
+      throw err;
+    }
+  }
   if (finalCheck?.status === 'done') {
     await deleteJob(jobId).catch(() => {});
     return {
@@ -1759,7 +1986,10 @@ export async function discoverLiveModels(
   const accessCtx = { caller, workspaceId: wsId, isWorkspaceMember, isWorkspaceOwner };
   const [cfgState, connectedBridges, localCli] = await Promise.all([
     getAiConfig(fallbackRouting, { scope: 'user', workspaceId: wsId, caller, isWorkspaceMember, isWorkspaceOwner }),
-    listConnectedBridges(accessCtx),
+    listConnectedBridges(accessCtx).catch((err) => {
+      if (isFirestoreQuotaError(err)) return [];
+      throw err;
+    }),
     scanLocalCliModelsNonVercel(),
   ]);
 
@@ -1827,9 +2057,16 @@ export async function buildAiStatus(
   const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
   const userId = safeScopeId(caller?.userId || (!IS_VERCEL ? 'local_owner' : ''), '');
   const accessCtx = { caller, workspaceId: wsId, isWorkspaceMember, isWorkspaceOwner };
+  let bridgeQuotaDegraded = false;
   const [cfgState, connectedBridges, storage] = await Promise.all([
     getAiConfig(fallbackRouting, { scope: 'user', workspaceId: wsId, caller, isWorkspaceMember, isWorkspaceOwner }),
-    listConnectedBridges(accessCtx),
+    listConnectedBridges(accessCtx).catch((err) => {
+      if (isFirestoreQuotaError(err)) {
+        bridgeQuotaDegraded = true;
+        return [];
+      }
+      throw err;
+    }),
     getStorageStatus(wsId),
   ]);
   const routing = cfgState.routing;
@@ -1936,6 +2173,13 @@ export async function buildAiStatus(
     persistence: cfgState.persistence,
     durable: cfgState.durable,
     keyStorage: cfgState.keyStorage,
+    degradedQuota: Boolean(cfgState.degradedQuota || bridgeQuotaDegraded),
+    ...(cfgState.degradedQuota || bridgeQuotaDegraded
+      ? {
+          quotaWarning:
+            'Cloud Firestore daily read/write quota is currently throttled. Server environment API keys remain usable while bridge state refreshes.',
+        }
+      : {}),
   };
 }
 
@@ -1964,8 +2208,19 @@ export function resolveCandidateOrder(routingConfig, requestedProvider = 'auto',
   const enabledOrder = routing.fallbackOrder.filter(
     (id) => routing.providers[id]?.enabled !== false && providerSupportsModality(id, safeModality)
   );
-  const bridgeIds = enabledOrder.filter((id) => PROVIDER_BY_ID.get(id)?.tier === 'bridge');
+  let bridgeIds = enabledOrder.filter((id) => PROVIDER_BY_ID.get(id)?.tier === 'bridge');
   const cloudIds = enabledOrder.filter((id) => PROVIDER_BY_ID.get(id)?.tier === 'cloud');
+
+  // Respect user's lane-specific default provider if configured and enabled
+  const lanePref = routing.modalityDefaults?.[safeModality];
+  const preferredId = lanePref?.provider && lanePref.provider !== 'auto' ? canonicalProviderId(lanePref.provider) : '';
+
+  // For plain-text completions in Auto mode, prefer fast headless CLI bridges (codex/claude/gemini/ollama)
+  // before browser-driven Aside Gemini, unless the user explicitly pinned Aside Gemini as the text default.
+  // Vision/Watch+Listen keeps bridge:aside_gemini first for native video/multimodal fidelity.
+  if (safeModality === 'text' && preferredId !== 'bridge:aside_gemini' && bridgeIds.includes('bridge:aside_gemini')) {
+    bridgeIds = [...bridgeIds.filter((id) => id !== 'bridge:aside_gemini'), 'bridge:aside_gemini'];
+  }
 
   let ordered;
   if (routing.mode === 'bridge_only') {
@@ -1976,9 +2231,6 @@ export function resolveCandidateOrder(routingConfig, requestedProvider = 'auto',
     ordered = [...bridgeIds, ...cloudIds];
   }
 
-  // Respect user's lane-specific default provider if configured and enabled
-  const lanePref = routing.modalityDefaults?.[safeModality];
-  const preferredId = lanePref?.provider && lanePref.provider !== 'auto' ? canonicalProviderId(lanePref.provider) : '';
   if (preferredId && ordered.includes(preferredId)) {
     ordered = [preferredId, ...ordered.filter((id) => id !== preferredId)];
   }
@@ -2040,7 +2292,21 @@ export async function runTextCompletion({
   }
 
   const candidates = resolveCandidateOrder(routing, provider, safeModality);
-  const devices = await listDevices();
+  const hasBridgeCandidates = !skipBridge && candidates.some((id) => PROVIDER_BY_ID.get(id)?.tier === 'bridge');
+  let devices = [];
+  let bridgeLookupError = '';
+  if (hasBridgeCandidates) {
+    try {
+      devices = await listDevicesCached();
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        bridgeLookupError = 'Firestore quota temporarily exceeded while checking Local Bridges (failing over to Cloud APIs)';
+      } else {
+        bridgeLookupError = String(err?.message || 'Unable to query Local Bridges').slice(0, 180);
+      }
+      devices = [];
+    }
+  }
   const attempts = [];
   const totalBudgetMs =
     Number(deadlineMs) > 0 ? Number(deadlineMs) : IS_VERCEL ? CLOUD_FAILOVER_BUDGET_MS : 120_000;
@@ -2070,7 +2336,7 @@ export async function runTextCompletion({
       // Instant 0ms skip for offline / stale (>65s lastSeenAt) bridges
       const bridge = await findBridgeForProvider(id, devices, accessCtx);
       if (!bridge) {
-        attempts.push({ provider: id, status: 'skipped', reason: 'Local bridge offline' });
+        attempts.push({ provider: id, status: 'skipped', reason: bridgeLookupError || 'Local bridge offline' });
         continue;
       }
     } else {
@@ -2156,12 +2422,27 @@ export async function runTextCompletion({
     }
   }
 
-  const msg =
-    routing.mode === 'bridge_only'
-      ? `No Local Subscription Bridge supporting "${safeModality}" is connected. Pair your local Codex/Claude/Gemini CLI in Settings → AI Engine & Bridge, or allow backup cloud APIs.`
-      : `No "${safeModality}" AI provider is currently available. Connect your Local Subscription Bridge in Settings → AI Engine & Bridge, or save a backup cloud API key (Anthropic, OpenAI, Gemini, or OpenRouter).`;
+  const failedAttempts = attempts.filter((a) => a.status === 'error');
+  let msg;
+  if (failedAttempts.length) {
+    const summary = failedAttempts
+      .slice(0, 3)
+      .map((a) => `${PROVIDER_BY_ID.get(a.provider)?.label || a.provider}: ${a.reason || 'failed'}`)
+      .join(' • ');
+    msg = `All configured "${safeModality}" AI providers failed (${summary}). Check Settings → AI Engine & Bridge to verify your Local Bridge or Cloud API key.`;
+  } else if (cfgState.degradedQuota || bridgeLookupError) {
+    msg = `Cloud Firestore daily quota is currently throttled, so saved user keys and Local Bridge sessions could not be loaded right now. Wait for quota reset, upgrade the Firestore plan, or configure a server environment API key (GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY).`;
+  } else if (routing.mode === 'bridge_only') {
+    msg = `No Local Subscription Bridge supporting "${safeModality}" is connected. Pair your local Codex/Claude/Gemini CLI in Settings → AI Engine & Bridge, or allow backup cloud APIs.`;
+  } else {
+    msg = `No "${safeModality}" AI provider is currently available. Connect your Local Subscription Bridge in Settings → AI Engine & Bridge, or save a backup cloud API key (Anthropic, OpenAI, Gemini, or OpenRouter).`;
+  }
   const err = new Error(msg);
   err.attempts = attempts;
+  if (cfgState.degradedQuota || bridgeLookupError) {
+    err.statusCode = 503;
+    err.degradedQuota = true;
+  }
   throw err;
 }
 
