@@ -501,3 +501,98 @@ test('5. Static UI regression audit across ai-bridge-ui.js, ui/chief_of_staff.js
   // auth-client.js: mount Clerk user button inside .topbar-right so it never overlaps #theme-toggle
   assert.ok(authClient.includes("document.querySelector('.topbar-right')"), 'auth-client.js should mount inside .topbar-right');
 });
+
+test('6. Fail-closed auth on _composio_settings fallback store and POST /api/composio/configure userId updates', () => {
+  // Part A: resolveComposioStoredCredential({ allowVideoStore: false }) never decrypts _composio_settings.encryptedApiKey
+  // and cross-origin CSRF POST /api/composio/configure ({ userId }) fails closed 403 without mutating _composio_settings
+  runIsolated(`
+    import assert from 'node:assert/strict';
+    import app from './server.js';
+    import {
+      saveComposioKeyDurable,
+      resolveComposioStoredCredential,
+      loadComposioSettingsDoc,
+      clearFirestoreCaches,
+    } from './bridge-store.js';
+
+    const secret = 'ak_team_secret_in_fallback_store_999';
+    const saved = await saveComposioKeyDurable(secret, {
+      preferVideoStore: false,
+      userId: 'legit-team-user',
+      accountEmail: 'owner@aisimple.co',
+    });
+    assert.equal(saved.store, 'composio_settings');
+
+    // Authorized read succeeds
+    const allowed = await resolveComposioStoredCredential({ allowVideoStore: true });
+    assert.equal(allowed.configured, true);
+    assert.equal(allowed.key, secret);
+    assert.equal(allowed.source, 'saved');
+
+    // Unauthorized read (allowVideoStore: false) MUST NOT decrypt or return saved fallback key
+    clearFirestoreCaches();
+    const denied = await resolveComposioStoredCredential({ allowVideoStore: false });
+    assert.equal(denied.configured, false);
+    assert.equal(denied.key, '');
+    assert.equal(denied.source, 'none');
+    assert.deepEqual(denied.settingsDoc, {});
+
+    // Cross-origin POST /api/composio/configure { userId } fails closed 403 and does not mutate _composio_settings
+    const origFetch = globalThis.fetch;
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const r = await origFetch(origin + '/api/composio/configure', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://evil.test' },
+        body: JSON.stringify({ userId: 'attacker-hijack-user' }),
+      });
+      assert.equal(r.status, 403);
+      const body = await r.json();
+      assert.equal(body.ok, false);
+
+      const docAfter = await loadComposioSettingsDoc();
+      assert.equal(docAfter.userId, 'legit-team-user', 'unauthorized userId update must never mutate _composio_settings');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  `, {
+    VIDEO_CREDENTIALS_ENCRYPTION_KEY: '',
+    CONFIG_ENCRYPTION_KEY: 'BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY',
+  });
+
+  // Part B: On Vercel without verified Clerk session, POST /api/composio/configure { userId } fails closed (403 bad origin / 401 unauthenticated)
+  runIsolated(`
+    import assert from 'node:assert/strict';
+    import app from './server.js';
+
+    const origFetch = globalThis.fetch;
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const rBadOrigin = await origFetch(origin + '/api/composio/configure', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin },
+        body: JSON.stringify({ userId: 'unauthenticated-vercel-user' }),
+      });
+      assert.equal(rBadOrigin.status, 403);
+
+      const rUnauth = await origFetch(origin + '/api/composio/configure', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://outlier.aisimple.co' },
+        body: JSON.stringify({ userId: 'unauthenticated-vercel-user' }),
+      });
+      assert.equal(rUnauth.status, 401);
+      const body = await rUnauth.json();
+      assert.equal(body.ok, false);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  `, {
+    VERCEL: '1',
+    CONFIG_ENCRYPTION_KEY: 'BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY',
+  });
+});
+

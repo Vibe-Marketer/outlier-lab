@@ -5629,9 +5629,11 @@ async function resolveComposioCredentials(req, explicitApiKey = '', explicitUser
   let isQuotaExceeded = false;
   let settingsDoc = {};
 
+  let teamAllowed = false;
   if (!apiKey) {
     const access = await videoTeamAccess(req, { ignoreWorkspaceScope: true }).catch(() => ({ ok: false }));
-    const resolved = await resolveComposioStoredCredential({ allowVideoStore: Boolean(access?.ok) });
+    teamAllowed = Boolean(access?.ok);
+    const resolved = await resolveComposioStoredCredential({ allowVideoStore: teamAllowed });
     if (resolved.key) {
       apiKey = resolved.key;
       source = resolved.source || 'saved';
@@ -5643,9 +5645,12 @@ async function resolveComposioCredentials(req, explicitApiKey = '', explicitUser
     if (resolved.settingsDoc && typeof resolved.settingsDoc === 'object') {
       settingsDoc = resolved.settingsDoc;
     }
+  } else {
+    const access = await videoTeamAccess(req, { ignoreWorkspaceScope: true }).catch(() => ({ ok: false }));
+    teamAllowed = Boolean(access?.ok);
   }
 
-  if (!Object.keys(settingsDoc).length) {
+  if (teamAllowed && !Object.keys(settingsDoc).length) {
     settingsDoc = await loadComposioSettingsDoc().catch(() => ({}));
   }
   const caller = await resolveAuthenticatedCaller(req).catch(() => null);
@@ -5925,6 +5930,22 @@ app.post('/api/composio/configure', async (req, res) => {
       return res.status(400).json({ ok: false, message: 'Invalid Composio API key format.' });
     }
 
+    if (rawKey || rawUserId) {
+      const access = await videoTeamAccess(req, { ignoreWorkspaceScope: true }).catch(() => ({
+        ok: false,
+        status: 403,
+        message: 'Not authorized to update Composio settings.',
+      }));
+      if (!access?.ok) {
+        return res.status(access.status || 403).json({
+          ok: false,
+          configured: false,
+          persisted: false,
+          message: access.message || 'Not authorized to update Composio settings.',
+        });
+      }
+    }
+
     const existing = await resolveComposioCredentials(req, rawKey, rawUserId);
     if (!rawKey && !existing.apiKey && existing.storageError) {
       return res.status(existing.isQuotaExceeded ? 429 : 503).json({
@@ -5945,15 +5966,6 @@ app.post('/api/composio/configure', async (req, res) => {
     }
 
     if (rawKey && result.ok) {
-      const access = await videoTeamAccess(req, { ignoreWorkspaceScope: true }).catch(() => ({ ok: false, status: 403, message: 'Not authorized to save Composio credentials.' }));
-      if (!access?.ok) {
-        return res.status(access.status || 403).json({
-          ok: false,
-          configured: false,
-          persisted: false,
-          message: access.message || 'Not authorized to save Composio credentials.',
-        });
-      }
       const compStore = composioKeyStorageStatus();
       if (!compStore.durable) {
         return res.status(503).json({

@@ -2011,25 +2011,27 @@ export async function resolveComposioStoredCredential({ allowVideoStore = true }
   }
 
   let settingsDoc = {};
-  try {
-    settingsDoc = await loadComposioSettingsDoc({ throwOnQuota: true });
-    const fallbackKey = decryptComposioSettingsKey(settingsDoc);
-    if (fallbackKey) {
-      return {
-        key: fallbackKey,
-        masked: maskSecret(fallbackKey),
-        configured: true,
-        source: 'saved',
-        store: 'composio_settings',
-        storageError: '',
-        isQuotaExceeded: false,
-        settingsDoc,
-      };
-    }
-  } catch (err) {
-    if (isFirestoreQuotaError(err)) {
-      isQuotaExceeded = true;
-      storageError = storageError || 'Firestore quota temporarily reached (HTTP 429). Your saved Composio key is intact — wait a moment and retry.';
+  if (allowVideoStore) {
+    try {
+      settingsDoc = await loadComposioSettingsDoc({ throwOnQuota: true });
+      const fallbackKey = decryptComposioSettingsKey(settingsDoc);
+      if (fallbackKey) {
+        return {
+          key: fallbackKey,
+          masked: maskSecret(fallbackKey),
+          configured: true,
+          source: 'saved',
+          store: 'composio_settings',
+          storageError: '',
+          isQuotaExceeded: false,
+          settingsDoc,
+        };
+      }
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        isQuotaExceeded = true;
+        storageError = storageError || 'Firestore quota temporarily reached (HTTP 429). Your saved Composio key is intact — wait a moment and retry.';
+      }
     }
   }
 
