@@ -42,3 +42,38 @@ Traceability links every requirement directly to verified root causes in `.plann
 - **CAL-03** *(RC-14)*: Build **Unbiased Error-Attribution Post-Mortem Engine** (`coach_engine.py`): compares frozen blind predictions against actual multi-metric outcomes without hindsight rationalization, classifies residual variance (Hook/3s failure, Mid-retention drop, Topic/Packaging fit, CTA friction, Distribution timing variance, Rubric weight miscalibration), and proposes concrete conditional learning rules.
 - **CAL-04** *(RC-14)*: Maintain versioned per-creator **Coach Calibration Memory** (`coach_memory.json`) storing Bayesian/EWMA-shrunk Component Lift Tables (which hooks/formats/durations/CTAs actually convert for THIS creator under each goal), calibrated rubric weights, and bias corrections — automatically injected into every future Reel Analyzer run, Script Builder prompt, and Chief of Staff coaching session.
 - **CAL-05** *(RC-14)*: Build **Day-1 Cold-Start Blind Backtest** workflow: runs the Watch+Listen analyzer *blind* (with all views/likes/comments/dates masked) on 10–30 of the creator's own past videos, reveals real outcomes, scores initial coach accuracy, generates an immediate cross-video post-mortem, and bootstraps `coach_memory.json` v1 on Day 1.
+
+---
+
+# Milestone v2.0 Requirements — Super Ads Intelligence Engine (Tailscale-Portable)
+
+Fuses open-source foundations (`fluxomate/adspy`, `athm793/meta-ads-scraper`, `kalilfagundes/meta-ads-competitor-tracker`, `promisingcoder/MetaAdsCollector`, `soxoj/AdsLibrary`, `facebook-ads-library-mcp`) with Watch+Listen (`Gemini 4 Neon` + `Agentic video understanding`) and Self-Calibrating Paid ROAS Coaching.
+
+## Phase 6: Tailscale-Portable Architecture & Multi-Node Worker Fabric
+
+- **SADS-01**: Package Super Ads Engine to run **primarily on `naegele-pro`** AND deploy identically on **any machine in the user's Tailscale tailnet** (`naegele-mm`, `naegele-vps`, `naegele-pc`, `ai`) via single-command Docker Compose or native LaunchAgent + `tailscale serve` HTTPS (MagicDNS, zero port-forwarding, zero host-specific hardcoding).
+- **SADS-02**: Build a **Tailscale Multi-Node Worker Registry** that discovers online tailnet nodes and routes Playwright scraping, `ffmpeg`/`mlx_whisper`, and Aside Browser Watch+Listen jobs to the preferred or least-busy node (`naegele-pro` primary, automatic failover/fan-out to `naegele-mm` / `naegele-vps` / `ai`), backed by shared **ZeroDrive** immutable media storage + **Firestore/Postgres** metadata.
+
+## Phase 7: Multi-Platform Ad Collector, Longevity Archive & MCP
+
+- **SADS-03**: Multi-platform zero-API-key collector scraping **Meta Ad Library**, **TikTok Creative Center**, and **YouTube Ads Transparency** by competitor page, keyword, and domain (Playwright + optional Apify fallback).
+- **SADS-04**: Permanent **ZeroDrive asset archiving** (MP4 videos, carousel images, copy, CTA, destination URL) combined with daily **Longevity Diff Tracking** (`firstSeenAt`, `lastSeenAt`, `daysActive`, `activeVariantCount`, `status`, scaling events).
+- **SADS-05**: Built-in **Self-Hosted Ad Library MCP Server** accessible over Tailscale so Antigravity, Chief of Staff, Claude Code, and Codex can query tracked competitor ads, Heat-Score winners, and Hook Lab trends directly.
+
+## Phase 8: Heat Score Engine, Foreplay Swipe File & Hook Lab
+
+- **SADS-06**: Explainable **Paid-Ad Heat Score (0–100)** computed from active longevity (`daysActive`), active duplicate/ad-set scaling multiplier, creative refresh cadence, landing-page persistence, and recency.
+- **SADS-07**: **Foreplay-Grade Swipe File & Client Boards**: 1-click save, pasted Ad Library URL capture, custom client/funnel/angle Boards, rich creative filters (`Format`, `Angle`, `Awareness`, `Heat Score`, `Days Active`), and shareable public read-only links.
+- **SADS-08**: **Hook Lab & Trend-Stage Radar**: Extracts opening 0–3s visual+spoken hooks across tracked advertisers, clusters variants, and labels each hook's Trend Stage (`Emerging` → `Scaling` → `Saturating` → `Fatigued`).
+
+## Phase 9: Atria Watch+Listen Creative Teardowns, Funnel X-Ray & Brief Generator
+
+- **SADS-09**: Full **Watch+Listen (`Gemini 4 Neon` + `Agentic video understanding` via Aside Browser, `$0` API key)** direct-response teardown on any archived competitor ad or pre-launch draft: timestamped Hook / Problem-Agitation / Unique Mechanism / Proof Stack / Offer / Direct CTA beats, vocal/visual pacing, and Meta/TikTok compliance & safe-zone audits.
+- **SADS-10**: **Destination Funnel & Landing Page X-Ray**: Visits destination URLs, saves full-page desktop+mobile screenshots to ZeroDrive, extracts Offer/Pricing/Guarantee/Social Proof, and scores **Ad-to-LP Message Match (0–100)**.
+- **SADS-11**: **Modular Hook Variation & Shoot Brief Generator**: Turns any high-Heat competitor or winning internal ad into a Brand-Brain-aligned shoot brief with 3–5 modular 0–3s hook variations, body beats, and B-roll shot lists.
+
+## Phase 10: Ad-Account OAuth Attribution & Self-Calibrating Paid ROAS Coach
+
+- **SADS-12**: **Meta Marketing API + TikTok Ads OAuth** (+ optional Shopify/Hyros/Triple Whale webhook) syncing daily Spend, CPM, Thumbstop (3s), Hold (15s/ThruPlay), Outbound CTR, CPC, CPA, ROAS, and Creative Fatigue curves.
+- **SADS-13**: **Closed-Loop Paid Coach**: Immutable pre-launch Blind Paid-Ad Predictions compared against real spend-weighted T+3d/7d/14d outcomes, triggering unbiased paid causal post-mortems (`Thumbstop`, `Hold`, `Offer/LP Friction`, `CPM/Audience`, `Fatigue`, `Rubric Miscalibration`) and updating per-ad-account Bayesian/EWMA **ROAS Component Lift Memory**.
+- **SADS-14**: **Day-1 Historical Ad-Account Blind Backtest**: Runs blind Watch+Listen audits on historical winning vs. losing ad creatives from the connected ad account (with all spend/ROAS masked), reveals real ROAS outcomes, and calibrates Paid Coach Memory on Day 1.

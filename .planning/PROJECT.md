@@ -14,7 +14,11 @@ Full forensic audit of the current codebase is recorded in `.planning/debug/reel
 
 ## Active Branch
 
-`gsd/reel-intelligence-v2` (branched from `main` at `ab8cf71`).
+`main` (`181b03b`, deployed live on `https://outlier.aisimple.co`) — v1.0 Organic Reel Intelligence shipped; v2.0 Super Ads Intelligence Engine planned (Phases 6–10).
+
+## Milestone v2.0 Vision — Super Ads Intelligence Engine (Tailscale-Portable)
+
+Combine the strongest open-source paid-ads capabilities (`fluxomate/adspy` Heat Score + AI Creative Teardowns, `athm793/meta-ads-scraper` Foreplay Swipe File + Hook Lab, `kalilfagundes/meta-ads-competitor-tracker` zero-API longevity archive, `MetaAdsCollector` / `AdsLibrary`, and `facebook-ads-library-mcp`) with Outlier Lab's live-verified **Watch+Listen (`Gemini 4 Neon` + `Agentic video understanding`)** and **Self-Calibrating Paid ROAS Coach** into a dedicated, portable Super Ads Engine designed to run primarily on **`naegele-pro`** and seamlessly across **any machine on your Tailscale tailnet** (`naegele-pro`, `naegele-mm`, `naegele-vps`, `naegele-pc`, `ai`) backed by ZeroDrive + Firestore/Postgres.
 
 ## Key Architectural Principles
 

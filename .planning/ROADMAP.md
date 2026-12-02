@@ -12,6 +12,18 @@ Transform Outlier Lab from a broken stub-reading, ungrounded video scorer into a
 - [x] **Phase 4: Recency-Weighted, Peer-Cohort Niche Outlier Intelligence** — Add exponential recency decay, follower-tier cohort weighting, 0-ER swipe quarantine, conversion-intent component tagging, and grounded benchmark injection into analyzer prompts.
 - [x] **Phase 5: Closed-Loop Self-Calibrating Predictive Coach** — Build locked blind multi-metric predictions, time-normalized actual outcome ingestion, unbiased error-attribution post-mortems, Bayesian/EWMA learned creator policy memory, and Day-1 Cold-Start Blind Backtesting.
 
+---
+
+## Milestone v2.0: Super Ads Intelligence Engine (Atria + Foreplay + Longevity Tracker + MCP + Paid ROAS Coach · Tailscale-Portable)
+
+> **Architectural Vision:** Fuse the best capabilities of **`fluxomate/adspy`** (Heat Score + AI Creative Teardowns), **`athm793/meta-ads-scraper`** (Foreplay-grade Swipe File + Hook Lab), **`kalilfagundes/meta-ads-competitor-tracker`** (zero-API Meta Ad Library longevity archive), **`promisingcoder/MetaAdsCollector` / `soxoj/AdsLibrary`** (multi-platform collectors), and **`facebook-ads-library-mcp`** (agent-native Ad Library MCP) with Outlier Lab's live-verified **Watch+Listen (`Gemini 4 Neon` + `Agentic video understanding`)** and **Self-Calibrating Coach** — engineered to run **primarily on `naegele-pro`** while being **100% portable across any machine on your Tailscale tailnet** (`naegele-pro`, `naegele-mm`, `naegele-vps`, `naegele-pc`, `ai`).
+
+- [ ] **Phase 6: Tailscale-Portable Super Ads Architecture & Multi-Node Worker Fabric** — Portable single-command deployment (`naegele-pro` primary, run/failover/fan-out on any Tailscale machine via MagicDNS + Tailscale Serve), shared ZeroDrive asset vault + Firestore/Postgres state, and Tailscale-aware Aside/Bridge worker routing.
+- [ ] **Phase 7: Multi-Platform Ad Collector, ZeroDrive Asset Archive & Meta Ad Library MCP** — Scheduled no-API Meta Ad Library (+ TikTok Creative Center / YouTube Ads Transparency) competitor/keyword scraping, permanent ZeroDrive video archiving, daily `daysActive` + duplicate-variant longevity diffs, and built-in self-hosted Meta Ad Library MCP server.
+- [ ] **Phase 8: Paid-Ad Heat Score Engine, Foreplay-Grade Swipe File & Hook Lab** — Longevity × Active-Variant × Refresh-Velocity Heat Score, shareable client Swipe File Boards & URL/extension saver, and Hook Lab clustering 0–3s hooks with Trend-Stage detection (`Emerging → Scaling → Saturating → Fatigued`).
+- [ ] **Phase 9: Atria-Grade Watch+Listen Creative Teardowns, Funnel X-Ray & Modular Brief Generator** — Full `Gemini 4 Neon` + `Agentic video understanding` Watch+Listen teardowns (Hook / Agitation / Mechanism / Proof / Offer / CTA + compliance/safe-zones), automated Destination Landing Page X-Ray & Ad-to-LP Message-Match scoring, and 1-click Modular Hook Variation & Shoot Brief generation.
+- [ ] **Phase 10: Ad-Account OAuth Attribution & Self-Calibrating Paid ROAS Coach** — Meta/TikTok Ads OAuth syncing real Thumbstop, Hold, Outbound CTR, CPM, CPA, ROAS, and Creative Fatigue curves into the closed-loop Blind Prediction → Spend Outcome → Unbiased Post-Mortem → Paid Account Coach Memory engine.
+
 ## Phase Details
 
 ### Phase 1: Media Integrity, Audio Recovery & Honest UI/Backend Parity
@@ -94,14 +106,98 @@ Plans:
 - [ ] 05-01: Build persistent Blind Prediction Store, multi-metric outcome ingestion (`My Socials` + Studio TSV), and time-normalized calibration metrics API
 - [ ] 05-02: Build Unbiased Error-Attribution Post-Mortem Engine (`coach_engine.py`) with causal variance decomposition and conditional rule extraction
 - [ ] 05-03: Build Bayesian/EWMA Coach Calibration Memory (`coach_memory.json`) and wire closed-loop injection into Reel Analyzer, Script Builder, and Chief of Staff
-- [ ] 05-04: Build Day-1 Cold-Start Blind Backtest runner + Calibration & Learning Dashboard UI
+- [x] 05-04: Build Day-1 Cold-Start Blind Backtest runner + Calibration & Learning Dashboard UI
+
+---
+
+### Phase 6: Tailscale-Portable Super Ads Architecture & Multi-Node Worker Fabric
+**Goal**: Package the Super Ads Intelligence Engine as a dedicated, cleanly isolated app/module that runs effortlessly on **`naegele-pro`** as the primary hub AND can spin up, migrate, or dispatch heavy scraping/Playwright/Watch+Listen jobs onto **any machine on your Tailscale tailnet** (`naegele-mm`, `naegele-vps`, `naegele-pc`, `ai`) with zero port forwarding and zero split-brain state.
+**Depends on**: Phase 5 (Cloud-first Firestore + ZeroDrive + 24/7 Bridge & Aside Gemini 4 Neon baseline)
+**Requirements**: [SADS-01, SADS-02]
+**Success Criteria** (what must be TRUE):
+  1. Single-command bootstrap (`docker compose up` or native macOS LaunchAgent + `tailscale serve`) brings up the Super Ads UI + API on `naegele-pro` (accessible across the tailnet at e.g. `https://naegele-pro.<tailnet>.ts.net` or dedicated Tailscale host) AND runs identically on `naegele-mm`, `naegele-vps`, or `naegele-pc` with zero machine-specific hardcoding.
+  2. Multi-Node Tailscale Worker Registry discovers online Tailscale peers (`naegele-pro`, `naegele-mm`, `naegele-vps`, `naegele-pc`, `ai`) and lets users pin or auto-route Playwright scrapers, `ffmpeg`/`mlx_whisper`, and Aside Browser Watch+Listen jobs to the best available node.
+  3. All saved ads, creative videos, landing-page screenshots, swipe boards, and longevity snapshots live in shared cloud/vault storage (**ZeroDrive** for immutable MP4/image media + **Firestore / synced Postgres** for structured metadata) so switching from `naegele-pro` to `naegele-mm` or `naegele-vps` preserves 100% of data instantly.
+  4. Strict architectural separation keeps Paid Ads data, scrapers, and ROAS metrics completely quarantined from Outlier Lab's Organic Reel benchmarks while allowing shared Workspace Brand Brain & SSO auth.
+**Plans**: 3 plans
+
+Plans:
+- [ ] 06-01: Scaffold standalone/sibling Super Ads engine (`ads-engine/` or dedicated repo linked to Outlier Lab Brand Brain) with portable Docker + macOS native launcher & Tailscale Serve HTTPS config
+- [ ] 06-02: Build Tailscale Multi-Node Worker Registry & Job Dispatcher (auto-routing Playwright/scraping/ffmpeg/Aside Watch+Listen across `naegele-pro` primary + any online tailnet peer)
+- [ ] 06-03: Wire shared ZeroDrive immutable ad-asset vault + durable Firestore/Postgres schema with full multi-workspace isolation
+
+### Phase 7: Multi-Platform Ad Collector, ZeroDrive Asset Archive & Meta Ad Library MCP
+**Goal**: Fuse the best ingestion capabilities of `kalilfagundes/meta-ads-competitor-tracker`, `athm793/meta-ads-scraper`, `promisingcoder/MetaAdsCollector`, `soxoj/AdsLibrary`, and `facebook-ads-library-mcp` into a bulletproof, zero-Meta-API-key ad discovery, archival, and longevity engine with an agent-ready MCP interface.
+**Depends on**: Phase 6
+**Requirements**: [SADS-03, SADS-04, SADS-05]
+**Success Criteria** (what must be TRUE):
+  1. Users can track unlimited competitors (Meta Page ID / URL / Handle), niche keywords, and domains across **Meta Ad Library**, **TikTok Creative Center**, and **YouTube Ads Transparency** via scheduled Playwright/collector workers (with optional Apify fallback) running on `naegele-pro` or `naegele-vps`.
+  2. Every discovered ad creative (MP4 video, carousel images, ad copy, headline, CTA button, destination URL, platforms, start date) is **permanently archived to ZeroDrive** before CDN URLs expire or competitors turn off the ad.
+  3. Daily diff snapshots track every ad's exact lifecycle (`firstSeenAt`, `lastSeenAt`, `daysActive`, `activeVariantCount`, `isStillRunning`, `scaledEvents`) — proving which creatives competitors actually keep paying to run.
+  4. Built-in **Self-Hosted Meta Ad Library MCP Server** exposes `search_ads`, `list_competitor_ads`, `get_top_heat_ads`, `archive_ad`, and `get_hook_trends` directly to Antigravity, Chief of Staff, Claude Code, and Codex across the Tailscale network.
+**Plans**: 3 plans
+
+Plans:
+- [ ] 07-01: Build unified Playwright + collector adapters for Meta Ad Library, TikTok Creative Center, and YouTube Ads Transparency with anti-flakiness retries and optional Apify fallback
+- [ ] 07-02: Build scheduled Longevity Diff Engine (`daysActive`, duplicate-variant counting, active/paused transitions) + automatic ZeroDrive immutable video/image archiving
+- [ ] 07-03: Build & expose built-in self-hosted Ad Library MCP server (Tailscale-accessible) wired into Outlier Lab Chief of Staff & local coding agents
+
+### Phase 8: Paid-Ad Heat Score Engine, Foreplay-Grade Swipe File & Hook Lab
+**Goal**: Turn raw archived ads into immediate creative intelligence using `fluxomate/adspy`'s **Heat Score** math + `athm793/meta-ads-scraper`'s **Foreplay-grade Swipe File Boards & Hook Lab**, so winning ads and emerging hooks surface automatically.
+**Depends on**: Phase 7
+**Requirements**: [SADS-06, SADS-07, SADS-08]
+**Success Criteria** (what must be TRUE):
+  1. Every archived ad receives an explainable **Paid-Ad Heat Score (0–100)** combining active longevity (`daysActive` decay-adjusted), active duplicate/ad-set count (scaling proxy), advertiser refresh cadence, landing-page persistence, and recency — surfacing true high-spend winners even though Meta hides spend.
+  2. **Foreplay-Grade Swipe File & Boards UI**: Save any ad via 1-click button, pasted Ad Library URL, or MCP tool into client/campaign Boards; filter by Heat Score, Days Active, Format (`UGC`, `Founder`, `Demo`, `Green Screen`, `VSL`, `Static`), Angle, Funnel Stage, and Platform; export/share read-only client Swipe Boards.
+  3. **Hook Lab & Trend-Stage Radar**: Auto-extracts opening 0–3s spoken + visual hooks across tracked competitors, clusters semantically similar hooks, classifies each hook's **Trend Stage** (`Emerging` → `Scaling` → `Saturating` → `Fatigued`), and flags breakout hook patterns early.
+**Plans**: 3 plans
+
+Plans:
+- [ ] 08-01: Implement composite Paid-Ad Heat Score engine (`daysActive` × active-duplicate scaling × refresh velocity × recency) with transparent score breakdown badges
+- [ ] 08-02: Build Foreplay-grade Swipe File UI, multi-board organization, rich creative filters, 1-click URL/bookmarklet capture, and shareable client board links
+- [ ] 08-03: Build Hook Lab clustering engine (0–3s visual+spoken hook extraction, Trend-Stage radar, and competitor saturation alerts)
+
+### Phase 9: Atria-Grade Watch+Listen Creative Teardowns, Funnel X-Ray & Modular Brief Generator
+**Goal**: Combine `fluxomate/adspy`'s structured creative teardowns with Outlier Lab's live-verified **`Gemini 4 Neon` + `Agentic video understanding` (Aside Browser, `$0` API key)** Watch+Listen engine, plus automated Landing Page / Funnel X-Ray and 1-click Creative Brief / Hook Variation generation.
+**Depends on**: Phase 8
+**Requirements**: [SADS-09, SADS-10, SADS-11]
+**Success Criteria** (what must be TRUE):
+  1. Any archived competitor ad or pre-launch user ad draft can run full **Watch+Listen (`Gemini 4 Neon` + `Agentic video understanding`)** on `naegele-pro` or any online Tailscale Aside node — producing a timestamped **Hook (0–3s) → Problem/Agitation → Unique Mechanism → Proof Stack → Offer → Direct CTA** teardown with vocal energy, visual cuts, on-screen text, and Meta/TikTok compliance/safe-zone flags.
+  2. **Funnel & Landing Page X-Ray**: Automatically visits the ad's destination URL, captures desktop + mobile full-page screenshots to ZeroDrive, extracts Offer/Pricing/Guarantee/Social-Proof elements, and scores **Ad-to-Landing-Page Message Match (0–100)** with concrete drop-off diagnoses.
+  3. **Modular Ad Remix & Brief Generator**: Turn any high-Heat competitor ad or winning internal ad into a shoot-ready **Creative Brief** with 3–5 fresh modular **0–3s Hook Variations** (visual + spoken + on-screen caption), body beats, B-roll shot list, and UGC creator script tailored to the workspace's Brand Brain.
+**Plans**: 3 plans
+
+Plans:
+- [ ] 09-01: Wire `Gemini 4 Neon` + `Agentic video understanding` Watch+Listen teardown pipeline (routed via Tailscale Aside/Bridge) for archived competitor ads and pre-launch ad drafts
+- [ ] 09-02: Build Destination Funnel & Landing Page X-Ray crawler (desktop/mobile screenshots, Offer/Proof extraction, and Ad-to-LP Message Match auditor)
+- [ ] 09-03: Build 1-click Modular Hook Variation & Shoot-Ready Creative Brief generator grounded in Workspace Brand Brain + top Heat-Score competitors
+
+### Phase 10: Ad-Account OAuth Attribution & Self-Calibrating Paid ROAS Coach
+**Goal**: Close the loop between pre-launch Watch+Listen ad critiques and **real paid-media dollars**, extending Phase 5's Blind Prediction → Actual Outcome → Unbiased Post-Mortem → Bayesian/EWMA Coach Memory engine specifically for profitable ROAS and creative fatigue prediction.
+**Depends on**: Phase 9
+**Requirements**: [SADS-12, SADS-13, SADS-14]
+**Success Criteria** (what must be TRUE):
+  1. **Ad-Account OAuth Connections** (Meta Marketing API + TikTok Ads API + optional Shopify/Hyros/Triple Whale webhook) sync real ad-level metrics daily: Spend, CPM, Thumbstop (3s View Rate), Hold Rate (15s/ThruPlay), Outbound CTR, CPC, Add-to-Cart, CPA, ROAS, and daily **Creative Fatigue Velocity**.
+  2. Every pre-launch ad draft locks an immutable **Blind Paid-Ad Prediction** (predicted Thumbstop %, Hold %, Outbound CTR tier, ROAS readiness, and tagged Hook/Angle/Mechanism/Format/Offer components) before launch.
+  3. Once live spend crosses statistical threshold (e.g. `>= $100` or `>= 2,500` impressions at T+3d/7d/14d), the **Paid Post-Mortem Engine** diagnoses *why* a creative won or lost across paid-specific causal buckets (**Thumbstop Visual/Hook, Hold/Mid-Body Drop, Offer/LP Conversion Friction, CPM/Audience Shift, Creative Fatigue, Rubric Miscalibration**) and updates per-ad-account **Paid Coach Memory** (which angles, hooks, creators, and visual formats actually print profitable ROAS for *this* account — bootstrapped on Day 1 via Blind Backtesting on historical winning vs. losing ad account creatives).
+**Plans**: 3 plans
+
+Plans:
+- [ ] 10-01: Build Meta Marketing API & TikTok Ads OAuth connectors + daily ad-level Thumbstop/Hold/CTR/CPA/ROAS/Fatigue sync pipeline
+- [ ] 10-02: Extend `coach-engine.js` with Paid-Ad Blind Prediction snapshots, spend-weighted outcome matching, paid causal post-mortems, and per-ad-account Bayesian ROAS Component Lift memory
+- [ ] 10-03: Build Paid Creative Fatigue Alerts, Winning Angle Leaderboard, and Day-1 Historical Ad-Account Blind Backtest UI
 
 ## Progress
 
-| Phase | Plans Complete | Status | Completed |
-|-------|----------------|--------|-----------|
-| 1. Media Integrity, Audio Recovery & Parity | 3/3 | Complete | 2026-12-02 |
-| 2. Organic vs. Paid Quarantine & Ads Analyzer | 3/3 | Complete | 2026-12-02 |
-| 3. True Watch + Listen Multimodal Engine | 3/3 | Complete | 2026-12-02 |
-| 4. Recency + Peer-Cohort Niche Intelligence | 3/3 | Complete | 2026-12-02 |
-| 5. Closed-Loop Self-Calibrating Coach | 4/4 | Complete | 2026-12-02 |
+| Phase | Milestone | Plans Complete | Status | Completed |
+|-------|-----------|----------------|--------|-----------|
+| 1. Media Integrity, Audio Recovery & Parity | v1.0 Organic | 3/3 | Complete | 2026-12-02 |
+| 2. Organic vs. Paid Quarantine & Ads Analyzer | v1.0 Organic | 3/3 | Complete | 2026-12-02 |
+| 3. True Watch + Listen Multimodal Engine | v1.0 Organic | 3/3 | Complete | 2026-12-02 |
+| 4. Recency + Peer-Cohort Niche Intelligence | v1.0 Organic | 3/3 | Complete | 2026-12-02 |
+| 5. Closed-Loop Self-Calibrating Coach | v1.0 Organic | 4/4 | Complete | 2026-12-02 |
+| 6. Tailscale-Portable Super Ads Architecture & Worker Fabric | v2.0 Super Ads | 0/3 | Planned | — |
+| 7. Multi-Platform Ad Collector, Archive & Meta Ad Library MCP | v2.0 Super Ads | 0/3 | Planned | — |
+| 8. Heat Score Engine, Foreplay Swipe File & Hook Lab | v2.0 Super Ads | 0/3 | Planned | — |
+| 9. Atria Watch+Listen Teardowns, Funnel X-Ray & Brief Generator | v2.0 Super Ads | 0/3 | Planned | — |
+| 10. Ad-Account OAuth Attribution & Self-Calibrating ROAS Coach | v2.0 Super Ads | 0/3 | Planned | — |
