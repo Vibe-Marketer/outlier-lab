@@ -17,6 +17,8 @@ import { fileURLToPath } from 'node:url';
 import { IS_VERCEL, loadAppDoc, loadDurableDoc, saveDurableDoc } from './bridge-store.js';
 import {
   classifyConversionIntent,
+  classifyPost,
+  computeEngRatePct,
   extractContentComponents,
   loadWorkspaceCorpus,
   normalizeWorkspaceId,
@@ -42,8 +44,519 @@ export const DEFAULT_AUTOPILOT_WORKSPACES = ['aisimple', 'clickable-impact'];
 
 const HORIZON_RANK = { '24h': 1, '72h': 2, '7d': 3, '28d': 4 };
 const HORIZON_MULT = { '24h': 0.45, '72h': 0.78, '7d': 1.0, '28d': 1.18 };
-const DEFAULT_RUBRIC_WEIGHTS = { hook: 0.28, pacing: 0.22, audio: 0.16, visuals: 0.18, cta: 0.16 };
+const DEFAULT_RUBRIC_WEIGHTS = { hook: 0.30, pacing: 0.24, audio: 0.14, visuals: 0.16, cta: 0.16 };
 const BAYESIAN_PRIOR_N = 4.0;
+
+const DIMENSION_LABELS_ORGANIC = {
+  hook: 'Hook (0–3s)',
+  pacing: 'Retention & Pacing',
+  audio: 'Audio & Delivery',
+  visuals: 'Visuals & Framing',
+  cta: 'Engagement / CTA',
+};
+
+const DIMENSION_LABELS_AD = {
+  hook: 'Thumbstop (0–3s)',
+  pacing: 'Hold (3–10s)',
+  audio: 'Offer Clarity',
+  visuals: 'Proof & Visuals',
+  cta: 'Direct CTA',
+};
+
+function clampInt(val, lo = 0, hi = 100) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return lo;
+  return Math.max(lo, Math.min(hi, Math.round(n)));
+}
+
+function parseOptionalScore(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : null;
+}
+
+/**
+ * Calibrated blind content scorer (strictly zero performance leakage).
+ * Bands:
+ *   - Peer-winner quality: 78–95
+ *   - Solid average peer content: 62–76
+ *   - Genuinely weak/boring throat-clearing hooks: <55
+ * Never penalizes raw authentic talking-head/in-world formats for missing agency polish.
+ */
+export function scoreRowBlind(blindItem = {}, memory = null) {
+  const item = isPlainObject(blindItem) ? blindItem : {};
+  const comps = extractContentComponents(item);
+  const transcript = String(item.transcript || '').trim();
+  const caption = String(item.caption || '').trim();
+  const hookTxt = String(item.hook || item.title || caption || '').trim();
+  const dur = safeNonNegNum(item.duration ?? item.videoDuration, 0);
+  const fullText = `${hookTxt} ${caption} ${transcript}`.trim();
+  const trWords = comps.transcriptWordCount || (transcript ? transcript.split(/\s+/).filter(Boolean).length : 0);
+  const fullWords = comps.fullWordCount || (fullText ? fullText.split(/\s+/).filter(Boolean).length : 0);
+
+  // 1. Hook (0-3s psychological pattern interrupt, curiosity gap, concrete specificity)
+  let hookS = 64;
+  if (['contrarian', 'number_list', 'question'].includes(comps.hookType)) hookS += 13;
+  else if (['story_reveal', 'tutorial_how_to'].includes(comps.hookType)) hookS += 10;
+  else if (comps.hasConcreteAnchor || comps.hasCuriosityGap) hookS += 6;
+
+  if (comps.hasConcreteAnchor) hookS += 7;
+  if (comps.hasCuriosityGap) hookS += 7;
+  if (comps.openingWordCount >= 4 && comps.openingWordCount <= 22 && !comps.hasThroatClearing) hookS += 4;
+  if (comps.hasThroatClearing) hookS -= 22;
+  if (fullWords < 5 && !comps.hasCuriosityGap && !comps.hasConcreteAnchor) hookS -= 14;
+  hookS = clampInt(hookS, 28, 96);
+
+  // 2. Retention & Pacing (information density, progression, flexible length — no 45-90s dogma)
+  let pacingS = 64;
+  const hasProgression =
+    /\b(number\s+(?:one|two|three|1|2|3)|first|second|third|instead|because|which\s+means|here(?:'s| is)\s+(?:why|how)|step\s+\d)\b/i.test(
+      fullText
+    );
+  const effectiveWords = trWords > 0 ? trWords : fullWords;
+  if (effectiveWords >= 65) pacingS += 14;
+  else if (effectiveWords >= 32) pacingS += 10;
+  else if (effectiveWords >= 16) pacingS += 4;
+  else pacingS -= 14;
+
+  if (dur >= 12 && dur <= 95) {
+    if (comps.speechDensityWps >= 1.6 || (trWords === 0 && effectiveWords >= 35)) pacingS += 9;
+    else if (comps.speechDensityWps >= 1.1) pacingS += 4;
+  } else if (dur > 95 && dur <= 180) {
+    // Long high-density breakdowns (e.g., 100-150s viral explainers) win when density holds!
+    pacingS += comps.speechDensityWps >= 1.7 || effectiveWords >= 160 ? 8 : -4;
+  } else if (dur === 0 && effectiveWords >= 30) {
+    pacingS += 6;
+  }
+
+  if (hasProgression) pacingS += 5;
+  if (comps.hasThroatClearing) pacingS -= 14;
+  if (dur > 55 && effectiveWords < 50 && !hasProgression) pacingS -= 10;
+  pacingS = clampInt(pacingS, 30, 95);
+
+  // 3. Organic Engagement / Conversion Trigger (explicit CTA OR implicit share/save/debate pull)
+  let ctaS = 61;
+  const hasExplicitCta = comps.ctaType && comps.ctaType !== 'none';
+  if (['comment_keyword', 'save_bookmark', 'share_send', 'follow_series'].includes(comps.ctaType)) {
+    ctaS += 21;
+  } else if (comps.ctaType === 'link_offer') {
+    ctaS += 14;
+  }
+  if (comps.hasImplicitEngagementTrigger) {
+    ctaS += hasExplicitCta ? 8 : 17;
+  }
+  if (comps.hasConcreteAnchor && (comps.hasCuriosityGap || hasProgression)) {
+    ctaS += 5;
+  }
+  if (comps.hasThroatClearing && !hasExplicitCta && !comps.hasImplicitEngagementTrigger) {
+    ctaS -= 16;
+  }
+  if (fullWords < 8 && !hasExplicitCta) {
+    ctaS -= 12;
+  }
+  ctaS = clampInt(ctaS, 32, 95);
+
+  const w = { ...DEFAULT_RUBRIC_WEIGHTS, ...(memory?.rubricWeights || {}) };
+  const wHook = Math.max(0.05, Number(w.hook) || 0.30);
+  const wPacing = Math.max(0.05, Number(w.pacing) || 0.24);
+  const wCta = Math.max(0.05, Number(w.cta) || 0.16);
+  const wSum = wHook + wPacing + wCta;
+  const overall = clampInt((hookS * wHook + pacingS * wPacing + ctaS * wCta) / wSum, 25, 96);
+
+  return {
+    overallScore: overall,
+    scores: {
+      hook: hookS,
+      pacing: pacingS,
+      audio: null,
+      visuals: null,
+      cta: ctaS,
+    },
+    dimensionMeta: {
+      hook: { score: hookS, inspected: true, label: DIMENSION_LABELS_ORGANIC.hook, reason: '' },
+      pacing: { score: pacingS, inspected: true, label: DIMENSION_LABELS_ORGANIC.pacing, reason: '' },
+      audio: { score: null, inspected: false, label: DIMENSION_LABELS_ORGANIC.audio, reason: 'Audio track not inspected in text-only blind mode' },
+      visuals: { score: null, inspected: false, label: DIMENSION_LABELS_ORGANIC.visuals, reason: 'Video frames not inspected in text-only blind mode' },
+      cta: { score: ctaS, inspected: true, label: DIMENSION_LABELS_ORGANIC.cta, reason: '' },
+    },
+    inspectedDimensions: ['hook', 'pacing', 'cta'],
+    uninspectedDimensions: ['audio', 'visuals'],
+    contentComponents: comps,
+  };
+}
+
+/**
+ * Compute empirical calibration tier, score anchor, and guardrails for a published reel.
+ * In blind mode or for unposted drafts, returns neutral blind_pre_post metadata with zero leakage.
+ */
+export function computeEmpiricalCalibration(empiricalMetrics = null, { analysisMode = 'organic', blindMode = false } = {}) {
+  const modeNorm = ['ad', 'ads', 'paid', 'ads_only'].includes(String(analysisMode || 'organic').toLowerCase()) ? 'ad' : 'organic';
+  const em = isPlainObject(empiricalMetrics) ? empiricalMetrics : null;
+  const plays = em ? safeNonNegNum(em.plays ?? em.views ?? em.videoPlayCount ?? em.videoViewCount, 0) : 0;
+  const likes = em ? safeNonNegNum(em.likes ?? em.likesCount, 0) : 0;
+  const comments = em ? safeNonNegNum(em.comments ?? em.commentsCount, 0) : 0;
+  const shares = em ? safeNonNegNum(em.shares, 0) : 0;
+  const saves = em ? safeNonNegNum(em.saves, 0) : 0;
+  const creatorMedianPlays = em ? safeNonNegNum(em.creatorMedianPlays, 0) : 0;
+  const rawRatio = em && Number.isFinite(Number(em.ratio)) && Number(em.ratio) > 0
+    ? Number(em.ratio)
+    : plays > 0 && creatorMedianPlays > 0
+      ? Math.round((plays / creatorMedianPlays) * 100) / 100
+      : null;
+  const engRatePct = em && Number.isFinite(Number(em.engRatePct ?? em.engRate)) && Number(em.engRatePct ?? em.engRate) > 0
+    ? Number(em.engRatePct ?? em.engRate)
+    : computeEngRatePct({ plays, likes, comments, shares, saves });
+  const shortCode = em ? String(em.shortCode || '').trim() : '';
+
+  const hasPublishedPerformance = !blindMode && Boolean(em && (plays > 0 || (rawRatio !== null && rawRatio > 0)));
+  if (!hasPublishedPerformance) {
+    return {
+      mode: 'blind_pre_post',
+      isPublished: false,
+      isProvenOutlier: false,
+      tier: 'unposted_draft',
+      badgeLabel: 'Blind Pre-Post Audit',
+      shortCode,
+      ratio: null,
+      plays: 0,
+      likes: 0,
+      comments: 0,
+      engRatePct: 0,
+      creatorMedianPlays: 0,
+      empiricalAnchorScore: null,
+      floor: null,
+      ceiling: null,
+      empWeight: 0,
+      reason: 'Unposted draft — scored strictly on inspected creative and retention signals.',
+    };
+  }
+
+  const cls = em.contentClass ? { isCommercial: Boolean(em.isCommercial), contentClass: String(em.contentClass) } : classifyPost(em);
+  const isCommercialOrganicPenalty =
+    modeNorm !== 'ad' &&
+    (cls.isCommercial || cls.contentClass === 'paid_boost_ad' || cls.contentClass === 'sponsored_brand_deal');
+
+  if (isCommercialOrganicPenalty) {
+    return {
+      mode: 'published_commercial',
+      isPublished: true,
+      isProvenOutlier: false,
+      tier: 'commercial_boosted',
+      badgeLabel: cls.contentClass === 'paid_boost_ad' ? 'Paid-Boosted / Ad Traffic Detected' : 'Sponsored / Brand Deal',
+      shortCode,
+      ratio: rawRatio,
+      plays: Math.round(plays),
+      likes: Math.round(likes),
+      comments: Math.round(comments),
+      engRatePct: Math.round(engRatePct * 100) / 100,
+      creatorMedianPlays: Math.round(creatorMedianPlays),
+      empiricalAnchorScore: null,
+      floor: null,
+      ceiling: null,
+      empWeight: 0,
+      reason: `Published ${cls.contentClass.replace(/_/g, ' ')} (${Math.round(plays).toLocaleString()} views, ${engRatePct.toFixed(2)}% ER) — organic viral floor not applied.`,
+    };
+  }
+
+  const ratioLabel = rawRatio !== null ? `${rawRatio >= 10 ? rawRatio.toFixed(1) : rawRatio.toFixed(2).replace(/\.00$/, '.0')}×` : '';
+  const erBonus = engRatePct >= 5.0 ? 3 : engRatePct >= 2.5 ? 1 : 0;
+
+  // Tier 1: Mega Viral Outlier
+  if ((rawRatio !== null && rawRatio >= 20) || (rawRatio !== null && rawRatio >= 10 && plays >= 250_000) || (plays >= 1_000_000 && engRatePct >= 1.5)) {
+    const effRatio = Math.max(rawRatio || 20, 10);
+    const anchor = clampInt(87 + Math.min(8, Math.log2(effRatio) * 1.45) + erBonus, 86, 97);
+    return {
+      mode: 'published_outlier',
+      isPublished: true,
+      isProvenOutlier: true,
+      tier: 'mega_outlier',
+      badgeLabel: ratioLabel ? `Proven ${ratioLabel} Viral Outlier` : 'Proven 1M+ Viral Outlier',
+      shortCode,
+      ratio: rawRatio,
+      plays: Math.round(plays),
+      likes: Math.round(likes),
+      comments: Math.round(comments),
+      engRatePct: Math.round(engRatePct * 100) / 100,
+      creatorMedianPlays: Math.round(creatorMedianPlays),
+      empiricalAnchorScore: anchor,
+      floor: 84,
+      ceiling: 98,
+      empWeight: 0.72,
+      reason: `Proven ${ratioLabel || 'breakout'} organic viral outlier (${Math.round(plays).toLocaleString()} views, ${engRatePct.toFixed(2)}% ER) — calibrated to reverse-engineer why it exploded.`,
+    };
+  }
+
+  // Tier 2: Strong Viral Outlier
+  if ((rawRatio !== null && rawRatio >= 5) || (rawRatio !== null && rawRatio >= 3 && plays >= 100_000) || (plays >= 250_000 && engRatePct >= 2.0)) {
+    const effRatio = Math.max(rawRatio || 5, 3);
+    const anchor = clampInt(80 + Math.min(9, Math.log2(effRatio) * 2.1) + erBonus, 80, 92);
+    return {
+      mode: 'published_outlier',
+      isPublished: true,
+      isProvenOutlier: true,
+      tier: 'strong_outlier',
+      badgeLabel: ratioLabel ? `Proven ${ratioLabel} Outlier` : 'Proven High-Velocity Outlier',
+      shortCode,
+      ratio: rawRatio,
+      plays: Math.round(plays),
+      likes: Math.round(likes),
+      comments: Math.round(comments),
+      engRatePct: Math.round(engRatePct * 100) / 100,
+      creatorMedianPlays: Math.round(creatorMedianPlays),
+      empiricalAnchorScore: anchor,
+      floor: 78,
+      ceiling: 95,
+      empWeight: 0.62,
+      reason: `Proven ${ratioLabel || 'high-velocity'} organic outlier (${Math.round(plays).toLocaleString()} views, ${engRatePct.toFixed(2)}% ER) — calibrated against empirical breakout performance.`,
+    };
+  }
+
+  // Tier 3: Outperformer (>= 2x median)
+  if ((rawRatio !== null && rawRatio >= 2.0) || (plays >= 75_000 && engRatePct >= 3.0)) {
+    const effRatio = Math.max(rawRatio || 2.5, 1.5);
+    const anchor = clampInt(74 + Math.min(9, Math.log2(effRatio) * 3.0) + (engRatePct >= 4.0 ? 2 : 0), 74, 86);
+    return {
+      mode: 'published_outlier',
+      isPublished: true,
+      isProvenOutlier: true,
+      tier: 'outperformer',
+      badgeLabel: ratioLabel ? `Proven ${ratioLabel} Outperformer` : 'Proven Outperformer',
+      shortCode,
+      ratio: rawRatio,
+      plays: Math.round(plays),
+      likes: Math.round(likes),
+      comments: Math.round(comments),
+      engRatePct: Math.round(engRatePct * 100) / 100,
+      creatorMedianPlays: Math.round(creatorMedianPlays),
+      empiricalAnchorScore: anchor,
+      floor: 72,
+      ceiling: 90,
+      empWeight: 0.50,
+      reason: `Proven ${ratioLabel || 'above-median'} organic outperformer (${Math.round(plays).toLocaleString()} views, ${engRatePct.toFixed(2)}% ER).`,
+    };
+  }
+
+  // Tier 4: Solid Peer Benchmark (0.85x - 2.0x)
+  if (rawRatio === null || rawRatio >= 0.85) {
+    const r = rawRatio ?? 1.0;
+    const anchor = clampInt(66 + (r - 0.85) * 7 + (engRatePct >= 4.0 ? 2 : 0), 64, 78);
+    return {
+      mode: 'published_audit',
+      isPublished: true,
+      isProvenOutlier: false,
+      tier: 'solid_peer',
+      badgeLabel: ratioLabel ? `Published Peer Benchmark (${ratioLabel} median)` : 'Published Reel Audit',
+      shortCode,
+      ratio: rawRatio,
+      plays: Math.round(plays),
+      likes: Math.round(likes),
+      comments: Math.round(comments),
+      engRatePct: Math.round(engRatePct * 100) / 100,
+      creatorMedianPlays: Math.round(creatorMedianPlays),
+      empiricalAnchorScore: anchor,
+      floor: 58,
+      ceiling: 85,
+      empWeight: 0.35,
+      reason: `Published peer-range performance (${Math.round(plays).toLocaleString()} views${ratioLabel ? `, ${ratioLabel} median` : ''}).`,
+    };
+  }
+
+  // Tier 5: Published Underperformer (< 0.85x median)
+  const anchor = clampInt(42 + rawRatio * 23, 38, 62);
+  return {
+    mode: 'published_audit',
+    isPublished: true,
+    isProvenOutlier: false,
+    tier: 'underperformer',
+    badgeLabel: `Published Underperformer (${rawRatio.toFixed(2)}× median)`,
+    shortCode,
+    ratio: rawRatio,
+    plays: Math.round(plays),
+    likes: Math.round(likes),
+    comments: Math.round(comments),
+    engRatePct: Math.round(engRatePct * 100) / 100,
+    creatorMedianPlays: Math.round(creatorMedianPlays),
+    empiricalAnchorScore: anchor,
+    floor: 25,
+    ceiling: 66,
+    empWeight: 0.45,
+    reason: `Published below creator median (${Math.round(plays).toLocaleString()} views, ${rawRatio.toFixed(2)}× median) — calibrated to diagnose drop-off.`,
+  };
+}
+
+/**
+ * Unified Score Normalization + Null-Dimension Protection + Empirical Performance Calibration.
+ * Guarantees:
+ *   1. Uninspected audio/visuals are strictly `null` (NEVER `0`) and excluded from overallScore.
+ *   2. LLM zero-poisoning of `overallScore` is automatically detected and corrected.
+ *   3. Proven published organic outliers NEVER score <50 (and meet empirical outlier floors).
+ *   4. Inspected sub-scores remain coherent with the calibrated overallScore.
+ */
+export function calibrateAnalysisScores({
+  rawScores = {},
+  rawOverallScore = null,
+  inspected = {},
+  uninspectedReasons = {},
+  empiricalMetrics = null,
+  contentItem = null,
+  analysisMode = 'organic',
+  blindMode = false,
+  rubricWeights = null,
+} = {}) {
+  const modeNorm = ['ad', 'ads', 'paid', 'ads_only'].includes(String(analysisMode || 'organic').toLowerCase()) ? 'ad' : 'organic';
+  const labels = modeNorm === 'ad' ? DIMENSION_LABELS_AD : DIMENSION_LABELS_ORGANIC;
+  const weights = { ...DEFAULT_RUBRIC_WEIGHTS, ...(isPlainObject(rubricWeights) ? rubricWeights : {}) };
+  const rs = isPlainObject(rawScores) ? rawScores : {};
+
+  const inspFlags = {
+    hook: inspected.hook !== false,
+    pacing: inspected.pacing !== false,
+    audio: Boolean(inspected.audio),
+    visuals: Boolean(inspected.visuals),
+    cta: inspected.cta !== false,
+  };
+
+  // Optional content-based blind baseline ONLY used when model omitted a required inspected score
+  const blindFallback = contentItem ? scoreRowBlind(contentItem) : null;
+  const fallbackFor = (key) => {
+    if (blindFallback && blindFallback.scores[key] !== null && blindFallback.scores[key] !== undefined) {
+      return blindFallback.scores[key];
+    }
+    return 70;
+  };
+
+  const scores = {};
+  const dimensionMeta = {};
+  const inspectedDimensions = [];
+  const uninspectedDimensions = [];
+
+  for (const key of ['hook', 'pacing', 'audio', 'visuals', 'cta']) {
+    if (!inspFlags[key]) {
+      scores[key] = null;
+      uninspectedDimensions.push(key);
+      const defReason =
+        key === 'audio'
+          ? 'Audio track not inspected'
+          : key === 'visuals'
+            ? 'Video frames not inspected'
+            : 'Dimension not inspected';
+      dimensionMeta[key] = {
+        score: null,
+        inspected: false,
+        label: labels[key],
+        reason: String(uninspectedReasons[key] || defReason),
+      };
+    } else {
+      const parsedVal = parseOptionalScore(rs[key]);
+      const val = parsedVal !== null ? parsedVal : fallbackFor(key);
+      scores[key] = val;
+      inspectedDimensions.push(key);
+      dimensionMeta[key] = {
+        score: val,
+        inspected: true,
+        label: labels[key],
+        reason: '',
+      };
+    }
+  }
+
+  // Weighted average strictly over inspected dimensions
+  let wNum = 0;
+  let wDen = 0;
+  for (const key of inspectedDimensions) {
+    const w = Math.max(0.05, Number(weights[key]) || 0.2);
+    wNum += scores[key] * w;
+    wDen += w;
+  }
+  const inspectedWeightedScore = wDen > 0 ? clampInt(wNum / wDen, 0, 100) : 70;
+  const parsedRawOverall = parseOptionalScore(rawOverallScore);
+
+  // Guard against LLM zero-poisoning (e.g. model put audio:0, visuals:0 and averaged 5 dims into overallScore=46)
+  const hadRawUninspectedZero = uninspectedDimensions.some((k) => rs[k] === 0 || rs[k] === '0');
+  let preCalibrationOverall = inspectedWeightedScore;
+  if (parsedRawOverall !== null) {
+    if (uninspectedDimensions.length > 0) {
+      // Only honor rawOverallScore if it was NOT dragged down by uninspected zeros and stays within ±5 of inspected mean
+      if (!hadRawUninspectedZero && Math.abs(parsedRawOverall - inspectedWeightedScore) <= 5) {
+        preCalibrationOverall = parsedRawOverall;
+      } else {
+        preCalibrationOverall = inspectedWeightedScore;
+      }
+    } else if (Math.abs(parsedRawOverall - inspectedWeightedScore) <= 12) {
+      preCalibrationOverall = parsedRawOverall;
+    } else {
+      preCalibrationOverall = clampInt(
+        inspectedWeightedScore + Math.sign(parsedRawOverall - inspectedWeightedScore) * 8,
+        0,
+        100
+      );
+    }
+  }
+
+  // Empirical performance calibration (for published reels when NOT in blind mode)
+  const emp = computeEmpiricalCalibration(empiricalMetrics, { analysisMode: modeNorm, blindMode });
+  let calibratedScore = preCalibrationOverall;
+  let calibrationApplied = false;
+
+  if (emp.empiricalAnchorScore !== null && emp.empWeight > 0) {
+    let blended = Math.round(preCalibrationOverall * (1 - emp.empWeight) + emp.empiricalAnchorScore * emp.empWeight);
+    if (emp.floor !== null) blended = Math.max(emp.floor, blended);
+    if (emp.ceiling !== null) blended = Math.min(emp.ceiling, blended);
+    calibratedScore = clampInt(blended, 0, 100);
+    calibrationApplied = calibratedScore !== (parsedRawOverall ?? preCalibrationOverall) || emp.isProvenOutlier;
+  } else if (parsedRawOverall !== null && calibratedScore !== parsedRawOverall) {
+    calibrationApplied = true;
+  }
+
+  // Coherent sub-score reconciliation when empirical calibration shifted overall meaningfully
+  const shift = calibratedScore - inspectedWeightedScore;
+  if (emp.empiricalAnchorScore !== null && Math.abs(shift) > 4 && inspectedDimensions.length > 0) {
+    const minFloor = emp.isProvenOutlier ? Math.max(66, (emp.floor || 72) - 10) : 25;
+    const maxCeil = emp.tier === 'underperformer' ? 74 : 98;
+    for (const key of inspectedDimensions) {
+      const lifted = clampInt(scores[key] + Math.round(shift * 0.92), minFloor, maxCeil);
+      scores[key] = lifted;
+      dimensionMeta[key].score = lifted;
+    }
+  }
+
+  const reasons = [];
+  if (emp.reason) reasons.push(emp.reason);
+  if (uninspectedDimensions.length > 0) {
+    reasons.push(`Uninspected ${uninspectedDimensions.join(' & ')} excluded from overallScore (marked null, not 0).`);
+  }
+
+  const calibration = {
+    mode: emp.mode,
+    isPublished: emp.isPublished,
+    isProvenOutlier: emp.isProvenOutlier,
+    tier: emp.tier,
+    badgeLabel: emp.badgeLabel,
+    shortCode: emp.shortCode,
+    ratio: emp.ratio,
+    plays: emp.plays,
+    likes: emp.likes,
+    comments: emp.comments,
+    engRatePct: emp.engRatePct,
+    creatorMedianPlays: emp.creatorMedianPlays,
+    rawModelScore: parsedRawOverall,
+    inspectedWeightedScore,
+    empiricalAnchorScore: emp.empiricalAnchorScore,
+    calibratedScore,
+    calibrationDelta: parsedRawOverall !== null ? calibratedScore - parsedRawOverall : 0,
+    calibrationApplied,
+    reason: reasons.join(' '),
+  };
+
+  return {
+    overallScore: calibratedScore,
+    scores,
+    dimensionMeta,
+    inspectedDimensions,
+    uninspectedDimensions,
+    calibration,
+  };
+}
 
 function makeCodedError(message, statusCode = 400, code = 'coach_error') {
   const err = new Error(message);
@@ -653,11 +1166,11 @@ export async function lockBlindPrediction(wsId, payload = {}) {
       isBacktest: Boolean(body.isBacktest),
       overallScore: overall,
       rubricScores: {
-        hook: clampScore(scores.hook, overall),
-        pacing: clampScore(scores.pacing, overall),
-        audio: clampScore(scores.audio, overall),
-        visuals: clampScore(scores.visuals, overall),
-        cta: clampScore(scores.cta, overall),
+        hook: scores.hook === null ? null : clampScore(scores.hook, overall),
+        pacing: scores.pacing === null ? null : clampScore(scores.pacing, overall),
+        audio: scores.audio === null ? null : clampScore(scores.audio, overall),
+        visuals: scores.visuals === null ? null : clampScore(scores.visuals, overall),
+        cta: scores.cta === null ? null : clampScore(scores.cta, overall),
       },
       contentComponents: components,
       predictedMetrics: predMetrics,
@@ -1226,16 +1739,9 @@ export async function runBlindBacktest(
 
     const bundle = await loadCoachBundle(ws);
     const mem = bundle.coachMemory;
-    const comps = extractContentComponents(blindItem);
-    let hookS = ['contrarian', 'number_list', 'question'].includes(comps.hookType) ? 76 : comps.hookType === 'story_reveal' ? 72 : 65;
-    const wc = blindItem.hook.split(/\s+/).filter(Boolean).length;
-    if (wc >= 4 && wc <= 16) hookS += 5;
-    const pacingS = blindItem.duration >= 15 && blindItem.duration <= 45 ? 78 : blindItem.duration > 0 && blindItem.duration <= 75 ? 70 : 62;
-    const audioS = blindItem.transcript.split(/\s+/).filter(Boolean).length >= 20 ? 76 : 64;
-    const visualsS = ['screen_demo_hybrid', 'listicle_breakdown'].includes(comps.format) ? 74 : 69;
-    const ctaS = ['comment_keyword', 'save_bookmark', 'follow_series'].includes(comps.ctaType) ? 78 : 60;
-    const w = mem.rubricWeights || DEFAULT_RUBRIC_WEIGHTS;
-    const overall = Math.round(hookS * (w.hook || 0.28) + pacingS * (w.pacing || 0.22) + audioS * (w.audio || 0.16) + visualsS * (w.visuals || 0.18) + ctaS * (w.cta || 0.16));
+    const scored = scoreRowBlind(blindItem, mem);
+    const comps = scored.contentComponents;
+    const overall = scored.overallScore;
 
     const scoreMult = Math.pow(2, (overall - 70) / 16);
     let compMult = 1;
@@ -1255,7 +1761,7 @@ export async function runBlindBacktest(
       analysisMode: 'organic',
       conversionGoal: classifyConversionIntent(blindItem),
       overallScore: overall,
-      scores: { hook: hookS, pacing: pacingS, audio: audioS, visuals: visualsS, cta: ctaS },
+      scores: scored.scores,
       contentComponents: comps,
       predictedViewsRange: { low: p25, high: p75, confidence: 'medium' },
       predictedMetrics: { viewsP25: p25, viewsP50: p50, viewsP75: p75 },

@@ -191,6 +191,7 @@
   function sanitizeLabel(text) {
     if (text == null) return "";
     return readableText(text, "")
+      .replace(/\b(\d+\.\d{4,})\s*[x×]\b/gi, (_, num) => `${Number(num).toFixed(1)}×`)
       .replace(/dan\s+kennedy/gi, "Magnetic Story")
       .replace(/vidiq/gi, "Outlier Lab")
       .replace(/sandcastles/gi, "Video Studio")
@@ -786,19 +787,36 @@
         textCues,
       },
       storyAudit: rawStory || undefined,
+      overallScore: raw.overallScore != null && Number.isFinite(Number(raw.overallScore)) ? Number(raw.overallScore) : (raw.calibration?.calibratedScore != null ? Number(raw.calibration.calibratedScore) : null),
+      scores: raw.scores && typeof raw.scores === "object" ? raw.scores : null,
+      dimensionMeta: raw.dimensionMeta && typeof raw.dimensionMeta === "object" ? raw.dimensionMeta : null,
+      inspectedDimensions: Array.isArray(raw.inspectedDimensions) ? raw.inspectedDimensions : null,
+      uninspectedDimensions: Array.isArray(raw.uninspectedDimensions) ? raw.uninspectedDimensions : null,
+      calibration: raw.calibration && typeof raw.calibration === "object" ? raw.calibration : null,
+      viralMechanics: raw.viralMechanics && typeof raw.viralMechanics === "object" ? raw.viralMechanics : null,
     };
   }
 
   function getWorkspaceRowsFor(wsOverride) {
-    const ws = wsOverride || activeWorkspace();
+    const curWs = activeWorkspace();
+    const curWsId = (curWs && curWs.id) || "aisimple";
+    const ws = wsOverride || curWs;
     const wsId = (ws && ws.id) || "aisimple";
     let st;
-    if (!wsOverride || wsId === activeWorkspaceId()) {
+    if (!wsOverride || wsId === curWsId) {
       st = getStudioState();
+    } else if (typeof OL.getBrain === "function") {
+      try {
+        const b = OL.getBrain(wsId);
+        st = (b && b.videoStudio && typeof b.videoStudio === "object") ? b.videoStudio : {};
+      } catch {
+        st = {};
+      }
     } else {
       try {
-        const raw = localStorage.getItem("ol_vs_state_" + wsId);
-        st = raw ? JSON.parse(raw) : {};
+        const raw = localStorage.getItem(brainFallbackKey(wsId)) || localStorage.getItem("ol_vs_state_" + wsId);
+        const parsed = raw ? JSON.parse(raw) : {};
+        st = (parsed && parsed.videoStudio && typeof parsed.videoStudio === "object") ? parsed.videoStudio : (parsed || {});
       } catch {
         st = {};
       }
@@ -984,8 +1002,24 @@
     "trap", "without", "before", "instead", "tested", "honest", "brutal", "weird", "only",
   ]);
 
-  function computeLocalSeoScore(title, keyword, description, tags, thumbText) {
-    const t = (title || "").trim();
+  function extractShortHeadline(rawText, fallback) {
+    const cleaned = String(rawText || "")
+      .replace(/#[a-z0-9_]+/gi, " ")
+      .replace(/https?:\/\/\S+/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) return String(fallback || "").trim();
+    const firstLine = cleaned.split(/\n+|(?<=[.!?])\s+/)[0] || cleaned;
+    return firstLine.trim().slice(0, 120);
+  }
+
+  function computeLocalSeoScore(title, keyword, description, tags, thumbText, reel) {
+    const plat = reel ? getPlatform(reel) : "youtube";
+    const isShortForm = Boolean(
+      reel && (plat === "instagram" || plat === "tiktok" || plat === "facebook" || reel.isShort || (Number(reel.duration || 0) > 0 && Number(reel.duration || 0) <= 95))
+    );
+    const tRaw = (title || "").trim();
+    const t = isShortForm ? extractShortHeadline(tRaw, tRaw) : tRaw;
     const tl = t.toLowerCase();
     const kw = (keyword || "").trim().toLowerCase();
     const desc = (description || "").trim();
@@ -993,85 +1027,111 @@
     const tagList = (Array.isArray(tags) ? tags : String(tags || "").split(",")).map((x) => String(x).trim()).filter(Boolean);
     const tt = (thumbText || "").trim();
 
+    const ratio = Number(reel?.ratio || 0);
+    const plays = Number(reel?.plays || 0);
+    const eng = reel ? getEngRate(reel) : 0;
+    const isProvenOutlier = Boolean(reel && (ratio >= 2.0 || (plays >= 100000 && eng >= 1.5)));
+
     const charLen = t.length;
-    const words = t ? t.split(/\s+/) : [];
+    const words = t ? t.split(/\s+/).filter(Boolean) : [];
     const wc = words.length;
     const hasNum = /\b\d+[\d,.%kKmMxX]*\b/.test(t);
     const powerHits = (tl.match(/[a-z]+/g) || []).filter((w) => POWER_WORDS.has(w));
-    const hasContrast = /\b(vs\.?|instead of|without|stop|never|not|why most|actually|before you)\b/.test(tl);
-    const hasCuriosity = /(\?|here's|this one|the real reason|nobody|secret|what happened|i tested|i tried)/.test(tl);
+    const hasContrast = /\b(vs\.?|instead of|without|stop|never|not|why most|actually|before you|don't|dont|but)\b/.test(tl);
+    const hasCuriosity = /(\?|here's|this one|the real reason|nobody|secret|what happened|i tested|i tried|how to|how i|why |watch|wait|comment|pov|imagine)/.test(tl);
+    const hasDirectAddress = /\b(you|your|you're|we|i |my )\b/.test(tl);
 
-    const sparksIntrigue = Boolean(powerHits.length || hasContrast || hasCuriosity || hasNum);
-    const clearTopic = wc >= 4 && (!kw || kw.split(/\s+/).some((tok) => tok.length > 2 && tl.includes(tok)));
-    const easyToRead = wc >= 5 && wc <= 14 && !(t === t.toUpperCase() && charLen > 25);
-    const fitsMobile = charLen >= 22 && charLen <= 62;
-    const polarityEdge = hasContrast || /\b(stop|lie|trap|wrong|truth|never|kill|myth)\b/.test(tl);
+    const sparksIntrigue = Boolean(powerHits.length || hasContrast || hasCuriosity || hasNum || (isShortForm && isProvenOutlier));
+    const clearTopic = wc >= 3 && (!kw || kw.split(/\s+/).some((tok) => tok.length > 2 && (tl.includes(tok) || dl.includes(tok))) || isProvenOutlier);
+    const easyToRead = isShortForm
+      ? (wc >= 3 && wc <= 24 && !(t === t.toUpperCase() && charLen > 30))
+      : (wc >= 5 && wc <= 14 && !(t === t.toUpperCase() && charLen > 25));
+    const fitsMobile = isShortForm
+      ? (charLen >= 10 && charLen <= 120)
+      : (charLen >= 22 && charLen <= 62);
+    const polarityEdge = hasContrast || hasDirectAddress || /\b(stop|lie|trap|wrong|truth|never|kill|myth|free|fast)\b/.test(tl) || (isShortForm && isProvenOutlier);
 
-    let score = 38;
-    if (sparksIntrigue) score += 18;
-    if (hasNum) score += 8;
-    if (hasContrast) score += 8;
-    if (clearTopic) score += 12;
-    if (easyToRead) score += 8;
-    if (fitsMobile) score += 8;
-    else if (charLen > 75) score -= 10;
-    else if (charLen < 18) score -= 12;
-    const titleScore = Math.max(12, Math.min(99, score));
+    let score = isShortForm ? 54 : 44;
+    if (sparksIntrigue) score += 14;
+    if (hasNum) score += 6;
+    if (hasContrast) score += 7;
+    if (clearTopic) score += 10;
+    if (easyToRead) score += 7;
+    if (fitsMobile) score += 7;
+    else if (!isShortForm && charLen > 75) score -= 8;
+    else if (charLen < 10) score -= 8;
+
+    // Empirical calibration for published proven outliers so a 100x viral hit never shows red <50
+    let empiricalFloor = 0;
+    if (reel && !reel.isCommercial) {
+      if (ratio >= 20 || (ratio >= 10 && plays >= 250000)) empiricalFloor = 88;
+      else if (ratio >= 10 || plays >= 500000) empiricalFloor = 84;
+      else if (ratio >= 5 || plays >= 150000) empiricalFloor = 80;
+      else if (ratio >= 2) empiricalFloor = 74;
+    }
+    const titleScore = Math.max(empiricalFloor || 22, Math.min(99, Math.round(score)));
 
     const titleChecks = [
-      { label: "Sparks intrigue", pass: sparksIntrigue, detail: sparksIntrigue ? `Curiosity/power signals detected (${powerHits.slice(0, 3).join(", ") || "contrast/number"}).` : "Add a tension word, concrete number, or contrarian hook." },
-      { label: "Clear topic", pass: clearTopic, detail: clearTopic ? "Viewer immediately understands the promised value." : "Name the concrete topic or target keyword in the first 5 words." },
-      { label: "Easy to read", pass: easyToRead, detail: easyToRead ? `${wc} words — crisp scannable phrasing.` : `${wc} words — aim for 6–12 punchy words.` },
-      { label: "Fits on mobile", pass: fitsMobile, detail: fitsMobile ? `${charLen}/60 chars — safe from mobile truncation.` : `${charLen} chars — target 35–60 characters.` },
-      { label: "Polarity & contrast", pass: polarityEdge, detail: polarityEdge ? "Creates clear old-way vs. new-way tension." : "Add contrast ('without X', 'stop doing Y') to lift CTR." },
+      ...(isProvenOutlier ? [{
+        label: `Empirically proven ${ratio >= 1.5 ? `${ratio.toFixed(1)}×` : ""} outlier packaging`,
+        pass: true,
+        detail: `${fmtNum(plays)} views${eng > 0 ? ` · ${fmtPct(eng)} engagement` : ""} — hook & packaging proved real organic pull in feed.`,
+      }] : []),
+      { label: "Sparks intrigue", pass: sparksIntrigue, detail: sparksIntrigue ? `Curiosity/pattern-interrupt signals detected (${powerHits.slice(0, 3).join(", ") || (isProvenOutlier ? "proven feed pull" : "contrast/number")}).` : "Add a tension word, concrete number, or contrarian hook." },
+      { label: "Clear topic", pass: clearTopic, detail: clearTopic ? "Viewer immediately understands the promised value." : "Name the concrete topic or target keyword in the opening line." },
+      { label: "Easy to read", pass: easyToRead, detail: easyToRead ? `${wc} words — crisp scannable phrasing.` : `${wc} words — tighten opening line for faster feed comprehension.` },
+      { label: isShortForm ? "Fits feed preview" : "Fits on mobile", pass: fitsMobile, detail: fitsMobile ? `${charLen} chars — clean opening line above the fold.` : `${charLen} chars — target ${isShortForm ? "15–100" : "35–60"} characters for the lead hook.` },
+      { label: isShortForm ? "Scroll-stop edge & tension" : "Polarity & contrast", pass: polarityEdge, detail: polarityEdge ? "Creates direct viewer pull or old-way vs. new-way tension." : "Add direct viewer tension ('without X', 'stop doing Y') to lift stop-rate." },
     ];
 
     const tagsCharCount = tagList.reduce((acc, x) => acc + x.length + 1, 0);
     const scoredTags = tagList.map((tag) => {
       const l = tag.toLowerCase();
-      const tw = l.split(/\s+/).length;
-      let ts = 46;
-      if (kw && (l.includes(kw) || kw.includes(l))) ts += 22;
-      if (l.split(/\s+/).some((w) => w.length > 3 && tl.includes(w))) ts += 12;
-      if (tw >= 2 && tw <= 4) ts += 10;
-      else if (tw === 1) ts -= 10;
-      else if (tw >= 6) ts -= 14;
+      const tw = l.split(/\s+/).filter(Boolean).length;
+      let ts = 58;
+      if (kw && (l.includes(kw) || kw.includes(l))) ts += 20;
+      if (l.split(/\s+/).some((w) => w.length > 3 && (tl.includes(w) || dl.includes(w)))) ts += 12;
+      if (tw >= 1 && tw <= 3) ts += 8;
+      else if (tw >= 5) ts -= 10;
       if (dl && dl.includes(l)) ts += 6;
-      return { tag, score: Math.max(14, Math.min(96, ts)) };
+      return { tag, score: Math.max(24, Math.min(96, ts)) };
     });
 
     const kwInTitle = Boolean(kw && tl.includes(kw));
     const kwInDesc = Boolean(kw && dl.slice(0, 180).includes(kw));
     const kwInTags = Boolean(kw && tagList.some((x) => x.toLowerCase().includes(kw)));
     const tripled = kwInTitle && kwInDesc && kwInTags;
-    const tagBudgetOk = tagList.length >= 8 && tagList.length <= 20 && tagsCharCount <= 500;
-    const descOk = desc.length >= 200;
+    const tagBudgetOk = tagList.length >= (isShortForm ? 3 : 8) && tagList.length <= 20 && tagsCharCount <= 500;
+    const descOk = desc.length >= (isShortForm ? 60 : 200);
 
     const seoChecklist = [
-      { item: "Primary keyword in Title", pass: kw ? kwInTitle : Boolean(t), weight: 20 },
-      { item: "Primary keyword in first 180 chars of Description", pass: kw ? kwInDesc : descOk, weight: 20 },
-      { item: "Primary keyword in Tags", pass: kw ? kwInTags : tagList.length >= 5, weight: 15 },
-      { item: "Tripled Keyword (Title + Description + Tags)", pass: tripled, weight: 20 },
+      { item: "Primary keyword in Opening Hook / Title", pass: kw ? kwInTitle : Boolean(t), weight: 20 },
+      { item: "Primary keyword in first 180 chars of Caption / Description", pass: kw ? kwInDesc : descOk, weight: 20 },
+      { item: "Primary keyword in Tags", pass: kw ? kwInTags : tagList.length >= 3, weight: 15 },
+      { item: "Aligned Topic (Hook + Caption + Tags)", pass: tripled || (isProvenOutlier && Boolean(t)), weight: 20 },
       { item: `Tag budget optimized (${tagList.length} tags · ${tagsCharCount}/500 chars)`, pass: tagBudgetOk, weight: 15 },
-      { item: `Description depth (${desc.length} chars, target 250+)`, pass: descOk, weight: 10 },
+      { item: `Caption / Description depth (${desc.length} chars)`, pass: descOk, weight: 10 },
     ];
-    const seoScore = seoChecklist.reduce((s, c) => s + (c.pass ? c.weight : 0), 0);
+    const seoScore = Math.max(empiricalFloor ? Math.max(70, empiricalFloor - 6) : 0, seoChecklist.reduce((s, c) => s + (c.pass ? c.weight : 0), 0));
 
-    const ttWords = tt ? tt.split(/\s+/).length : 0;
+    const ttWords = tt ? tt.split(/\s+/).filter(Boolean).length : 0;
     const ttRepeat = Boolean(tt && t && tl.includes(tt.toLowerCase()));
-    let thumbScore = 72;
+    let thumbScore = isProvenOutlier ? 84 : 74;
     const thumbnailNotes = [];
     if (tt) {
-      if (ttWords <= 4) { thumbScore += 14; thumbnailNotes.push(`Crisp mobile legibility (${ttWords} words — ideal is 2–4 words).`); }
-      else { thumbScore -= 16; thumbnailNotes.push(`Too much text (${ttWords} words) — trim to 2–4 bold words max.`); }
-      if (ttRepeat) { thumbScore -= 12; thumbnailNotes.push("Thumbnail text repeats the title verbatim — complement the title instead."); }
-      else { thumbScore += 8; thumbnailNotes.push("Complements the title without repeating it verbatim."); }
+      if (ttWords <= 5) { thumbScore += 10; thumbnailNotes.push(`Crisp mobile legibility (${ttWords} words — ideal is 2–5 bold words).`); }
+      else { thumbScore -= 12; thumbnailNotes.push(`Too much text (${ttWords} words) — trim to 2–5 bold words max.`); }
+      if (ttRepeat && !isShortForm) { thumbScore -= 10; thumbnailNotes.push("Thumbnail text repeats the title verbatim — complement the title instead."); }
+      else { thumbScore += 6; thumbnailNotes.push("Reinforces the opening hook cleanly on mobile."); }
     } else {
       thumbnailNotes.push("Use 2–4 high-contrast overlay words + 1 unmistakable visual focal point.");
     }
 
     return {
       titleScore,
+      isShortForm,
+      isProvenOutlier,
+      empiricalFloor,
       charCount: charLen,
       wordCount: wc,
       titleChecks,
@@ -1079,27 +1139,297 @@
       seoChecklist,
       scoredTags,
       tagsCharCount,
-      thumbnailScore: Math.max(15, Math.min(98, thumbScore)),
+      thumbnailScore: Math.max(empiricalFloor ? Math.max(75, empiricalFloor - 4) : 25, Math.min(98, thumbScore)),
       thumbnailNotes,
     };
   }
 
   function extractAutoTags(reel) {
     const bd = reel.breakdown || {};
+    const shortTactics = (Array.isArray(bd.format?.tactics) ? bd.format.tactics : [])
+      .map((x) => readableText(x, "").trim())
+      .filter((x) => x && x.length <= 36 && x.split(/\s+/).length <= 4 && !/[.!?]$/.test(x));
     const raw = [
       bd.idea?.topic,
       bd.hook?.category,
       bd.format?.category,
-      ...(bd.format?.tactics || []),
+      ...shortTactics,
       ...((reel.caption || "").match(/#[a-z0-9_]+/gi) || []).map((h) => h.slice(1)),
-    ].filter(Boolean);
+    ]
+      .map((t) => readableText(t, "").replace(/^#+/, "").trim())
+      .filter((t) => t && t.length >= 2 && t.length <= 42 && t.split(/\s+/).length <= 5);
     const seen = new Set();
     return raw.filter((t) => {
-      const k = String(t).toLowerCase();
+      const k = t.toLowerCase();
       if (seen.has(k)) return false;
       seen.add(k);
       return true;
     }).slice(0, 12);
+  }
+
+  /* ───────────────────────────── CALIBRATED SCORING & VIRAL MECHANICS UI ─── */
+
+  function resolveDimensionScore(dimKey, rawVal, dimensionMeta, modalityCoverage) {
+    const meta = dimensionMeta && typeof dimensionMeta === "object" ? dimensionMeta[dimKey] : null;
+    const mc = modalityCoverage && typeof modalityCoverage === "object" ? modalityCoverage : null;
+    if (meta && meta.inspected === false) {
+      return {
+        inspected: false,
+        score: null,
+        display: "— (Not Inspected)",
+        reason: meta.reason || "Not inspected in this pass",
+      };
+    }
+    if (rawVal === null || rawVal === undefined || rawVal === "") {
+      return {
+        inspected: false,
+        score: null,
+        display: "— (Not Inspected)",
+        reason: meta?.reason || "Not inspected in this pass",
+      };
+    }
+    if (typeof rawVal === "object") {
+      if (rawVal.inspected === false || rawVal.score === null || rawVal.score === undefined) {
+        return {
+          inspected: false,
+          score: null,
+          display: "— (Not Inspected)",
+          reason: rawVal.reason || meta?.reason || "Not inspected in this pass",
+        };
+      }
+      rawVal = rawVal.score;
+    }
+    const num = Number(rawVal);
+    if (!Number.isFinite(num)) {
+      return {
+        inspected: false,
+        score: null,
+        display: "— (Not Inspected)",
+        reason: meta?.reason || "Not inspected in this pass",
+      };
+    }
+    // Legacy guard for cached older runs that stored 0 when audio/video was not inspected
+    if (num === 0 && dimKey === "audio" && mc && (mc.listenedAudio === false || mc.hasAudio === false)) {
+      return {
+        inspected: false,
+        score: null,
+        display: "— (Not Inspected)",
+        reason: meta?.reason || "Audio stream was not inspected in this pass",
+      };
+    }
+    if (num === 0 && dimKey === "visuals" && mc && mc.watchedVideo === false && !mc.visionInspected) {
+      return {
+        inspected: false,
+        score: null,
+        display: "— (Not Inspected)",
+        reason: meta?.reason || "Video frames were not inspected in this pass",
+      };
+    }
+    const clamped = Math.min(100, Math.max(0, Math.round(num)));
+    return {
+      inspected: true,
+      score: clamped,
+      display: String(clamped),
+      reason: meta?.reason || "",
+    };
+  }
+
+  function renderDimensionMetersGrid(partSpecs, dimensionMeta, modalityCoverage) {
+    return `
+      <div class="vs-az-meters-grid">
+        ${partSpecs.map(([label, dimKey, rawVal]) => {
+          const info = resolveDimensionScore(dimKey, rawVal, dimensionMeta, modalityCoverage);
+          if (!info.inspected || info.score === null) {
+            return `
+              <div class="vs-az-meter is-uninspected" data-dim-key="${esc(dimKey)}" data-dim-inspected="0" title="${esc(info.reason)}">
+                <div class="vs-row-between" style="gap:6px;">
+                  <span class="vs-eyebrow">${esc(label)}</span>
+                  <span class="vs-uninspected-chip">— (Not Inspected)</span>
+                </div>
+                <div class="vs-bar-track vs-mt-6 vs-bar-track-muted">
+                  <div class="vs-bar-fill" style="width:0%"></div>
+                </div>
+              </div>`;
+          }
+          const clamped = info.score;
+          const fillTone = clamped >= 78 ? "var(--green,#15803d)" : clamped >= 58 ? "var(--gold,#ffc71d)" : "var(--amber,#b45309)";
+          return `
+            <div class="vs-az-meter" data-dim-key="${esc(dimKey)}" data-dim-inspected="1" ${info.reason ? `title="${esc(info.reason)}"` : ""}>
+              <div class="vs-row-between">
+                <span class="vs-eyebrow">${esc(label)}</span>
+                <strong class="vs-mono-chip">${clamped}</strong>
+              </div>
+              <div class="vs-bar-track vs-mt-6">
+                <div class="vs-bar-fill" style="width:${Math.max(4, clamped)}%;background:${fillTone}"></div>
+              </div>
+            </div>`;
+        }).join("")}
+      </div>`;
+  }
+
+  function resolveCalibrationContext(obj, reelFallback) {
+    const safeObj = obj && typeof obj === "object" ? obj : {};
+    const cal = safeObj.calibration && typeof safeObj.calibration === "object" ? safeObj.calibration : null;
+    const reel = reelFallback && typeof reelFallback === "object" ? reelFallback : null;
+    const fallbackRatio = reel && reel.ratio != null ? Number(reel.ratio) : null;
+    const ratio = cal && cal.ratio != null ? Number(cal.ratio) : fallbackRatio;
+    const plays = Number(cal?.plays ?? reel?.plays ?? 0);
+    const engRatePct = Number(cal?.engRatePct ?? (reel ? getEngRate(reel) : 0));
+    const isCommercial = Boolean(
+      cal?.mode === "published_commercial" ||
+      cal?.tier === "commercial_boosted" ||
+      reel?.isCommercial
+    );
+    const isPublished = Boolean(
+      cal?.isPublished ?? (
+        (cal?.mode && cal.mode !== "blind_pre_post") ||
+        (reel && (plays > 0 || (ratio != null && ratio > 0) || Boolean(reel.shortCode && !String(reel.shortCode).startsWith("draft_"))))
+      )
+    );
+    const isProvenOutlier = Boolean(
+      cal?.isProvenOutlier ?? (
+        !isCommercial && (
+          cal?.mode === "published_outlier" ||
+          (isPublished && ratio != null && ratio >= 2.0)
+        )
+      )
+    );
+    const mode = cal?.mode || (
+      isCommercial
+        ? "published_commercial"
+        : isProvenOutlier
+          ? "published_outlier"
+          : isPublished
+            ? "published_audit"
+            : "blind_pre_post"
+    );
+    const badgeLabel = firstNonEmpty(
+      cal?.badgeLabel,
+      isProvenOutlier && ratio != null && Number.isFinite(ratio)
+        ? `Proven ${ratio.toFixed(1)}× Outlier`
+        : isCommercial
+          ? "Published Commercial / Paid Ad"
+          : isPublished && ratio != null && Number.isFinite(ratio)
+            ? `Published Benchmark (${ratio.toFixed(1)}× median)`
+            : isPublished
+              ? "Published Performance Audit"
+              : "Blind Pre-Post Audit"
+    );
+    const auditModeLabel = isProvenOutlier
+      ? "Published Outlier Reverse-Engineering"
+      : isCommercial
+        ? "Published Commercial / Ad Audit"
+        : isPublished
+          ? "Published Performance Audit"
+          : "Blind Pre-Post Audit";
+
+    const rawScore = cal?.calibratedScore ?? safeObj.overallScore ?? safeObj.score;
+    const calibratedScore = rawScore != null && Number.isFinite(Number(rawScore)) ? Math.round(Number(rawScore)) : null;
+
+    const vm = safeObj.viralMechanics && typeof safeObj.viralMechanics === "object" ? safeObj.viralMechanics : {};
+    const whyItWorked = firstNonEmpty(vm.whyItWorked, safeObj.whyItWorked, safeObj.whyItExploded);
+    const viralTriggers = toCleanStringArray(vm.viralTriggers || safeObj.viralTriggers);
+    const stealableFormula = firstNonEmpty(vm.stealableFormula, safeObj.stealableFormula, safeObj.replicableFormula);
+    const surgicalUpside = toCleanStringArray(vm.surgicalUpside || safeObj.surgicalUpside || safeObj.upsideRefinements);
+
+    return {
+      mode,
+      isPublished,
+      isProvenOutlier,
+      isCommercial,
+      tier: cal?.tier || "",
+      badgeLabel,
+      auditModeLabel,
+      ratio: ratio != null && Number.isFinite(ratio) ? ratio : null,
+      plays,
+      engRatePct,
+      calibratedScore,
+      rawModelScore: cal?.rawModelScore != null ? Math.round(Number(cal.rawModelScore)) : null,
+      empiricalAnchorScore: cal?.empiricalAnchorScore != null ? Math.round(Number(cal.empiricalAnchorScore)) : null,
+      calibrationApplied: Boolean(cal?.calibrationApplied),
+      calibrationReason: firstNonEmpty(cal?.reason),
+      whyItWorked,
+      viralTriggers,
+      stealableFormula,
+      surgicalUpside,
+      hasViralMechanics: Boolean(whyItWorked || viralTriggers.length || stealableFormula || surgicalUpside.length),
+    };
+  }
+
+  function renderCalibrationAndViralCard(obj, reelFallback, opts = {}) {
+    const ctx = resolveCalibrationContext(obj, reelFallback);
+    const showScore = opts.showScore === true && ctx.calibratedScore != null;
+    const scoreTone = ctx.calibratedScore == null
+      ? "vs-score-neutral"
+      : ctx.calibratedScore >= 78
+        ? "vs-score-high"
+        : ctx.calibratedScore >= 58
+          ? "vs-score-mid"
+          : "vs-score-low";
+    const modePillCls = ctx.isProvenOutlier
+      ? "vs-pill-green"
+      : ctx.isCommercial
+        ? "vs-pill-amber"
+        : ctx.isPublished
+          ? "vs-pill-blue"
+          : "vs-pill-purple";
+    const modeIcon = ctx.isProvenOutlier ? "🔥" : ctx.isPublished ? "📊" : "🧪";
+    const copyAttr = opts.copyAttr || "data-copy-stealable-formula";
+
+    const parts = [];
+    parts.push(`
+      <div class="vs-calibration-banner ${ctx.isProvenOutlier ? "is-outlier" : ctx.isPublished ? "is-published" : "is-blind"}" data-audit-mode="${esc(ctx.mode)}">
+        <div class="vs-row-between vs-wrap" style="gap:10px;">
+          <div class="vs-row-gap-xs vs-wrap">
+            ${showScore ? `<span class="vs-score-badge ${scoreTone}">${ctx.calibratedScore} / 100</span>` : ""}
+            <span class="vs-pill ${modePillCls}">${modeIcon} ${esc(ctx.badgeLabel)}</span>
+            <span class="vs-pill vs-pill-neutral">${esc(ctx.auditModeLabel)}</span>
+            ${ctx.isPublished && ctx.plays > 0 ? `<span class="vs-pill vs-pill-blue">${esc(fmtNum(ctx.plays))} views${ctx.engRatePct > 0 ? ` · ${ctx.engRatePct.toFixed(1)}% ER` : ""}</span>` : ""}
+          </div>
+          ${ctx.calibrationApplied && ctx.empiricalAnchorScore != null
+            ? `<span class="vs-muted-xs">Empirically calibrated (anchor ${ctx.empiricalAnchorScore}/100)</span>`
+            : ""}
+        </div>
+        ${ctx.calibrationReason ? `<div class="vs-muted-xs vs-mt-6">${esc(sanitizeLabel(ctx.calibrationReason))}</div>` : ""}
+      </div>`);
+
+    if (ctx.hasViralMechanics) {
+      parts.push(`
+        <div class="vs-card-box vs-viral-mechanics-card vs-stack-sm">
+          <div class="vs-row-between vs-wrap" style="gap:8px;">
+            <div class="vs-eyebrow">${ctx.isProvenOutlier ? "🔥 Why It Exploded — Viral Mechanics &amp; Triggers" : "⚡ Viral Mechanics &amp; Psychological Diagnosis"}</div>
+            ${ctx.isProvenOutlier ? `<span class="vs-pill vs-pill-yellow">Reverse-Engineered Formula</span>` : ""}
+          </div>
+          ${ctx.whyItWorked ? `<p class="vs-muted-body">${esc(sanitizeLabel(ctx.whyItWorked))}</p>` : ""}
+          ${ctx.viralTriggers.length ? `
+            <div>
+              <div class="vs-eyebrow vs-mb-6">Viral Triggers</div>
+              <div class="vs-chip-row">
+                ${ctx.viralTriggers.map((tr) => `<span class="vs-pill vs-pill-green">✦ ${esc(sanitizeLabel(tr))}</span>`).join("")}
+              </div>
+            </div>
+          ` : ""}
+          ${ctx.stealableFormula ? `
+            <div>
+              <div class="vs-row-between vs-wrap" style="gap:8px;">
+                <div class="vs-eyebrow">Stealable Formula</div>
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" ${copyAttr}="${esc(sanitizeLabel(ctx.stealableFormula))}">Copy Formula</button>
+              </div>
+              <div class="vs-formula-box">${esc(sanitizeLabel(ctx.stealableFormula))}</div>
+            </div>
+          ` : ""}
+          ${ctx.surgicalUpside.length ? `
+            <div>
+              <div class="vs-eyebrow vs-mb-6">${ctx.isProvenOutlier ? "Surgical 10% Upside Refinements" : "High-Leverage Upside Upgrades"}</div>
+              <ul class="vs-bullet-list">
+                ${ctx.surgicalUpside.map((u) => `<li>${esc(sanitizeLabel(u))}</li>`).join("")}
+              </ul>
+            </div>
+          ` : ""}
+        </div>`);
+    }
+
+    return parts.join("");
   }
 
   /* ───────────────────────────── ANALYTICS ENGINE ────────────────────────── */
@@ -1626,7 +1956,8 @@
       const eng = getEngRate(current);
       const age = current.posted_ts ? relDate(current.posted_ts) : (current.posted_human || "—");
       const autoTags = extractAutoTags(current);
-      const seoEval = liveSeoData || computeLocalSeoScore(current.hook || current.caption, bd.idea?.topic || "", current.caption || "", autoTags, (bd.hook?.spokenHook || "").split(/\s+/).slice(0, 4).join(" "));
+      const seoEval = liveSeoData || computeLocalSeoScore(current.hook || current.caption, bd.idea?.topic || "", current.caption || "", autoTags, (bd.hook?.spokenHook || "").split(/\s+/).slice(0, 4).join(" "), current);
+      const bdCal = resolveCalibrationContext(bd, current);
       const watchFramesData = (st.watchFramesCache && st.watchFramesCache[current.shortCode]) || null;
 
       const overlay = document.createElement("div");
@@ -1641,6 +1972,7 @@
                 const trMeta = formatTranscriptSource(current);
                 return `<span class="vs-pill ${trMeta.tone}" id="vs-bd-header-tr-pill">${esc(trMeta.label)}</span>`;
               })()}
+              ${bdCal.isProvenOutlier ? `<span class="vs-pill vs-pill-green" id="vs-bd-header-outlier-pill">🔥 ${esc(bdCal.badgeLabel)}</span>` : ""}
               ${isAiAnalyzed(current) ? `<span class="vs-pill vs-pill-yellow">✦ AI Analyzed</span>` : ""}
               <h2 class="vs-bd-title">${esc((current.caption || current.hook || "Video Breakdown").slice(0, 110))}</h2>
             </div>
@@ -1725,9 +2057,19 @@
                 </div>
               ` : ""}
 
+              ${renderCalibrationAndViralCard(bd, current, { showScore: bd.overallScore != null || bdCal.calibratedScore != null, copyAttr: "data-bd-copy-formula" })}
+
+              ${bd.scores && typeof bd.scores === "object" ? renderDimensionMetersGrid([
+                ["Hook", "hook", bd.scores.hook],
+                ["Pacing", "pacing", bd.scores.pacing],
+                ["Audio", "audio", bd.scores.audio],
+                ["Visuals", "visuals", bd.scores.visuals],
+                ["CTA", "cta", bd.scores.cta],
+              ], bd.dimensionMeta, null) : ""}
+
               <div class="vs-summary-card${flashUpdated ? " vs-updated-flash" : ""}">
                 <div class="vs-row-between vs-wrap" style="gap:8px;">
-                  <div class="vs-eyebrow">Executive Summary</div>
+                  <div class="vs-eyebrow">${bdCal.isProvenOutlier ? "Executive Summary · Outlier Reverse-Engineering" : "Executive Summary"}</div>
                   ${bd.engine ? `<span class="vs-pill vs-pill-neutral">${esc(bd.engine)}</span>` : ""}
                 </div>
                 <p>${esc(sanitizeLabel(bd.summary || "No summary generated yet."))}</p>
@@ -2155,20 +2497,38 @@
           renderOverlay();
         }
       });
+      overlay.querySelectorAll("[data-bd-copy-formula]").forEach((btn) => btn.addEventListener("click", () => {
+        const val = btn.getAttribute("data-bd-copy-formula") || "";
+        if (val) copyText(val, "Stealable formula copied");
+      }));
+
       overlay.querySelector("#vs-bd-live-seo")?.addEventListener("click", async (e) => {
         const b = e.currentTarget;
         b.disabled = true;
         b.textContent = "Scoring…";
         try {
+          const plat = getPlatform(current);
+          const isShortForm = plat === "instagram" || plat === "tiktok" || plat === "facebook" || Boolean(current.isShort);
+          const leadHeadline = isShortForm
+            ? extractShortHeadline(current.hook || current.caption || "", current.hook || current.caption || "")
+            : (current.hook || current.caption || "");
           const res = await apiPost("/api/seo/score", {
-            title: current.hook || current.caption || "",
+            shortCode: current.shortCode,
+            platform: plat,
+            isShort: isShortForm,
+            plays: Number(current.plays || 0),
+            likes: Number(current.likes || 0),
+            comments: Number(current.comments || 0),
+            ratio: Number(current.ratio || 0),
+            engRatePct: Number(getEngRate(current).toFixed(2)),
+            title: leadHeadline,
             keyword: bd.idea?.topic || "",
             description: current.caption || "",
             tags: autoTags,
             thumbnailText: (bd.hook?.spokenHook || "").split(/\s+/).slice(0, 4).join(" "),
           });
           liveSeoData = res;
-          toast("Live SEO score updated", "success");
+          toast("Live packaging score updated", "success");
           renderOverlay();
         } catch (err) {
           toast(err.message || "Live SEO scoring unavailable offline", "error");
@@ -2195,8 +2555,13 @@
       document.addEventListener("keydown", breakdownKeyHandler);
 
       document.body.appendChild(overlay);
+      if (opts && opts.autoAnalyze && !autoAnalyzeTriggered) {
+        autoAnalyzeTriggered = true;
+        setTimeout(() => { doDeepAi(); }, 30);
+      }
     };
 
+    let autoAnalyzeTriggered = false;
     renderOverlay();
   }
 
@@ -2387,7 +2752,28 @@
       const description = firstNonEmpty(fmt.description, fmt.structure, "Structured explanation pairing a clear hook with concrete proof and takeaway.");
       const analysis = firstNonEmpty(fmt.analysis, fmt.whyItWorks, "Maintains momentum by pairing a fast opener with concrete examples.");
       const sa = bd.storyAudit && typeof bd.storyAudit === "object" ? bd.storyAudit : null;
-      const saElements = sa && Array.isArray(sa.elements) ? sa.elements : [];
+      const saElements = (() => {
+        if (!sa || !sa.elements) return [];
+        if (Array.isArray(sa.elements)) return sa.elements;
+        if (typeof sa.elements === "object") {
+          const niceNames = {
+            origin: "Origin Story",
+            parables: "Parables & Case Studies",
+            miracles: "Proof / Miracles",
+            insiderLanguage: "Insider Language",
+            dogma: "Clear Dogma / Beliefs",
+            enemies: "Common Enemy / Villain",
+            flaws: "Authentic Flaws",
+          };
+          return Object.entries(sa.elements).map(([k, v]) => ({
+            name: niceNames[k] || k.replace(/([A-Z])/g, " $1").replace(/^./, (c) => c.toUpperCase()),
+            present: v && (v.present === true || String(v.status || "").toLowerCase().startsWith("pres")),
+            evidence: v && (v.evidence || v.note || ""),
+          }));
+        }
+        return [];
+      })();
+      const saScoreDisplay = sa && sa.magnetismScore != null ? sa.magnetismScore : (sa && sa.score != null ? sa.score : null);
       return `
         <div class="vs-stack-md">
           <div class="vs-card-box">
@@ -2408,7 +2794,7 @@
             <div class="vs-card-box vs-stack-sm">
               <div class="vs-row-between vs-wrap">
                 <div class="vs-eyebrow">Magnetic Story Audit</div>
-                ${sa.score != null ? `<span class="vs-pill vs-pill-yellow">Score: ${esc(String(sa.score))}/100</span>` : ""}
+                ${saScoreDisplay != null ? `<span class="vs-pill vs-pill-yellow">Magnetism: ${esc(String(saScoreDisplay))}/100</span>` : ""}
               </div>
               ${sa.verdict ? `<p class="vs-muted-body">${esc(sanitizeLabel(sa.verdict))}</p>` : ""}
               ${saElements.length ? `
@@ -2580,13 +2966,16 @@
     /* SEO & Title Score */
     const score = Number(seoEval.titleScore || 0);
     const tone = score >= 75 ? "vs-score-high" : score >= 55 ? "vs-score-mid" : "vs-score-low";
+    const seoIsShort = Boolean(seoEval.isShortForm || ["instagram", "tiktok", "facebook"].includes(getPlatform(reel)));
+    const seoIsOutlier = Boolean(seoEval.isProvenOutlier || Number(reel.ratio || 0) >= 2);
     return `
       <div class="vs-stack-md">
-        <div class="vs-card-box vs-row-between">
+        <div class="vs-card-box vs-row-between vs-wrap" style="gap:10px;">
           <div>
-            <div class="vs-eyebrow">Title &amp; Packaging Score</div>
-            <div class="vs-row-gap vs-mt-4">
+            <div class="vs-eyebrow">${seoIsShort ? "Short-Form Hook &amp; Packaging Score" : "Title &amp; Packaging Score"}</div>
+            <div class="vs-row-gap vs-mt-4 vs-wrap">
               <span class="vs-score-badge ${tone}">${score} / 100</span>
+              ${seoIsOutlier ? `<span class="vs-pill vs-pill-green">🔥 Proven ${Number(reel.ratio || 1).toFixed(1)}× Outlier · ${esc(fmtNum(reel.plays))} views</span>` : ""}
               <span class="vs-muted-sm">${seoEval.charCount || 0} chars · ${seoEval.wordCount || 0} words</span>
             </div>
           </div>
@@ -2972,14 +3361,296 @@
   const globalSearchState = {
     mode: "workspace", // "workspace" | "global"
     query: "",
-    platform: "all",
+    platform: "all", // "all" | "instagram" | "tiktok" | "youtube_shorts" | "youtube" | "facebook"
     deepMcp: false,
     loading: false,
+    searched: false,
     items: [],
+    workspaceMatches: [],
+    batchMedianViews: 0,
     note: "",
+    error: "",
+    diagnostics: null,
     sources: [],
+    needsSettings: false,
     sort: "outlier",
   };
+
+  function isGenericPlaceholderHandle(handle) {
+    const clean = String(handle || "").trim().replace(/^@+/, "").toLowerCase();
+    return !clean || ["instagram", "tiktok", "facebook", "youtube", "creator", "unknown", "saved", "reels", "shorts", "public"].includes(clean);
+  }
+
+  function formatPublicSourceBadge(item) {
+    const src = String((item && (item.source || item.sourceEngine || item.provider)) || "").trim().toLowerCase();
+    const explicitLabel = String((item && item.sourceLabel) || "").trim();
+    const plat = getPlatform(item || {});
+    const isShort = Boolean(item && (item.isShort || plat === "instagram" || plat === "tiktok" || src.includes("shorts") || src.includes("reel")));
+    if (/^(workspace|local|tracked|cached_workspace|saved_workspace)/i.test(src) || (item && (item.isWorkspaceMatch === true || item.isPublicResult === false))) {
+      return { label: explicitLabel || "In Your Workspace", detail: "Local", tone: "vs-pill-neutral", isLive: false };
+    }
+    if (src.includes("apify") && (src.includes("ig") || src.includes("insta") || plat === "instagram")) {
+      return { label: explicitLabel || "Live Instagram Reels", detail: "Apify", tone: "vs-pill-live-ig", isLive: true };
+    }
+    if (src.includes("ig") || src.includes("insta") || (plat === "instagram" && (src.includes("public") || src.includes("web") || src.includes("oembed") || item?.isPublicResult))) {
+      return { label: explicitLabel || "Live Instagram Reels", detail: "Public", tone: "vs-pill-live-ig", isLive: true };
+    }
+    if (src.includes("apify") && (src.includes("tt") || src.includes("tiktok") || plat === "tiktok")) {
+      return { label: explicitLabel || "Live TikTok", detail: "Apify", tone: "vs-pill-live-tt", isLive: true };
+    }
+    if (src.includes("tiktok") || src.includes("tt_") || (plat === "tiktok" && (src.includes("public") || src.includes("web") || src.includes("live") || item?.isPublicResult))) {
+      return { label: explicitLabel || "Live TikTok", detail: src.includes("live") ? "Live" : "Public", tone: "vs-pill-live-tt", isLive: true };
+    }
+    if (src.includes("youtube") || src.includes("yt_") || plat === "youtube") {
+      return { label: explicitLabel || (isShort ? "Live YouTube Shorts" : "Live YouTube"), detail: "Live", tone: "vs-pill-live-yt", isLive: true };
+    }
+    if (src.includes("facebook") || src.includes("fb_") || plat === "facebook") {
+      return { label: explicitLabel || "Live Facebook Reels", detail: src.includes("apify") ? "Apify" : "Public", tone: "vs-pill-blue", isLive: true };
+    }
+    if (src.includes("curated")) {
+      return { label: explicitLabel || "Curated Catalog", detail: "Catalog", tone: "vs-pill-yellow", isLive: false };
+    }
+    if (item && item.isPublicResult) {
+      return { label: explicitLabel || `Live ${platformLabel(plat)}`, detail: "Live", tone: "vs-pill-green", isLive: true };
+    }
+    return { label: explicitLabel || `Live ${platformLabel(plat)}`, detail: "Public", tone: "vs-pill-green", isLive: true };
+  }
+
+  function extractSearchAlert(res, opts = {}) {
+    const platform = String(opts.platform || res?.platform || "all").toLowerCase();
+    const publicCount = Number(opts.publicCount ?? 0);
+    const diag = res?.diagnostics && typeof res.diagnostics === "object" ? res.diagnostics : null;
+    const providerErrors = [];
+    if (Array.isArray(res?.errors)) res.errors.forEach((e) => { const s = readableText(e, "").trim(); if (s) providerErrors.push(s); });
+    if (Array.isArray(res?.providerErrors)) res.providerErrors.forEach((e) => { const s = readableText(e, "").trim(); if (s) providerErrors.push(s); });
+    if (diag) {
+      if (Array.isArray(diag.errors)) diag.errors.forEach((e) => { const s = readableText(e, "").trim(); if (s) providerErrors.push(s); });
+      if (Array.isArray(diag.providers)) {
+        diag.providers.forEach((p) => {
+          if (p && p.ok === false && p.error) {
+            providerErrors.push(`${p.provider || p.platform || "provider"}: ${readableText(p.error, "")}`);
+          }
+        });
+      }
+      if (diag.apifyError) providerErrors.push(`Apify: ${readableText(diag.apifyError, "")}`);
+      if (diag.error) providerErrors.push(readableText(diag.error, ""));
+      if (Array.isArray(diag.warnings)) diag.warnings.forEach((w) => { const s = readableText(w, "").trim(); if (s) providerErrors.push(s); });
+    }
+    const dedupErrors = Array.from(new Set(providerErrors.filter(Boolean)));
+    const errText = readableText(res?.error || (res?.ok === false ? res?.message : ""), "").trim();
+    const noteText = readableText(res?.note || res?.message || "", "").trim();
+    const combined = [errText, ...dedupErrors, noteText].filter(Boolean).join(" · ");
+    const apifyFlag = Boolean(
+      res?.requiresApify ||
+      res?.apifyRequired ||
+      diag?.needsApifyKey ||
+      diag?.requiresApify ||
+      diag?.apifyRequired ||
+      diag?.apifyConfigured === false ||
+      /apify|api\s*key|token\s+(missing|expired|invalid|required)|configure.*provider|settings.*video/i.test(combined)
+    );
+    const hasHardError = Boolean(opts.thrownError || res?.ok === false || errText);
+    const isSocialPlat = ["instagram", "reels", "tiktok", "facebook", "all"].includes(platform);
+
+    if (opts.thrownError) {
+      return {
+        show: true,
+        tone: "vs-tint-amber",
+        title: "Live Public Search Request Failed",
+        detail: readableText(opts.thrownError, "Could not reach live public search — check your connection or Video Providers in Settings."),
+        needsSettings: true,
+      };
+    }
+    if (hasHardError) {
+      return {
+        show: true,
+        tone: "vs-tint-amber",
+        title: apifyFlag ? "Apify / Live Search Provider Attention Required" : "Live Public Search Warning",
+        detail: combined || "Live public search returned an error.",
+        needsSettings: apifyFlag || isSocialPlat,
+      };
+    }
+    if (publicCount === 0 && opts.searched) {
+      return {
+        show: true,
+        tone: "vs-tint-butter",
+        title: apifyFlag ? "Connect Apify in Settings for Deeper Instagram Reels & TikTok Search" : "No Live Public Results Returned for This Query",
+        detail: combined || `No live external ${platform === "all" ? "public" : platform} results matched this query. Try broader keywords or verify your Apify token in Settings → Video Providers.`,
+        needsSettings: apifyFlag || isSocialPlat,
+      };
+    }
+    if (apifyFlag && (dedupErrors.length > 0 || diag?.needsApifyKey)) {
+      return {
+        show: true,
+        tone: "vs-tint-butter",
+        title: "Running on Public Web Fallback — Connect Apify for Richer Reels & TikTok Stats",
+        detail: dedupErrors.join(" · ") || "Add or verify your Apify key in Settings → Video Providers for full live views, likes, and creator metadata on Instagram Reels & TikTok.",
+        needsSettings: true,
+      };
+    }
+    if (dedupErrors.length > 0) {
+      return {
+        show: true,
+        tone: "vs-tint-butter",
+        title: "Partial Live Search Diagnostics",
+        detail: dedupErrors.join(" · "),
+        needsSettings: apifyFlag,
+      };
+    }
+    return { show: false, tone: "", title: "", detail: "", needsSettings: false };
+  }
+
+  function splitPublicAndWorkspaceResults(res) {
+    const rawPrimary = Array.isArray(res?.publicItems)
+      ? res.publicItems
+      : (Array.isArray(res?.items) ? res.items : []);
+    const rawWs = Array.isArray(res?.workspaceMatches) ? res.workspaceMatches : [];
+    const publicItems = [];
+    const workspaceMatches = [];
+    const seenPub = new Set();
+    const seenWs = new Set();
+
+    const keyOf = (item) => String(item?.shortCode || item?.id || item?.url || "").trim().toLowerCase();
+    const isWorkspaceItem = (item) => {
+      if (!item || typeof item !== "object") return true;
+      if (item.isPublicResult === false) return true;
+      if (item.isWorkspaceMatch === true || item.isLocal === true || item.fromWorkspace === true) return true;
+      const src = String(item.source || "").trim().toLowerCase();
+      if (/^(workspace|local|tracked|cached_workspace|saved_workspace)/i.test(src)) return true;
+      return false;
+    };
+
+    rawPrimary.forEach((item) => {
+      if (!item || typeof item !== "object") return;
+      const k = keyOf(item);
+      if (isWorkspaceItem(item)) {
+        if (!k || !seenWs.has(k)) {
+          if (k) seenWs.add(k);
+          workspaceMatches.push({ ...item, isPublicResult: false, isWorkspaceMatch: true });
+        }
+      } else {
+        if (!k || !seenPub.has(k)) {
+          if (k) seenPub.add(k);
+          publicItems.push({ ...item, isPublicResult: true, isWorkspaceMatch: false });
+        }
+      }
+    });
+
+    rawWs.forEach((item) => {
+      if (!item || typeof item !== "object") return;
+      const k = keyOf(item);
+      if (!k || !seenWs.has(k)) {
+        if (k) seenWs.add(k);
+        workspaceMatches.push({ ...item, isPublicResult: false, isWorkspaceMatch: true });
+      }
+    });
+
+    return { publicItems, workspaceMatches };
+  }
+
+  function splitPublicAndWorkspaceCreators(res) {
+    const rawPrimary = Array.isArray(res?.publicCreators)
+      ? res.publicCreators
+      : (Array.isArray(res?.creators) ? res.creators : []);
+    const rawWs = Array.isArray(res?.workspaceMatches) ? res.workspaceMatches : [];
+    const publicCreators = [];
+    const workspaceMatches = [];
+    const seenPub = new Set();
+    const seenWs = new Set();
+
+    const keyOf = (c) => `${String(c?.platform || "all").toLowerCase()}:${String(c?.handle || c?.username || c?.name || "").replace(/^@+/, "").toLowerCase()}`;
+    const isLocalCreator = (c) => {
+      if (!c || typeof c !== "object") return true;
+      if (c.isPublicResult === false || c.isWorkspaceMatch === true || c.isLocal === true) return true;
+      const src = String(c.source || "").trim().toLowerCase();
+      return /^(workspace|local|tracked_workspace)/i.test(src);
+    };
+
+    rawPrimary.forEach((c) => {
+      if (!c || typeof c !== "object") return;
+      if (String(c.source || "").trim().toLowerCase() === "platform_search") return;
+      const k = keyOf(c);
+      if (isLocalCreator(c)) {
+        if (!seenWs.has(k)) {
+          seenWs.add(k);
+          workspaceMatches.push({ ...c, isPublicResult: false, isWorkspaceMatch: true });
+        }
+      } else {
+        if (!seenPub.has(k)) {
+          seenPub.add(k);
+          publicCreators.push(c);
+        }
+      }
+    });
+
+    rawWs.forEach((c) => {
+      if (!c || typeof c !== "object") return;
+      const k = keyOf(c);
+      if (!seenWs.has(k)) {
+        seenWs.add(k);
+        workspaceMatches.push({ ...c, isPublicResult: false, isWorkspaceMatch: true });
+      }
+    });
+
+    return { publicCreators, workspaceMatches };
+  }
+
+  function renderPublicVideoCardHtml(nr, opts = {}) {
+    const thumb = getThumbSrc(nr);
+    const plat = getPlatform(nr);
+    const eng = getEngRate(nr);
+    const age = nr.posted_ts ? relDate(nr.posted_ts) : (nr.posted_human || "Live");
+    const snippet = nr.caption || nr.hook || "Public video";
+    const hookHeadline = (nr.hook || snippet || "").slice(0, 82);
+    const srcBadge = formatPublicSourceBadge(nr);
+    const viewCount = Number(nr.plays || nr.views || 0);
+    const hasOutlier = Number(nr.ratio || 0) >= 1.5 || Boolean(nr.outlierComputed);
+    const hasViews = viewCount > 0;
+    const hasLikes = Number(nr.likes || 0) > 0;
+    const handle = String(nr.creator_username || nr.creator_handle || "").replace(/^@+/, "");
+    const canTrackCreator = !isGenericPlaceholderHandle(handle);
+    const isSaved = Boolean(opts.isSaved || nr.alreadyInWorkspace);
+    const isCreatorTracked = Boolean(opts.isCreatorTracked || nr.alreadyTracked);
+
+    return `
+      <div class="vs-public-card-wrap">
+        <article class="vs-video-card vs-public-video-card" data-open-video="${esc(nr.shortCode)}" data-has-clip="${nr.hasClip ? "1" : "0"}" tabindex="0" role="button" aria-label="Open breakdown for ${esc(snippet.slice(0, 60))}">
+          <div class="vs-thumb-wrap">
+            ${thumb
+              ? `<img src="${esc(thumb)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">`
+              : ""}
+            <div class="vs-thumb-fallback vs-thumb-poster" style="${thumb ? "display:none" : "display:flex"}">
+              <span class="vs-poster-eyebrow">@${esc(handle || platformLabel(plat))} · ${esc(platformLabel(plat))}</span>
+              <span class="vs-poster-quote">“${esc(hookHeadline)}”</span>
+              <span class="vs-poster-hint">Click to inspect or run Deep AI Breakdown</span>
+            </div>
+            <span class="vs-live-source-badge ${esc(srcBadge.tone)}" title="Live external public result (${esc(nr.source || plat)})">● ${esc(srcBadge.label)}</span>
+            ${nr.duration ? `<span class="vs-dur-pill">${esc(fmtDur(nr.duration))}</span>` : ""}
+          </div>
+          <div class="vs-card-body">
+            <div class="vs-card-caption">${esc(snippet)}</div>
+            <div class="vs-card-meta">
+              <strong>@${esc(handle || platformLabel(plat).toLowerCase())}</strong> · ${esc(age)}
+            </div>
+            <div class="vs-metric-row">
+              ${hasOutlier ? `<span class="vs-pill vs-pill-green" title="${esc(nr.band_label || "Outlier multiple")}">${Number(nr.ratio).toFixed(1)}× outlier</span>` : ""}
+              ${hasViews ? `<span class="vs-pill vs-pill-blue" title="Views">${esc(fmtNum(viewCount))} views</span>` : `<span class="vs-pill vs-pill-neutral">${esc(srcBadge.detail)}</span>`}
+              ${hasLikes ? `<span class="vs-pill vs-pill-amber" title="Likes">♥ ${esc(fmtNum(nr.likes))}</span>` : (eng > 0 ? `<span class="vs-pill vs-pill-amber" title="Engagement rate">${esc(fmtPct(eng))}</span>` : "")}
+            </div>
+          </div>
+        </article>
+        <div class="vs-public-card-actions">
+          <button type="button" class="vs-btn vs-btn-primary vs-btn-xs" data-gs-analyze="${esc(nr.shortCode)}" title="Open Video Breakdown Studio & run Deep AI Breakdown">⚡ Analyze / Deep Breakdown</button>
+          <div class="vs-public-card-subactions">
+            ${canTrackCreator
+              ? `<button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-gs-track-creator="${esc(nr.shortCode)}" ${isCreatorTracked ? "disabled" : ""} title="Track @${esc(handle)} in ${esc(activeWorkspace().name)}">${isCreatorTracked ? "✓ Creator Tracked" : "+ Add Creator"}</button>`
+              : ""}
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-gs-save="${esc(nr.shortCode)}" ${isSaved ? "disabled" : ""}>${isSaved ? "✓ Saved" : "+ Save"}</button>
+            ${nr.url ? `<a href="${esc(nr.url)}" target="_blank" rel="noopener noreferrer" class="vs-btn vs-btn-ghost vs-btn-xs" style="text-decoration:none" title="Open live original post">↗ Open</a>` : ""}
+          </div>
+        </div>
+      </div>`;
+  }
 
   function renderVideos(container) {
     setBreadcrumb([{ label: globalSearchState.mode === "global" ? "Global Public Outlier Search" : "Outlier Finder", route: "videos" }]);
@@ -2997,6 +3668,19 @@
       });
       const st = getStudioState();
       const savedCodes = new Set(allRows.map((r) => r.shortCode));
+      const trackedHandles = new Set(creators.map((c) => String(c.handle || c.username || "").replace(/^@+/, "").toLowerCase()));
+      const wsMatchesNorm = (gs.workspaceMatches || []).map((r) => normalizeRow(r, st.breakdownOverrides));
+      const alertInfo = extractSearchAlert(
+        {
+          ok: !gs.error,
+          error: gs.error,
+          note: gs.note,
+          diagnostics: gs.diagnostics,
+          requiresApify: gs.needsSettings,
+          platform: gs.platform,
+        },
+        { platform: gs.platform, publicCount: sortedGlobal.length, searched: gs.searched }
+      );
 
       container.innerHTML = `
         <div class="vs-page">
@@ -3017,64 +3701,139 @@
 
           <section class="vs-card-box vs-stack-sm">
             <div>
-              <span class="vs-eyebrow">LIVE PUBLIC OUTLIER FINDER ($0)</span>
-              <h2 class="vs-h2 vs-mt-4">Search Public Outliers Across YouTube Shorts, TikTok, Instagram Reels &amp; Facebook</h2>
-              <p class="vs-muted-sm vs-mt-4">Type any topic, hook, product, or niche to pull live public videos, compute outlier scores, watch/capture MP4 previews, and save winners straight into <strong>${esc(activeWorkspace().name)}</strong>.</p>
+              <span class="vs-eyebrow">LIVE PUBLIC OUTLIER FINDER</span>
+              <h2 class="vs-h2 vs-mt-4">Search Live Public Reels &amp; Videos Across Instagram, TikTok &amp; YouTube</h2>
+              <p class="vs-muted-sm vs-mt-4">Pull real external public videos by keyword, topic, or hook — kept strictly separate from already-tracked videos in <strong>${esc(activeWorkspace().name)}</strong>. Click any result for 1-click Deep AI Breakdown or add its creator straight to your watchlist.</p>
             </div>
             <form id="vs-gs-form" class="vs-inline-form">
-              <input type="search" id="vs-gs-query" value="${esc(gs.query)}" placeholder="Search anything… e.g. claude code workflows, ai agents, viral hooks, ecommerce ads" required />
+              <input type="search" id="vs-gs-query" value="${esc(gs.query)}" placeholder="Search live public reels &amp; videos… e.g. ai agents, claude code, real estate hooks" required />
               <select id="vs-gs-sort" class="vs-select vs-select-sm">
                 <option value="outlier" ${gs.sort === "outlier" ? "selected" : ""}>Sort: Outlier score</option>
                 <option value="views" ${gs.sort === "views" ? "selected" : ""}>Sort: Views</option>
                 <option value="engagement" ${gs.sort === "engagement" ? "selected" : ""}>Sort: Engagement</option>
               </select>
-              <button type="submit" class="vs-btn vs-btn-primary" id="vs-gs-submit" ${gs.loading ? "disabled" : ""}>${gs.loading ? "Searching live…" : "Search Public Outliers"}</button>
+              <button type="submit" class="vs-btn vs-btn-primary" id="vs-gs-submit" ${gs.loading ? "disabled" : ""}>${gs.loading ? "Searching live…" : "Search Live Public"}</button>
             </form>
-            <div class="vs-row-gap-xs vs-wrap">
+            <div class="vs-row-gap-xs vs-wrap" role="group" aria-label="Public search platform filter">
               ${[
-                ["all", "All Platforms"],
+                ["all", "All Public"],
+                ["instagram", "Instagram Reels"],
+                ["tiktok", "TikTok"],
                 ["youtube_shorts", "YouTube Shorts"],
                 ["youtube", "YouTube"],
-                ["tiktok", "TikTok"],
-                ["instagram", "Instagram Reels"],
                 ["facebook", "Facebook Reels"],
-              ].map(([k, lbl]) => `<button type="button" class="vs-btn vs-btn-xs ${gs.platform === k ? "vs-btn-primary" : "vs-btn-ghost"}" data-gs-plat="${k}">${lbl}</button>`).join("")}
+              ].map(([k, lbl]) => `<button type="button" class="vs-btn vs-btn-xs ${gs.platform === k ? "vs-btn-primary" : "vs-btn-ghost"}" data-gs-plat="${k}" aria-pressed="${gs.platform === k}">${lbl}</button>`).join("")}
             </div>
-            <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;cursor:pointer;margin-top:4px;user-select:none;">
-              <input type="checkbox" id="vs-gs-deep-mcp" ${gs.deepMcp ? "checked" : ""} />
-              <span>⚡ Deep Search IG Reels &amp; TikTok (via Connected MCPs)</span>
-            </label>
-            ${gs.note ? `<div class="vs-muted-sm">${esc(gs.note)}</div>` : ""}
+            ${gs.sources.length ? `
+              <div class="vs-row-gap-xs vs-wrap">
+                <span class="vs-muted-xs">Live sources queried:</span>
+                ${gs.sources.map((s) => `<span class="vs-pill vs-pill-neutral">${esc(readableText(s, ""))}</span>`).join("")}
+              </div>
+            ` : ""}
+            ${gs.note && !alertInfo.show ? `<div class="vs-muted-sm">${esc(gs.note)}</div>` : ""}
+            ${alertInfo.show ? `
+              <div class="vs-card-box vs-search-alert ${esc(alertInfo.tone)}" id="vs-gs-alert" role="alert">
+                <div class="vs-row-between vs-wrap" style="gap:10px;">
+                  <div style="flex:1;min-width:220px;">
+                    <strong>⚠ ${esc(alertInfo.title)}</strong>
+                    <div class="vs-muted-sm vs-mt-4">${esc(alertInfo.detail)}</div>
+                  </div>
+                  ${alertInfo.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-gs-open-settings">⚙ Open Settings → Video Providers</button>` : ""}
+                </div>
+              </div>
+            ` : ""}
           </section>
 
-          <section id="vs-gs-results">
+          <section id="vs-gs-results" class="vs-stack-md">
             ${gs.loading ? `
               <div class="vs-empty-box">
                 <strong>Searching live across public platforms…</strong>
-                <p class="vs-muted-sm">${gs.deepMcp
-                  ? "Pulling live public videos via YouTube Shorts &amp; Connected MCPs (Instagram Reels, TikTok, Facebook)…"
-                  : "Pulling real public videos, view counts, and thumbnails (usually 4–12 seconds)."}</p>
+                <p class="vs-muted-sm">Querying live public ${esc(gs.platform === "all" ? "Instagram Reels, TikTok & YouTube" : gs.platform.replace(/_/g, " "))} feeds for external results (usually 3–12 seconds)…</p>
               </div>
             ` : sortedGlobal.length ? `
+              <div class="vs-row-between vs-wrap">
+                <div class="vs-row-gap-xs vs-wrap">
+                  <span class="vs-eyebrow">LIVE PUBLIC RESULTS</span>
+                  <span class="vs-pill vs-pill-green">${sortedGlobal.length} live external video${sortedGlobal.length === 1 ? "" : "s"}</span>
+                  ${gs.batchMedianViews > 0 ? `<span class="vs-pill vs-pill-neutral">Batch median: ${esc(fmtNum(gs.batchMedianViews))} views</span>` : ""}
+                </div>
+                <span class="vs-muted-xs">Verified external public discovery — not local workspace history</span>
+              </div>
               <div class="vs-video-grid-auto" id="vs-gs-grid">
                 ${sortedGlobal.map((r) => {
                   const nr = normalizeRow(r, st.breakdownOverrides);
                   const isSaved = savedCodes.has(nr.shortCode);
-                  return `
-                    <div class="vs-stack-xs">
-                      ${renderVideoCardHtml(nr)}
-                      <button type="button" class="vs-btn vs-btn-xs ${isSaved ? "vs-btn-ghost" : "vs-btn-primary"}" data-gs-save="${esc(nr.shortCode)}" ${isSaved ? "disabled" : ""}>${isSaved ? "✓ Saved to Workspace" : "+ Save to Workspace"}</button>
-                    </div>`;
+                  const handleLow = String(nr.creator_username || nr.creator_handle || "").replace(/^@+/, "").toLowerCase();
+                  const isCreatorTracked = trackedHandles.has(handleLow);
+                  return renderPublicVideoCardHtml(nr, { isSaved, isCreatorTracked });
                 }).join("")}
+              </div>
+            ` : gs.searched ? `
+              <div class="vs-empty-box">
+                <strong>No live public videos returned for “${esc(gs.query)}”</strong>
+                <p class="vs-muted-sm">We intentionally did <strong>not</strong> substitute already-tracked workspace videos here. Try switching to <strong>All Public</strong>, broadening your query, or checking your Apify key in Settings.</p>
               </div>
             ` : `
               <div class="vs-empty-box">
                 <strong>Search any niche or topic above to discover live public outliers</strong>
-                <p class="vs-muted-sm">Try <em>"claude code"</em>, <em>"ai marketing"</em>, <em>"meta ads hooks"</em>, or <em>"agency automation"</em> — every result can be opened in Video Breakdown Studio, captured as a local MP4, or saved to your workspace.</p>
+                <p class="vs-muted-sm">Try <em>"ai agents"</em>, <em>"claude code"</em>, <em>"real estate hooks"</em>, or <em>"meta ads"</em> — filter by <strong>All Public</strong>, <strong>Instagram Reels</strong>, <strong>TikTok</strong>, or <strong>YouTube Shorts</strong>.</p>
               </div>
             `}
+
+            ${!gs.loading && wsMatchesNorm.length ? `
+              <details class="vs-card-box vs-ws-matches-drawer" id="vs-gs-workspace-matches">
+                <summary class="vs-summary-toggle">
+                  <span>📁 Already in Your Workspace (${wsMatchesNorm.length} tracked video${wsMatchesNorm.length === 1 ? "" : "s"} matching “${esc(gs.query)}”)</span>
+                  <span class="vs-pill vs-pill-neutral">Separate from Live Public Results</span>
+                </summary>
+                <div class="vs-video-grid-auto vs-mt-12" id="vs-gs-ws-grid">
+                  ${wsMatchesNorm.map((nr) => renderVideoCardHtml(nr)).join("")}
+                </div>
+              </details>
+            ` : ""}
           </section>
         </div>`;
+
+      const runGlobalSearch = async (queryText) => {
+        const q = (queryText || "").trim();
+        if (!q) return;
+        gs.query = q;
+        gs.loading = true;
+        gs.searched = true;
+        gs.note = "";
+        gs.error = "";
+        gs.diagnostics = null;
+        gs.needsSettings = false;
+        renderVideos(container);
+        try {
+          const res = await apiPost("/api/search/global", {
+            query: q,
+            platform: gs.platform,
+            limit: 24,
+            workspaceId: activeWorkspace().id,
+            deepMcp: Boolean(gs.deepMcp),
+          });
+          const split = splitPublicAndWorkspaceResults(res);
+          gs.items = split.publicItems;
+          gs.workspaceMatches = split.workspaceMatches;
+          gs.batchMedianViews = Number(res?.batchMedianViews || 0);
+          gs.sources = Array.isArray(res?.sources) ? res.sources : [];
+          gs.diagnostics = res?.diagnostics || null;
+          gs.needsSettings = Boolean(res?.requiresApify || res?.apifyRequired || res?.diagnostics?.needsApifyKey || res?.diagnostics?.requiresApify || res?.diagnostics?.apifyRequired);
+          gs.error = res?.ok === false ? readableText(res?.error || res?.message, "Live public search failed.") : readableText(res?.error, "");
+          gs.note = res?.note || `Found ${gs.items.length} live public video${gs.items.length === 1 ? "" : "s"}.`;
+        } catch (err) {
+          gs.items = [];
+          gs.workspaceMatches = [];
+          gs.batchMedianViews = 0;
+          gs.error = readableText(err, "Global search failed — check your connection or Video Providers in Settings.");
+          gs.needsSettings = true;
+          toast(gs.error, "error");
+        } finally {
+          gs.loading = false;
+          renderVideos(container);
+        }
+      };
 
       container.querySelectorAll("[data-vid-mode]").forEach((b) => b.addEventListener("click", () => {
         gs.mode = b.getAttribute("data-vid-mode");
@@ -3083,47 +3842,21 @@
       container.querySelector("#vs-vid-import-zd")?.addEventListener("click", () => openZeroDriveImportPicker(activeWorkspace()));
       container.querySelector("#vs-vid-add-url")?.addEventListener("click", () => openAddVideoUrlModal(() => renderVideos(container)));
       container.querySelector("#vs-vid-channels")?.addEventListener("click", () => navigate("channels"));
+      container.querySelector("#vs-gs-open-settings")?.addEventListener("click", () => navigate("settings"));
       container.querySelectorAll("[data-gs-plat]").forEach((b) => b.addEventListener("click", () => {
         const plat = b.getAttribute("data-gs-plat");
         gs.platform = plat;
-        if (plat === "instagram" || plat === "tiktok" || plat === "facebook") {
-          gs.deepMcp = true;
+        const currentInput = (container.querySelector("#vs-gs-query")?.value || gs.query || "").trim();
+        if (currentInput) {
+          runGlobalSearch(currentInput);
+        } else {
+          renderVideos(container);
         }
-        renderVideos(container);
       }));
-      container.querySelector("#vs-gs-deep-mcp")?.addEventListener("change", (e) => {
-        gs.deepMcp = Boolean(e.target.checked);
-      });
       container.querySelector("#vs-gs-sort")?.addEventListener("change", (e) => {
         gs.sort = e.target.value;
         renderVideos(container);
       });
-
-      const runGlobalSearch = async (queryText) => {
-        const q = (queryText || "").trim();
-        if (!q) return;
-        gs.query = q;
-        gs.loading = true;
-        gs.note = "";
-        renderVideos(container);
-        try {
-          const res = await apiPost("/api/videos/global-search", {
-            query: q,
-            platform: gs.platform,
-            limit: 24,
-            deepMcp: Boolean(gs.deepMcp),
-          });
-          gs.items = Array.isArray(res?.items) ? res.items : [];
-          gs.sources = Array.isArray(res?.sources) ? res.sources : [];
-          gs.note = res?.note || `Found ${gs.items.length} public videos.`;
-        } catch (err) {
-          gs.note = err.message || "Global search failed — check your connection and try again.";
-          toast(gs.note, "error");
-        } finally {
-          gs.loading = false;
-          renderVideos(container);
-        }
-      };
 
       container.querySelector("#vs-gs-form")?.addEventListener("submit", (e) => {
         e.preventDefault();
@@ -3135,16 +3868,47 @@
         const normList = sortedGlobal.map((r) => normalizeRow(r, st.breakdownOverrides));
         bindVideoCardClicks(gsGrid, normList);
         const byCode = new Map(normList.map((r) => [r.shortCode, r]));
+
+        gsGrid.querySelectorAll("[data-gs-analyze]").forEach((b) => b.addEventListener("click", () => {
+          const sc = b.getAttribute("data-gs-analyze");
+          const item = byCode.get(sc);
+          if (!item) return;
+          openVideoBreakdown(item, normList, { autoAnalyze: true });
+        }));
+
+        gsGrid.querySelectorAll("[data-gs-track-creator]").forEach((b) => b.addEventListener("click", async () => {
+          const sc = b.getAttribute("data-gs-track-creator");
+          const item = byCode.get(sc);
+          if (!item) return;
+          const handle = String(item.creator_username || item.creator_handle || "").replace(/^@+/, "");
+          if (isGenericPlaceholderHandle(handle)) return;
+          b.disabled = true;
+          b.textContent = "Adding…";
+          await trackCreatorInWorkspace({
+            handle,
+            name: item.creator_name || handle,
+            platform: getPlatform(item),
+            url: item.creatorUrl || "",
+          }, true);
+          renderVideos(container);
+        }));
+
         gsGrid.querySelectorAll("[data-gs-save]").forEach((b) => b.addEventListener("click", () => {
           const sc = b.getAttribute("data-gs-save");
           const item = byCode.get(sc);
           if (!item) return;
           const cur = getStudioState();
           const nextAdded = [item, ...cur.addedVideos.filter((x) => x.shortCode !== sc)];
+          if (typeof OL.addSingleVideo === "function") OL.addSingleVideo(item);
           updateStudioState({ addedVideos: nextAdded });
           toast(`Saved @${item.creator_username} video into ${activeWorkspace().name}`, "success");
           renderVideos(container);
         }));
+      }
+
+      const wsGrid = container.querySelector("#vs-gs-ws-grid");
+      if (wsGrid && wsMatchesNorm.length) {
+        bindVideoCardClicks(wsGrid, wsMatchesNorm);
       }
       return;
     }
@@ -6023,18 +6787,29 @@
   const chanState = {
     tab: "suggested",
     query: "",
-    platform: "youtube",
+    platform: "all",
     size: "all",
     loading: false,
+    searched: false,
     results: [],
+    workspaceMatches: [],
     note: "",
+    error: "",
+    diagnostics: null,
+    sources: [],
+    needsSettings: false,
     loadedSuggested: false,
     lookalikeSeed: "",
     lookalikeCustom: "",
     lookalikePlatform: "all",
     lookalikeLoading: false,
+    lookalikeSearched: false,
     lookalikeResults: [],
+    lookalikeWorkspaceMatches: [],
     lookalikeNote: "",
+    lookalikeError: "",
+    lookalikeDiagnostics: null,
+    lookalikeNeedsSettings: false,
     brandQuery: "",
     brandPlatform: "all",
     brandLoading: false,
@@ -6050,21 +6825,36 @@
       return;
     }
     chanState.lookalikeLoading = true;
+    chanState.lookalikeSearched = true;
     chanState.lookalikeNote = "";
+    chanState.lookalikeError = "";
+    chanState.lookalikeDiagnostics = null;
+    chanState.lookalikeNeedsSettings = false;
     renderChannels(container, true);
     try {
-      const res = await apiPost("/api/research/lookalikes", {
+      const lookPlatRaw = chanState.lookalikePlatform || "all";
+      const lookPlat = lookPlatRaw === "youtube_shorts" ? "youtube" : lookPlatRaw;
+      const res = await apiPost("/api/creators/lookalikes", {
         seed,
-        platform: chanState.lookalikePlatform || "all",
+        platform: lookPlat,
+        workspaceId: activeWorkspace().id,
         limit: 12,
       });
-      const list = Array.isArray(res?.creators) ? res.creators.slice() : [];
+      const split = splitPublicAndWorkspaceCreators(res);
+      const list = split.publicCreators.slice();
       list.sort((a, b) => Number(b.medianViews || 0) - Number(a.medianViews || 0));
       chanState.lookalikeResults = list;
-      chanState.lookalikeNote = res?.note || `Ranked ${list.length} lookalike creator${list.length === 1 ? "" : "s"} by Median Views (not follower count).`;
+      chanState.lookalikeWorkspaceMatches = split.workspaceMatches;
+      chanState.lookalikeDiagnostics = res?.diagnostics || null;
+      chanState.lookalikeNeedsSettings = Boolean(res?.requiresApify || res?.apifyRequired || res?.diagnostics?.needsApifyKey || res?.diagnostics?.requiresApify);
+      chanState.lookalikeError = res?.ok === false ? readableText(res?.error || res?.message, "Lookalike search failed.") : readableText(res?.error, "");
+      chanState.lookalikeNote = res?.note || `Ranked ${list.length} live public lookalike creator${list.length === 1 ? "" : "s"} by Median Views (not follower count).`;
     } catch (err) {
-      chanState.lookalikeNote = err.message || "Could not reach /api/research/lookalikes";
-      toast(chanState.lookalikeNote, "error");
+      chanState.lookalikeResults = [];
+      chanState.lookalikeWorkspaceMatches = [];
+      chanState.lookalikeError = readableText(err, "Could not reach /api/creators/lookalikes");
+      chanState.lookalikeNeedsSettings = true;
+      toast(chanState.lookalikeError, "error");
     } finally {
       chanState.lookalikeLoading = false;
       renderChannels(container, true);
@@ -6132,23 +6922,40 @@
 
   async function runChannelDiscovery(container) {
     chanState.loading = true;
+    chanState.searched = true;
+    chanState.note = "";
+    chanState.error = "";
+    chanState.diagnostics = null;
+    chanState.needsSettings = false;
     renderChannels(container, true);
     try {
       const mode = chanState.tab === "describe" ? "describe" : chanState.tab === "search" ? "search" : "suggested";
       const q = chanState.size !== "all" && chanState.tab === "describe"
         ? `${chanState.query} ${chanState.size} channel`.trim()
         : chanState.query.trim();
+      const discPlatRaw = chanState.platform || "all";
+      const discPlat = discPlatRaw === "youtube_shorts" ? "youtube" : discPlatRaw;
       const qs = new URLSearchParams({
         mode,
-        platform: chanState.platform || "youtube",
+        platform: discPlat,
         q,
+        workspaceId: activeWorkspace().id,
         limit: "12",
       });
-      const res = await apiGet(`/api/creators/discover?${qs.toString()}`);
-      chanState.results = Array.isArray(res.creators) ? res.creators : [];
-      chanState.note = res.note || "";
+      const res = await apiGet(`/api/discover/creators?${qs.toString()}`);
+      const split = splitPublicAndWorkspaceCreators(res);
+      chanState.results = split.publicCreators;
+      chanState.workspaceMatches = split.workspaceMatches;
+      chanState.sources = Array.isArray(res?.sources) ? res.sources : (res?.engine ? [res.engine] : []);
+      chanState.diagnostics = res?.diagnostics || null;
+      chanState.needsSettings = Boolean(res?.requiresApify || res?.apifyRequired || res?.diagnostics?.needsApifyKey || res?.diagnostics?.requiresApify);
+      chanState.error = res?.ok === false ? readableText(res?.error || res?.message, "Creator discovery failed.") : readableText(res?.error, "");
+      chanState.note = res?.note || "";
     } catch (err) {
-      chanState.note = err.message || "Could not reach /api/creators/discover";
+      chanState.results = [];
+      chanState.workspaceMatches = [];
+      chanState.error = readableText(err, "Could not reach /api/discover/creators");
+      chanState.needsSettings = true;
     } finally {
       chanState.loading = false;
       renderChannels(container, true);
@@ -6261,39 +7068,65 @@
                     ${creators.map((c) => `<option value="@${esc(c.username)}" ${chanState.lookalikeSeed === "@" + c.username ? "selected" : ""}>@${esc(c.username)} (${esc(platformLabel(c.platform || "instagram"))})</option>`).join("")}
                   </select>
                   <input type="text" id="vs-ch-look-custom" value="${esc(chanState.lookalikeCustom)}" placeholder="Or type any @handle or niche seed (e.g. @alexhormozi or B2B AI founders)…" />
-                  <select id="vs-ch-look-plat" class="vs-select">
-                    <option value="all" ${chanState.lookalikePlatform === "all" ? "selected" : ""}>All Platforms</option>
-                    <option value="youtube" ${chanState.lookalikePlatform === "youtube" ? "selected" : ""}>YouTube</option>
-                    <option value="tiktok" ${chanState.lookalikePlatform === "tiktok" ? "selected" : ""}>TikTok</option>
-                    <option value="instagram" ${chanState.lookalikePlatform === "instagram" ? "selected" : ""}>Instagram</option>
-                    <option value="facebook" ${chanState.lookalikePlatform === "facebook" ? "selected" : ""}>Facebook</option>
-                  </select>
                   <button type="submit" class="vs-btn vs-btn-primary" ${chanState.lookalikeLoading ? "disabled" : ""}>${chanState.lookalikeLoading ? "Finding Lookalikes…" : "Find Lookalikes"}</button>
                 </div>
-                <div class="vs-muted-xs">Lookalikes are ranked by <strong>Median Views</strong> (real distribution power), not vanity follower counts.</div>
+                <div class="vs-row-gap-xs vs-wrap" role="group" aria-label="Lookalike platform filter">
+                  ${[
+                    ["all", "All Public"],
+                    ["instagram", "Instagram Reels"],
+                    ["tiktok", "TikTok"],
+                    ["youtube_shorts", "YouTube Shorts"],
+                    ["youtube", "YouTube"],
+                    ["facebook", "Facebook"],
+                  ].map(([k, lbl]) => `<button type="button" class="vs-btn vs-btn-xs ${chanState.lookalikePlatform === k ? "vs-btn-primary" : "vs-btn-ghost"}" data-look-plat="${k}" aria-pressed="${chanState.lookalikePlatform === k}">${lbl}</button>`).join("")}
+                </div>
+                <div class="vs-muted-xs">Lookalikes are ranked by <strong>Median Views</strong> (real distribution power), not vanity follower counts — external public creators stay separate from your workspace list.</div>
               </form>
 
-              ${chanState.lookalikeNote ? `<div class="vs-muted-sm">${esc(chanState.lookalikeNote)}</div>` : ""}
+              ${(() => {
+                const laAlert = extractSearchAlert(
+                  { ok: !chanState.lookalikeError, error: chanState.lookalikeError, note: chanState.lookalikeNote, diagnostics: chanState.lookalikeDiagnostics, requiresApify: chanState.lookalikeNeedsSettings, platform: chanState.lookalikePlatform },
+                  { platform: chanState.lookalikePlatform, publicCount: chanState.lookalikeResults.length, searched: chanState.lookalikeSearched }
+                );
+                if (laAlert.show) {
+                  return `
+                    <div class="vs-card-box vs-search-alert ${esc(laAlert.tone)}" role="alert">
+                      <div class="vs-row-between vs-wrap" style="gap:10px;">
+                        <div style="flex:1;min-width:220px;">
+                          <strong>⚠ ${esc(laAlert.title)}</strong>
+                          <div class="vs-muted-sm vs-mt-4">${esc(laAlert.detail)}</div>
+                        </div>
+                        ${laAlert.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" data-ch-open-settings>⚙ Open Settings → Video Providers</button>` : ""}
+                      </div>
+                    </div>`;
+                }
+                return chanState.lookalikeNote ? `<div class="vs-muted-sm">${esc(chanState.lookalikeNote)}</div>` : "";
+              })()}
 
               <div class="vs-disc-grid">
                 ${chanState.lookalikeLoading
-                  ? `<div class="vs-empty-inline vs-span-full">Discovering lookalike creators &amp; ranking by median views…</div>`
+                  ? `<div class="vs-empty-inline vs-span-full">Discovering live public lookalike creators &amp; ranking by median views…</div>`
                   : chanState.lookalikeResults.length
                     ? chanState.lookalikeResults.map((c, i) => {
                         const h = String(c.handle || c.name || "").replace(/^@/, "").toLowerCase();
-                        const tracked = trackedSet.has(h);
+                        const tracked = Boolean(c.alreadyTracked || trackedSet.has(h));
                         const medDisp = c.medianViewsFormatted || (c.medianViews ? fmtNum(c.medianViews) : "—");
+                        const srcMeta = formatPublicSourceBadge(c);
                         return `
                           <article class="vs-disc-card vs-stack-xs">
-                            <div class="vs-row-between">
+                            <div class="vs-row-between vs-wrap" style="gap:8px;">
                               <div>
-                                <div class="vs-row-gap-xs">
+                                <div class="vs-row-gap-xs vs-wrap">
                                   <span class="vs-mono-chip">#${i + 1}</span>
                                   <strong>${esc(c.name || c.handle)}</strong>
+                                  <span class="vs-pill ${esc(srcMeta.tone)}">${srcMeta.isLive ? "● " : ""}${esc(srcMeta.label)}</span>
                                 </div>
                                 <div class="vs-muted-sm vs-mt-4">@${esc(h)} · ${esc(platformLabel(c.platform || "youtube"))}</div>
                               </div>
-                              <button type="button" class="vs-btn ${tracked ? "vs-btn-ghost" : "vs-btn-primary"} vs-btn-xs" data-look-track="${i}" ${tracked ? "disabled" : ""}>${tracked ? "✓ Tracked" : "+ Track"}</button>
+                              <div class="vs-row-gap-xs">
+                                ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener noreferrer" class="vs-btn vs-btn-ghost vs-btn-xs" style="text-decoration:none">↗ Profile</a>` : ""}
+                                <button type="button" class="vs-btn ${tracked ? "vs-btn-ghost" : "vs-btn-primary"} vs-btn-xs" data-look-track="${i}" ${tracked ? "disabled" : ""}>${tracked ? "✓ Tracked" : "+ Add Creator"}</button>
+                              </div>
                             </div>
                             <div class="vs-metric-row vs-mt-4">
                               <span class="vs-pill vs-pill-green">Med ${esc(medDisp)} views</span>
@@ -6312,6 +7145,29 @@
                       }).join("")
                     : `<div class="vs-empty-inline vs-span-full">Select a tracked creator or type a @handle / niche above to uncover high-median-view lookalikes.</div>`}
               </div>
+
+              ${!chanState.lookalikeLoading && chanState.lookalikeWorkspaceMatches.length ? `
+                <details class="vs-subcard vs-ws-matches-drawer">
+                  <summary class="vs-summary-toggle">
+                    <span>📁 Already Tracked in Workspace (${chanState.lookalikeWorkspaceMatches.length} matching creator${chanState.lookalikeWorkspaceMatches.length === 1 ? "" : "s"})</span>
+                    <span class="vs-pill vs-pill-neutral">Separate from Public Lookalikes</span>
+                  </summary>
+                  <div class="vs-disc-grid vs-mt-10">
+                    ${chanState.lookalikeWorkspaceMatches.map((c) => {
+                      const h = String(c.handle || c.name || "").replace(/^@/, "").toLowerCase();
+                      const medDisp = c.medianViewsFormatted || (c.medianViews ? fmtNum(c.medianViews) : "—");
+                      return `
+                        <article class="vs-disc-card vs-stack-xs">
+                          <div class="vs-row-between">
+                            <strong>@${esc(h)}</strong>
+                            <span class="vs-pill vs-pill-neutral">Workspace</span>
+                          </div>
+                          <div class="vs-muted-xs">${esc(platformLabel(c.platform || "instagram"))} · Med ${esc(medDisp)} views</div>
+                        </article>`;
+                    }).join("")}
+                  </div>
+                </details>
+              ` : ""}
             ` : chanState.tab === "brands" ? `
               <form id="vs-ch-brand-form" class="vs-stack-sm">
                 <div class="vs-inline-form">
@@ -6406,13 +7262,6 @@
               <form id="vs-ch-disc-form" class="vs-stack-sm">
                 <div class="vs-inline-form">
                   <input type="search" id="vs-ch-q" value="${esc(chanState.query)}" placeholder="${chanState.tab === "describe" ? "Describe the niche, style, or audience you want (e.g. solo founders teaching AI agents)…" : chanState.tab === "search" ? "Search creator name, keyword, or @handle…" : "Optional filter keyword for suggested creators…"}" />
-                  <select id="vs-ch-plat" class="vs-select">
-                    <option value="all" ${chanState.platform === "all" ? "selected" : ""}>All Platforms</option>
-                    <option value="youtube" ${chanState.platform === "youtube" ? "selected" : ""}>YouTube</option>
-                    <option value="tiktok" ${chanState.platform === "tiktok" ? "selected" : ""}>TikTok</option>
-                    <option value="instagram" ${chanState.platform === "instagram" ? "selected" : ""}>Instagram</option>
-                    <option value="facebook" ${chanState.platform === "facebook" ? "selected" : ""}>Facebook</option>
-                  </select>
                   ${chanState.tab === "describe" ? `
                     <select id="vs-ch-size" class="vs-select">
                       <option value="all" ${chanState.size === "all" ? "selected" : ""}>Any size</option>
@@ -6420,38 +7269,105 @@
                       <option value="mid" ${chanState.size === "mid" ? "selected" : ""}>Mid (50K–500K)</option>
                       <option value="large" ${chanState.size === "large" ? "selected" : ""}>Large (500K+)</option>
                     </select>` : ""}
-                  <button type="submit" class="vs-btn vs-btn-primary" ${chanState.loading ? "disabled" : ""}>${chanState.loading ? "Searching…" : "Discover"}</button>
+                  <button type="submit" class="vs-btn vs-btn-primary" ${chanState.loading ? "disabled" : ""}>${chanState.loading ? "Searching…" : "Discover Live"}</button>
+                </div>
+                <div class="vs-row-gap-xs vs-wrap" role="group" aria-label="Discover creators platform filter">
+                  ${[
+                    ["all", "All Public"],
+                    ["instagram", "Instagram Reels"],
+                    ["tiktok", "TikTok"],
+                    ["youtube_shorts", "YouTube Shorts"],
+                    ["youtube", "YouTube"],
+                    ["facebook", "Facebook"],
+                  ].map(([k, lbl]) => `<button type="button" class="vs-btn vs-btn-xs ${chanState.platform === k ? "vs-btn-primary" : "vs-btn-ghost"}" data-ch-plat="${k}" aria-pressed="${chanState.platform === k}">${lbl}</button>`).join("")}
                 </div>
               </form>
 
-              ${chanState.note ? `<div class="vs-muted-sm">${esc(chanState.note)}</div>` : ""}
+              ${(() => {
+                const discAlert = extractSearchAlert(
+                  { ok: !chanState.error, error: chanState.error, note: chanState.note, diagnostics: chanState.diagnostics, requiresApify: chanState.needsSettings, platform: chanState.platform },
+                  { platform: chanState.platform, publicCount: chanState.results.length, searched: chanState.searched }
+                );
+                if (discAlert.show) {
+                  return `
+                    <div class="vs-card-box vs-search-alert ${esc(discAlert.tone)}" role="alert">
+                      <div class="vs-row-between vs-wrap" style="gap:10px;">
+                        <div style="flex:1;min-width:220px;">
+                          <strong>⚠ ${esc(discAlert.title)}</strong>
+                          <div class="vs-muted-sm vs-mt-4">${esc(discAlert.detail)}</div>
+                        </div>
+                        ${discAlert.needsSettings ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-sm" data-ch-open-settings>⚙ Open Settings → Video Providers</button>` : ""}
+                      </div>
+                    </div>`;
+                }
+                return chanState.note ? `<div class="vs-muted-sm">${esc(chanState.note)}</div>` : "";
+              })()}
 
               <div class="vs-disc-grid">
                 ${chanState.loading
-                  ? `<div class="vs-empty-inline">Discovering live creator profiles…</div>`
+                  ? `<div class="vs-empty-inline vs-span-full">Discovering live public creator profiles…</div>`
                   : chanState.results.length
                     ? chanState.results.map((c, i) => {
-                        const h = String(c.handle || "").replace(/^@/, "").toLowerCase();
-                        const tracked = trackedSet.has(h);
+                        const h = String(c.handle || c.username || "").replace(/^@/, "").toLowerCase();
+                        const tracked = Boolean(c.alreadyTracked || trackedSet.has(h));
+                        const srcMeta = formatPublicSourceBadge(c);
                         return `
-                          <article class="vs-disc-card">
-                            <div class="vs-row-between">
-                              <div>
-                                <strong>${esc(c.name || c.handle)}</strong>
-                                <div class="vs-muted-sm">@${esc(h)} · ${esc(platformLabel(c.platform || "youtube"))}</div>
+                          <article class="vs-disc-card vs-stack-xs">
+                            <div class="vs-row-between vs-wrap" style="gap:8px;">
+                              <div class="vs-row-gap-xs" style="min-width:0;">
+                                ${c.thumbUrl ? `<img src="${esc(c.thumbUrl)}" alt="" class="vs-creator-avatar" loading="lazy" onerror="this.style.display='none'" />` : ""}
+                                <div style="min-width:0;">
+                                  <div class="vs-row-gap-xs vs-wrap">
+                                    <strong>${esc(c.name || c.handle)}</strong>
+                                    <span class="vs-pill ${esc(srcMeta.tone)}">${srcMeta.isLive ? "● " : ""}${esc(srcMeta.label)}</span>
+                                  </div>
+                                  <div class="vs-muted-sm vs-mt-4">@${esc(h)} · ${esc(platformLabel(c.platform || "youtube"))}</div>
+                                </div>
                               </div>
-                              <button type="button" class="vs-btn ${tracked ? "vs-btn-ghost" : "vs-btn-primary"} vs-btn-xs" data-track-idx="${i}" ${tracked ? "disabled" : ""}>${tracked ? "✓ Tracked" : "+ Track"}</button>
+                              <div class="vs-row-gap-xs">
+                                ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener noreferrer" class="vs-btn vs-btn-ghost vs-btn-xs" style="text-decoration:none">↗ Profile</a>` : ""}
+                                <button type="button" class="vs-btn ${tracked ? "vs-btn-ghost" : "vs-btn-primary"} vs-btn-xs" data-track-idx="${i}" ${tracked ? "disabled" : ""}>${tracked ? "✓ Tracked" : "+ Add Creator"}</button>
+                              </div>
                             </div>
-                            <p class="vs-muted-sm vs-mt-6">${esc(c.description || c.niche || "")}</p>
-                            <div class="vs-metric-row vs-mt-8">
-                              ${c.followers ? `<span class="vs-pill vs-pill-neutral">${esc(c.followers)} followers</span>` : ""}
-                              ${c.medianViewsFormatted ? `<span class="vs-pill vs-pill-blue">Med ${esc(c.medianViewsFormatted)}</span>` : ""}
+                            ${(c.description || c.bio) ? `<p class="vs-muted-sm vs-mt-4">${esc(c.description || c.bio)}</p>` : ""}
+                            <div class="vs-metric-row vs-mt-4">
+                              ${c.followers ? `<span class="vs-pill vs-pill-neutral">${esc(typeof c.followers === "number" ? fmtNum(c.followers) : c.followers)} followers</span>` : ""}
+                              ${c.medianViewsFormatted || c.medianViews ? `<span class="vs-pill vs-pill-blue">Med ${esc(c.medianViewsFormatted || fmtNum(c.medianViews))}</span>` : ""}
                               ${c.niche ? `<span class="vs-pill vs-pill-yellow">${esc(c.niche)}</span>` : ""}
                             </div>
+                            ${c.topVideoTitle ? `
+                              <div class="vs-muted-xs vs-mt-4">
+                                Top clip: ${c.topVideoUrl
+                                  ? `<a href="${esc(c.topVideoUrl)}" target="_blank" rel="noopener noreferrer" class="vs-link-sm">${esc(c.topVideoTitle)} ↗</a>`
+                                  : `<span>${esc(c.topVideoTitle)}</span>`}
+                              </div>
+                            ` : ""}
                           </article>`;
                       }).join("")
-                    : `<div class="vs-empty-inline">Run a search or browse Suggested creators to start tracking.</div>`}
+                    : `<div class="vs-empty-inline vs-span-full">Run a live search or browse Suggested creators above — external creators stay cleanly separate from your workspace watchlist.</div>`}
               </div>
+
+              ${!chanState.loading && chanState.workspaceMatches.length ? `
+                <details class="vs-subcard vs-ws-matches-drawer">
+                  <summary class="vs-summary-toggle">
+                    <span>📁 Already Tracked in Workspace (${chanState.workspaceMatches.length} matching creator${chanState.workspaceMatches.length === 1 ? "" : "s"})</span>
+                    <span class="vs-pill vs-pill-neutral">Separate from Live Public Discovery</span>
+                  </summary>
+                  <div class="vs-disc-grid vs-mt-10">
+                    ${chanState.workspaceMatches.map((c) => {
+                      const h = String(c.handle || c.username || "").replace(/^@/, "").toLowerCase();
+                      return `
+                        <article class="vs-disc-card vs-stack-xs">
+                          <div class="vs-row-between">
+                            <strong>@${esc(h)}</strong>
+                            <span class="vs-pill vs-pill-neutral">Workspace</span>
+                          </div>
+                          <div class="vs-muted-xs">${esc(platformLabel(c.platform || "instagram"))}${c.followers ? ` · ${esc(typeof c.followers === "number" ? fmtNum(c.followers) : c.followers)} followers` : ""}</div>
+                        </article>`;
+                    }).join("")}
+                  </div>
+                </details>
+              ` : ""}
             `}
           </section>
 
@@ -6485,10 +7401,22 @@
       else renderChannels(container, true);
     }));
 
+    container.querySelectorAll("[data-ch-open-settings]").forEach((b) => b.addEventListener("click", () => navigate("settings")));
+
+    container.querySelectorAll("[data-ch-plat]").forEach((b) => b.addEventListener("click", () => {
+      chanState.platform = b.getAttribute("data-ch-plat") || "all";
+      const curInput = container.querySelector("#vs-ch-q");
+      if (curInput) chanState.query = curInput.value || "";
+      if (chanState.tab === "suggested" || chanState.query.trim()) {
+        runChannelDiscovery(container);
+      } else {
+        renderChannels(container, true);
+      }
+    }));
+
     container.querySelector("#vs-ch-disc-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
       chanState.query = container.querySelector("#vs-ch-q")?.value || "";
-      chanState.platform = container.querySelector("#vs-ch-plat")?.value || "youtube";
       const sz = container.querySelector("#vs-ch-size");
       if (sz) chanState.size = sz.value;
       runChannelDiscovery(container);
@@ -6524,11 +7452,22 @@
         if (customInp) customInp.value = "";
       }
     });
+    container.querySelectorAll("[data-look-plat]").forEach((b) => b.addEventListener("click", () => {
+      chanState.lookalikePlatform = b.getAttribute("data-look-plat") || "all";
+      const seedEl = container.querySelector("#vs-ch-look-seed");
+      const customEl = container.querySelector("#vs-ch-look-custom");
+      if (seedEl) chanState.lookalikeSeed = seedEl.value || "";
+      if (customEl) chanState.lookalikeCustom = customEl.value || "";
+      if ((chanState.lookalikeCustom || chanState.lookalikeSeed || "").trim()) {
+        runLookalikeSearch(container);
+      } else {
+        renderChannels(container, true);
+      }
+    }));
     container.querySelector("#vs-ch-look-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
       chanState.lookalikeSeed = container.querySelector("#vs-ch-look-seed")?.value || "";
       chanState.lookalikeCustom = container.querySelector("#vs-ch-look-custom")?.value || "";
-      chanState.lookalikePlatform = container.querySelector("#vs-ch-look-plat")?.value || "all";
       runLookalikeSearch(container);
     });
     container.querySelectorAll("[data-look-track]").forEach((b) => b.addEventListener("click", async () => {
@@ -7173,9 +8112,13 @@
       overallDelta: Number(a.overallScore || 0) - Number(p.overallScore || 0),
       scoresDelta: {},
     };
+    const mcA = curVer?.modalityCoverage || draft?.modalityCoverage || null;
+    const mcP = prevVer?.modalityCoverage || null;
     ["hook", "pacing", "audio", "visuals", "cta"].forEach((k) => {
-      if (a.scores?.[k] != null && p.scores?.[k] != null) {
-        delta.scoresDelta[k] = Number(a.scores[k]) - Number(p.scores[k]);
+      const dimA = resolveDimensionScore(k, a.scores?.[k], a.dimensionMeta, mcA);
+      const dimP = resolveDimensionScore(k, p.scores?.[k], p.dimensionMeta, mcP);
+      if (dimA.inspected && dimP.inspected && dimA.score != null && dimP.score != null) {
+        delta.scoresDelta[k] = dimA.score - dimP.score;
       }
     });
     return delta;
@@ -7253,26 +8196,32 @@
           </section>`;
       }
 
-      const overall = Number(analysis.overallScore || 0);
+      const overall = Number(analysis.overallScore ?? analysis.calibration?.calibratedScore ?? 0);
       const overallTone = overall >= 78 ? "vs-score-high" : overall >= 58 ? "vs-score-mid" : "vs-score-low";
       const scores = analysis.scores || {};
+      const dimMeta = analysis.dimensionMeta || activeVersionObj.dimensionMeta || null;
+      const mc = activeVersionObj.modalityCoverage || activeDraft.modalityCoverage || {};
       const reportMode = (analysis.analysisMode || activeDraft.analysisMode || analyzerState.analysisMode || "organic").toLowerCase();
       const adRubric = analysis.adRubric || null;
       const convSig = analysis.conversionSignals || null;
-      const partMeters = reportMode === "ad"
+      const sourceReelFallback = activeDraft.sourceShortCode
+        ? (getWorkspaceRows().find((r) => r.shortCode === activeDraft.sourceShortCode) || { shortCode: activeDraft.sourceShortCode })
+        : null;
+      const azCal = resolveCalibrationContext(analysis, sourceReelFallback);
+      const partSpecs = reportMode === "ad"
         ? [
-            ["Thumbstop (0–3s)", Number(adRubric?.thumbstop ?? scores.hook ?? 0)],
-            ["Hold (3–10s)", Number(adRubric?.hold ?? scores.pacing ?? 0)],
-            ["Offer Clarity", Number(adRubric?.offerClarity ?? scores.audio ?? 0)],
-            ["Proof & Visuals", Number(adRubric?.proofStack ?? scores.visuals ?? 0)],
-            ["Direct CTA", Number(adRubric?.directCta ?? scores.cta ?? 0)],
+            ["Thumbstop (0–3s)", adRubric?.thumbstop != null ? "thumbstop" : "hook", adRubric?.thumbstop ?? scores.hook],
+            ["Hold (3–10s)", adRubric?.hold != null ? "hold" : "pacing", adRubric?.hold ?? scores.pacing],
+            ["Offer Clarity", adRubric?.offerClarity != null ? "offerClarity" : "audio", adRubric?.offerClarity ?? scores.audio],
+            ["Proof & Visuals", adRubric?.proofStack != null ? "proofStack" : "visuals", adRubric?.proofStack ?? scores.visuals],
+            ["Direct CTA", adRubric?.directCta != null ? "directCta" : "cta", adRubric?.directCta ?? scores.cta],
           ]
         : [
-            ["Hook", Number(scores.hook ?? 0)],
-            ["Pacing", Number(scores.pacing ?? 0)],
-            ["Audio", Number(scores.audio ?? 0)],
-            ["Visuals", Number(scores.visuals ?? 0)],
-            ["CTA", Number(scores.cta ?? 0)],
+            ["Hook", "hook", scores.hook],
+            ["Pacing", "pacing", scores.pacing],
+            ["Audio", "audio", scores.audio],
+            ["Visuals", "visuals", scores.visuals],
+            ["CTA", "cta", scores.cta],
           ];
       const timeline = Array.isArray(analysis.timeline) ? analysis.timeline : [];
       const activeMt = activeVersionObj.mediaTelemetry || activeDraft.mediaTelemetry || null;
@@ -7381,22 +8330,9 @@
               </div>
             ` : ""}
 
-            <div class="vs-az-meters-grid">
-              ${partMeters.map(([label, val]) => {
-                const clamped = Math.min(100, Math.max(0, Math.round(val)));
-                const fillTone = clamped >= 78 ? "var(--green,#15803d)" : clamped >= 58 ? "var(--gold,#ffc71d)" : "var(--amber,#b45309)";
-                return `
-                  <div class="vs-az-meter">
-                    <div class="vs-row-between">
-                      <span class="vs-eyebrow">${esc(label)}</span>
-                      <strong class="vs-mono-chip">${clamped}</strong>
-                    </div>
-                    <div class="vs-bar-track vs-mt-6">
-                      <div class="vs-bar-fill" style="width:${Math.max(4, clamped)}%;background:${fillTone}"></div>
-                    </div>
-                  </div>`;
-              }).join("")}
-            </div>
+            ${renderCalibrationAndViralCard(analysis, sourceReelFallback, { showScore: false, copyAttr: "data-az-copy-formula" })}
+
+            ${renderDimensionMetersGrid(partSpecs, dimMeta, mc)}
 
             ${adRubric ? `
               <div class="vs-subcard vs-stack-xs">
@@ -7517,7 +8453,7 @@
 
             ${analysis.summary ? `
               <div class="vs-summary-card">
-                <div class="vs-eyebrow">Pre-Post Verdict</div>
+                <div class="vs-eyebrow">${azCal.isProvenOutlier ? "Published Outlier Reverse-Engineering — Verdict" : azCal.isPublished ? "Published Performance Verdict" : "Blind Pre-Post Audit Verdict"}</div>
                 <p>${esc(sanitizeLabel(analysis.summary))}</p>
               </div>
             ` : ""}
@@ -7640,8 +8576,8 @@
 
           <section class="vs-card-box vs-stack-md">
             <div>
-              <div class="vs-eyebrow">Actionable Edit List</div>
-              <h3 class="vs-h2 vs-mt-4">Fix Before Posting</h3>
+              <div class="vs-eyebrow">${azCal.isProvenOutlier ? "Replicate &amp; Scale" : "Actionable Edit List"}</div>
+              <h3 class="vs-h2 vs-mt-4">${azCal.isProvenOutlier ? "Surgical 10% Upside Refinements" : "Fix Before Posting"}</h3>
             </div>
             ${fixes.length ? `
               <div class="vs-stack-sm">
@@ -8204,6 +9140,7 @@
           analysisMode: analyzerState.analysisMode,
           conversionGoal: analyzerState.conversionGoal,
           twoPass: analyzerState.twoPass,
+          shortCode: knownDraft?.sourceShortCode || undefined,
           draftMeta: knownDraft || undefined,
           zeroDrivePath: knownVer?.mediaRef?.path || knownVer?.objectKey || undefined,
           driveId: knownVer?.mediaRef?.drive_id || undefined,
@@ -8421,11 +9358,26 @@
             throw new Error(extractHttpErr(upRes || {}, 500, "/api/analyzer/upload"));
           }
         } else {
+          const pickedClip = clips.find((c) => c.shortCode === analyzerState.selectedClipCode) || null;
           upRes = await apiPost("/api/analyzer/upload", {
             shortCode: analyzerState.selectedClipCode,
             workspaceId: ws.id,
             analysisMode: analyzerState.analysisMode,
             parentDraftId: analyzerState.parentDraftId || undefined,
+            reel: pickedClip ? {
+              shortCode: pickedClip.shortCode,
+              platform: pickedClip.platform,
+              url: pickedClip.url || "",
+              creator_username: pickedClip.creator_username || "",
+              caption: pickedClip.caption || "",
+              hook: pickedClip.hook || "",
+              transcript: pickedClip.transcript || "",
+              plays: Number(pickedClip.plays || 0),
+              likes: Number(pickedClip.likes || 0),
+              comments: Number(pickedClip.comments || 0),
+              ratio: Number(pickedClip.ratio || 0),
+              engRatePct: Number(pickedClip.engRatePct || 0),
+            } : undefined,
           });
           if (!upRes || (!upRes.ok && !upRes.draftId)) {
             throw new Error(extractHttpErr(upRes, 400, "/api/analyzer/upload"));
@@ -8517,6 +9469,11 @@
     container.querySelectorAll("[data-az-copy-cta]").forEach((btn) => btn.addEventListener("click", () => {
       const cta = (analysis?.rewrittenCtas || [])[Number(btn.getAttribute("data-az-copy-cta"))];
       if (cta) copyText(typeof cta === "string" ? cta : (cta.text || cta.cta || ""), "Rewritten CTA copied");
+    }));
+
+    container.querySelectorAll("[data-az-copy-formula]").forEach((btn) => btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-az-copy-formula") || "";
+      if (val) copyText(val, "Stealable formula copied");
     }));
   }
 
@@ -8636,6 +9593,7 @@
 
       .vs-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
       .vs-bd-shell .vs-pill { white-space: normal; word-break: break-word; max-width: 100%; line-height: 1.35; border-radius: 12px; }
+      .vs-bd-header .vs-pill, .vs-bd-header .vs-plat-pill { white-space: nowrap; word-break: normal; flex-shrink: 0; border-radius: 999px; }
       .vs-pill-green { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); }
       .vs-pill-blue { background: var(--blue-soft, rgba(29,78,216,0.11)); color: var(--blue, #1d4ed8); }
       .vs-pill-amber { background: var(--amber-soft, rgba(180,83,9,0.12)); color: var(--amber, #b45309); }
@@ -8880,6 +9838,32 @@
       .vs-brand-eng-box { flex: 1; min-width: 210px; max-width: 340px; padding: 10px 12px; border-radius: 10px; background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); }
       .vs-receipt-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 10px; border-radius: 8px; background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); font-size: 12.5px; }
 
+      /* Live Public Search & Calibrated Outlier UI */
+      .vs-public-card-wrap { display: flex; flex-direction: column; gap: 8px; }
+      .vs-public-card-wrap .vs-video-card { flex: 1; }
+      .vs-live-source-badge { position: absolute; top: 10px; left: 10px; z-index: 3; display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.02em; backdrop-filter: blur(4px); white-space: nowrap; }
+      .vs-pill-live-ig { background: rgba(192,38,211,0.14); color: #a21caf; border: 1px solid rgba(192,38,211,0.28); }
+      [data-theme="dark"] .vs-pill-live-ig { color: #e879f9; border-color: rgba(232,121,249,0.35); }
+      .vs-live-source-badge.vs-pill-live-ig { background: rgba(162,28,175,0.92); color: #fff; border-color: rgba(255,255,255,0.25); }
+      .vs-pill-live-tt { background: var(--surface-2, rgba(17,24,39,0.1)); color: var(--ink, #111827); border: 1px solid var(--border-strong, rgba(17,24,39,0.2)); }
+      .vs-live-source-badge.vs-pill-live-tt { background: rgba(17,24,39,0.92); color: #fff; border-color: rgba(255,255,255,0.25); }
+      .vs-pill-live-yt { background: rgba(220,38,38,0.12); color: #b91c1c; border: 1px solid rgba(220,38,38,0.26); }
+      [data-theme="dark"] .vs-pill-live-yt { color: #f87171; border-color: rgba(248,113,113,0.35); }
+      .vs-live-source-badge.vs-pill-live-yt { background: rgba(220,38,38,0.92); color: #fff; border-color: rgba(255,255,255,0.25); }
+      .vs-public-card-actions { display: flex; flex-direction: column; gap: 6px; }
+      .vs-public-card-subactions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+      .vs-public-card-subactions > * { flex: 1; text-align: center; justify-content: center; }
+      .vs-ws-matches-drawer summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-weight: 700; }
+      .vs-search-alert { border-left: 4px solid var(--amber, #b45309); }
+      .vs-creator-avatar { width: 38px; height: 38px; border-radius: 999px; object-fit: cover; flex-shrink: 0; border: 1px solid var(--border, #e7e5df); background: var(--surface, #fff); }
+      .vs-az-meter.is-uninspected { background: var(--surface-2, #f2f0ea); border-style: dashed; border-color: var(--border-strong, #d4d1c7); opacity: 0.88; }
+      .vs-uninspected-chip { font-size: 11px; font-weight: 700; color: var(--muted, #6b6a65); background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
+      .vs-bar-track-muted { background: repeating-linear-gradient(45deg, rgba(148,146,138,0.12), rgba(148,146,138,0.12) 6px, transparent 6px, transparent 12px); }
+      .vs-calibration-banner { border-radius: 14px; padding: 12px 15px; border: 1px solid var(--border, #e7e5df); background: var(--surface-2, #f2f0ea); }
+      .vs-calibration-banner.is-outlier { background: var(--green-soft, rgba(21,128,61,0.09)); border-color: var(--tier-a-border, rgba(21,128,61,0.32)); }
+      .vs-calibration-banner.is-blind { background: rgba(109,40,217,0.06); border-color: rgba(109,40,217,0.22); }
+      .vs-viral-mechanics-card { border-left: 4px solid var(--green, #15803d); }
+
       @media (max-width: 1080px) {
         .vs-kpi-grid, .vs-video-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .vs-card-grid-3, .vs-cta-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -8930,6 +9914,25 @@
     OL.registerRoute("socials", renderSocials);
     if (typeof OL.refreshSidebar === "function") OL.refreshSidebar();
   }
+
+  OL._uiHelpers = {
+    sanitizeLabel,
+    extractShortHeadline,
+    computeLocalSeoScore,
+    extractAutoTags,
+    resolveDimensionScore,
+    renderDimensionMetersGrid,
+    resolveCalibrationContext,
+    renderCalibrationAndViralCard,
+    formatPublicSourceBadge,
+    extractSearchAlert,
+    splitPublicAndWorkspaceResults,
+    splitPublicAndWorkspaceCreators,
+    isGenericPlaceholderHandle,
+    renderPublicVideoCardHtml,
+    normalizeBreakdownData,
+    getWorkspaceRowsFor,
+  };
 
   registerAllRoutes();
 })();

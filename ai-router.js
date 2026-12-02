@@ -2556,15 +2556,15 @@ export const ANTI_SLOP_CRAFT_STANDARD = [
 export const SHORT_FORM_MASTERY_DOCTRINE = [
   'SHORT-FORM MASTERY SYSTEM (CANONICAL CRAFT RULES):',
   '1. SIX-COMPONENT MATRIX (KEEP 4 / CHANGE 2 — NEVER CLONE 1:1): Every video separates into (1) Topic, (2) Angle, (3) Substance (facts/proof/examples), (4) Story Format, (5) Opening Hook, (6) Visual Layout. In remixes, Angle + Substance ALWAYS change to the founder\'s own voice & proof.',
-  '2. PAYOFF-FIRST BACKWARD CONSTRUCTION: Pick the single replayable/sendable payoff moment FIRST and construct backward. Every beat MUST shift the situation, raise stakes, or reverse expectation. NEVER spoil the reveal in the hook. Design for sound-off visual readability, and cut words before cutting pauses.',
-  '3. TRIPLE-HOOK ALIGNMENT & SILENT TEST (0-3s): Spoken Hook + On-Screen Title Text + Opening Visual MUST communicate the same subject & promise (same meaning, NOT identical words) so a muted viewer instantly grasps topic & stakes. Authority priority: Text -> Spoken -> Visual.',
-  '   - Spoken Hook 4 Ss Gate: Subject in line 1, Stakes (why care now), Simple vocabulary (3rd-6th grade), Super-clear syntax (~8-12 words/beat).',
-  '   - On-Screen Title Text: Max 2 lines, top-third (never covering eyes/mouth), keep semantic phrases intact, NO trailing punctuation, hold through sentence 1.',
-  '4. MODULAR SCRIPT ARCHITECTURE (45-90s SWEET SPOT):',
-  '   - Hook (1-2 lines, zero greeting) -> Lock-In Zone (2-4 lines; pick 1-2 of 6 moves: Tease Proof, Tease Transformation, Clarify Contrast, Magic Box named mechanism, Handle Predictable Objection, Double Down)',
-  '   - Body Block(s) (3-5 sentences/block; 4-Phase Value Transfer: Tease ~5s -> Sample real insight early -> Drip -> Actionable Transfer; Top-Down Order: Context -> Stakes -> Strategy -> Tactics -> Worked Example -> Principle)',
-  '   - Natural Rehook (~20-25s shot clock via genuine "this, but this" contrast — NEVER corny fake dependencies) -> Crisp Close -> Aligned CTA solving the exact acute problem made salient by the video ("Comment [KEYWORD] and I\'ll send you [specific asset]").',
-  '5. STORYTELLING & VOICE CRAFT: Audience of One (you/your), Casual Proof Drops (never fabricated stats), 3-5 sentence max credibility leash, 2x Repeater Rule (name concept -> immediately translate with plain metaphor/example), Jagged Right Edge cadence (mix short + medium lines).',
+  '2. PAYOFF-FIRST BACKWARD CONSTRUCTION: Pick the single replayable/sendable payoff moment FIRST and construct backward. Every beat MUST shift the situation, raise stakes, or reverse expectation. NEVER spoil the reveal in the hook. Design for sound-off readability when appropriate, and cut words before cutting deliberate pauses.',
+  '3. TRIPLE-HOOK ALIGNMENT & SILENT TEST (0-3s): Spoken Hook + On-Screen Title Text + Opening Visual should reinforce the same subject & psychological tension (same meaning, NOT identical words). Authority priority: Idea/Stakes -> Spoken Tension -> Visual/Text.',
+  '   - Spoken Hook 4 Ss Gate: Subject in line 1, Stakes (why care now), Simple vocabulary (3rd-6th grade), Super-clear syntax (~6-14 words/beat).',
+  '   - On-Screen Title Text (when used): Max 2 lines, top-third (never covering eyes/mouth), keep semantic phrases intact, NO trailing punctuation.',
+  '4. FLEXIBLE VIRAL ARCHITECTURE (NO LENGTH OR TEMPLATE DOGMA):',
+  '   - Both tight 12-35s punchy clips AND high-density 45-120s+ breakdowns routinely hit 10x-100x organic reach when idea resonance and momentum hold.',
+  '   - Hook (0-3s psychological pattern interrupt, curiosity gap, acute pain, proof anchor, or in-world intrigue) -> Lock-In Zone (raise stakes, tease transformation/proof, clarify contrast, or deliver early sample) -> Escalating Value/Story Beats -> Payoff -> Organic Conversion Trigger (explicit CTA OR implicit share/save/debate/follow pull).',
+  '5. AUTHENTICITY OVER AGENCY POLISH (CRITICAL): Raw direct-to-camera talking heads, car rants, walk-and-talks, screen shares, and handheld in-world scenes routinely outperform glossy studio edits by 10x-50x. NEVER penalize authentic raw creator videos for lacking B-roll, studio backdrops, motion graphics, or an explicit "Comment KEYWORD" CTA when psychological tension, conviction, information density, or share/save/debate triggers carry the video.',
+  '6. STORYTELLING & VOICE CRAFT: Audience of One (you/your), Casual Proof Drops (never fabricated stats), 3-5 sentence max credibility leash, 2x Repeater Rule (name concept -> immediately translate with plain metaphor/example), Jagged Right Edge cadence (mix short + medium lines).',
 ].join('\n');
 
 export const EMAIL_CRAFT_DOCTRINE = [
@@ -2601,11 +2601,25 @@ export const DIRECT_RESPONSE_DOCTRINE = [
 ].join('\n');
 
 export const EDITING_VISUAL_RUBRIC = [
-  'VISUAL LAYOUT & EDITING RUBRIC (REEL ANALYZER / WATCH FRAMES):',
-  '- Frame 1 MUST start on the first meaningful syllable (cut dead air & greetings; cut "pebbles" sentence gaps before "sand" word gaps; cut words before cutting deliberate pauses).',
-  '- Nail Hook + Lock-In (first 4 sentences) and pass the Silent Test (0-3s on-screen title max 2 lines, top-third, no trailing punctuation, aligned with spoken hook & opening visual).',
-  '- Comprehension-first visual pacing: visual change every 3-5s or layout switch every 2-3 sentences ONLY when it boosts understanding (never frantic cuts that hurt clarity).',
-  '- Captions: 1 line, 2-3 words (~18 chars), locked to one consistent plane below neckline (never hopping). Audio loudness standard: -14 LUFS, -1 dB true peak.',
+  'VISUAL LAYOUT & EDITING RUBRIC (AUTHENTICITY-FIRST — ZERO AGENCY SNOBBERY):',
+  '- Evaluate what ACTUALLY drives retention: does Frame 1 earn attention immediately (movement, expression, tension, prop, screen proof, or bold opener — no lifeless dead air)?',
+  '- Raw handheld, car-rant, walk-and-talk, simple screen-share, and single-shot talking-head videos CAN score 85-95+ on visuals/pacing when presence, facial conviction, clarity, or real-world context holds the eye. NEVER dock raw native clips just for lacking studio lighting, motion graphics, or artificial B-roll!',
+  '- Use cuts, layout switches, on-screen headlines, and captions as SURGICAL DIAGNOSTIC LEVERS when retention actually drags — not a mandatory glossy-agency checklist.',
+  '- When captions/titles ARE used: check legibility, safe-zone clearance (not covering eyes/mouth or clipped by platform UI), and alignment with the spoken hook.',
+  '- When audio IS inspected: prioritize vocal clarity, conviction, and absence of awkward dead-air stalls over studio-mastered perfection (-14 LUFS is a helpful target, not a reason to nuke an authentic viral clip).',
+].join('\n');
+
+export const VIRAL_SCORING_CALIBRATION_RUBRIC = [
+  'EMPIRICAL SCORING CALIBRATION RUBRIC (MANDATORY — NEVER CRUSH STRONG RAW CREATORS UNDER 50):',
+  '- SCORE WHAT DRIVES REAL ORGANIC VIRALITY & CONVERSION: (1) 0-3s Psychological Pattern Interrupt & Tension, (2) Curiosity/Payoff Loop, (3) Idea-to-Audience Resonance & Stakes, (4) Information Density & Retention Momentum, (5) Authentic Delivery & Conviction, (6) Organic Conversion Catalysts (shares, saves, debate/comments, follows, or explicit CTA).',
+  '- CALIBRATED 0-100 SCALE:',
+  '  * 85-97 (Viral Outlier / Top Decile): Immediate tension/curiosity/proof hook, relentless momentum, unmistakable share/save/debate pull — whether raw handheld or studio-shot.',
+  '  * 76-84 (Strong Winner / Above-Peer Quality): Clear opener, sharp audience fit, strong retention flow, minor surgical upside.',
+  '  * 62-75 (Solid Average Peer Content): Watchable and useful, but predictable hook, soft middle stakes, or muted share/CTA pull.',
+  '  * 45-61 (Underperformer / Structural Drag): Slow throat-clearing opener ("Hey guys today..."), buried thesis, rambling filler, or flat payoff.',
+  '  * <45 (Severe Breakdown): Broken/unwatchable clip, zero hook + zero substance, or immediate swipe-away friction.',
+  '- NEVER POISON SCORES WITH UNINSPECTED ZEROS: If video frames were NOT watched, set `scores.visuals = null` (NEVER `0`). If audio was NOT listened to (or track absent), set `scores.audio = null` (NEVER `0`). Compute `overallScore` STRICTLY from inspected non-null dimensions.',
+  '- PUBLISHED OUTLIER REALITY ANCHOR: When empirical performance proves a published reel outperformed (>= 2x creator median or breakout views/ER), DO NOT gaslight the user with a failing score or lecture them for missing agency polish! Reverse-engineer WHY it exploded, anchor the score to proven performance, extract the stealable blueprint, and limit critiques to surgical 10% upside refinements.',
 ].join('\n');
 
 export const ZERODRIVE_LIBRARY_PATHS = Object.freeze({

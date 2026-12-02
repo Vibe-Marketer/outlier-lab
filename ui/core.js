@@ -2377,7 +2377,24 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
           if (Number.isFinite(n)) return n;
         } catch (_) {}
       }
-      return getWorkspaceRows(w).length;
+      const targetWs = w || ws;
+      const baseRows = getWorkspaceRows(targetWs);
+      const targetBrain = targetWs && targetWs.id ? getBrain(targetWs.id) : brain;
+      const vs = targetBrain && targetBrain.videoStudio && typeof targetBrain.videoStudio === "object"
+        ? targetBrain.videoStudio
+        : {};
+      const removed = new Set((Array.isArray(vs.removedCreators) ? vs.removedCreators : []).map((h) => String(h || "").toLowerCase().replace(/^@/, "")));
+      const added = Array.isArray(vs.addedVideos) ? vs.addedVideos : [];
+      const seen = new Set();
+      [...added, ...baseRows].forEach((r) => {
+        if (!r || typeof r !== "object") return;
+        const sc = String(r.shortCode || r.id || "").trim();
+        if (!sc) return;
+        const handle = String(r.creator_handle || r.creator_username || r.handle || "").toLowerCase().replace(/^@/, "");
+        if (handle && removed.has(handle)) return;
+        seen.add(sc);
+      });
+      return seen.size;
     };
     if (optsEl) {
       optsEl.innerHTML = _workspaces

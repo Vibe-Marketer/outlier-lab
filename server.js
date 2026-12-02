@@ -16,6 +16,7 @@ import {
   EMAIL_CRAFT_DOCTRINE,
   HOOKS_CRAFT_DOCTRINE,
   SHORT_FORM_MASTERY_DOCTRINE,
+  VIRAL_SCORING_CALIBRATION_RUBRIC,
   WHITE_LABEL_RULE,
   ZERODRIVE_LIBRARY_PATHS,
   authenticateBridgeToken,
@@ -76,9 +77,16 @@ import {
   saveDurableDoc,
 } from './bridge-store.js';
 import { generateBridgeScript, getBridgeScriptInfo } from './bridge-script.js';
-import { buildGroundingPacket, normalizeWorkspaceId } from './niche-engine.js';
+import {
+  buildGroundingPacket,
+  extractCandidateShortCode,
+  lookupTrackedReelByShortCode,
+  normalizeWorkspaceId,
+} from './niche-engine.js';
 import {
   autoMatchSyncedOutcomes,
+  calibrateAnalysisScores,
+  computeEmpiricalCalibration,
   deletePrediction as deleteCoachPrediction,
   formatCoachMemoryForPrompt,
   getCoachState,
@@ -87,6 +95,7 @@ import {
   recordActualOutcome,
   runBlindBacktest,
   runPostMortem,
+  scoreRowBlind,
 } from './coach-engine.js';
 import {
   ZeroDriveStorageAdapter,
@@ -107,6 +116,7 @@ import {
   detectPlatformFromUrl,
   extractVideoShortcode,
   fetchSingleVideo,
+  resolveVideoProviderCredential,
 } from './video-extractor.js';
 import {
   analyzeKeyword,
@@ -1671,7 +1681,136 @@ function buildWatchFramesPayload({ shortCode, frames, text, engine, visionInspec
   };
 }
 
-async function finalizeAnalyzerRunResult({
+function formatRatioDisplay(rawRatio) {
+  const n = Number(rawRatio);
+  if (!Number.isFinite(n) || n <= 0) return '1.0';
+  if (n >= 10) return n.toFixed(1);
+  return n.toFixed(2).replace(/0$/, '');
+}
+
+function sanitizeRatioFloats(text) {
+  return String(text || '').replace(/(\d+)\.(\d{3,})([x×])/gi, (_m, whole, frac, unit) => {
+    const val = Number(`${whole}.${frac}`);
+    return Number.isFinite(val) ? `${formatRatioDisplay(val)}${unit}` : _m;
+  });
+}
+
+function isLikelyStubTranscript(transcript, caption = '') {
+  const tr = String(transcript || '').trim();
+  const cap = String(caption || '').trim();
+  if (!tr) return true;
+  const words = tr.split(/\s+/).filter(Boolean);
+  if (words.length <= 2) return true;
+  if (words.length <= 8 && (!cap || cap.toLowerCase().includes(tr.toLowerCase()))) return true;
+  return false;
+}
+
+async function hydrateReelEmpiricalData(input = {}, { config = null, workspaceId = 'aisimple', blindMode = false } = {}) {
+  const base = input && typeof input === 'object' ? { ...input } : {};
+  const sc = extractCandidateShortCode(
+    base.shortCode,
+    base.sourceShortCode,
+    base.filename,
+    base.originalName,
+    base.url,
+    base.title
+  );
+  const tracked = sc ? await lookupTrackedReelByShortCode(sc, { config, workspaceId }).catch(() => null) : null;
+
+  const merged = { ...base };
+  if (sc && !merged.shortCode) merged.shortCode = sc;
+  if (tracked) {
+    if (!merged.creator_username && !merged.creator && tracked.creator_username) merged.creator_username = tracked.creator_username;
+    if (!merged.platform && tracked.platform) merged.platform = tracked.platform;
+    if (!merged.url && tracked.url) merged.url = tracked.url;
+    if (!merged.caption && tracked.caption) merged.caption = tracked.caption;
+    if (!merged.title && tracked.title) merged.title = tracked.title;
+    if (!merged.hook && tracked.hook) merged.hook = tracked.hook;
+    if ((!merged.transcript || isLikelyStubTranscript(merged.transcript, merged.caption)) && tracked.transcript && tracked.transcript.length > String(merged.transcript || '').length) {
+      merged.transcript = tracked.transcript;
+    }
+    if ((!Number(merged.duration) || Number(merged.duration) <= 4.5) && tracked.duration > 0) {
+      merged.expectedDuration = tracked.duration;
+      if (!Number(merged.duration)) merged.duration = tracked.duration;
+    }
+  }
+
+  let empiricalMetrics = null;
+  if (!blindMode) {
+    const plays = Number(merged.plays ?? merged.views ?? tracked?.plays ?? 0) || 0;
+    const likes = Number(merged.likes ?? tracked?.likes ?? 0) || 0;
+    const comments = Number(merged.comments ?? tracked?.comments ?? 0) || 0;
+    const shares = Number(merged.shares ?? tracked?.shares ?? 0) || 0;
+    const saves = Number(merged.saves ?? tracked?.saves ?? 0) || 0;
+    const creatorMedianPlays = Number(merged.creatorMedianPlays ?? tracked?.creatorMedianPlays ?? 0) || 0;
+    const rawRatio = Number(merged.ratio || 0) > 0
+      ? Number(merged.ratio)
+      : Number(tracked?.ratio || 0) > 0
+        ? Number(tracked.ratio)
+        : plays > 0 && creatorMedianPlays > 0
+          ? plays / creatorMedianPlays
+          : null;
+    const engRatePct = Number(merged.engRatePct ?? merged.engRate ?? tracked?.engRatePct ?? 0) || (plays > 0 ? ((likes + comments + shares + saves) / plays) * 100 : 0);
+    if (plays > 0 || (rawRatio !== null && rawRatio > 0)) {
+      empiricalMetrics = {
+        shortCode: String(merged.shortCode || tracked?.shortCode || ''),
+        creator: String(merged.creator_username || merged.creator || tracked?.creator_username || '').replace(/^@+/, ''),
+        platform: String(merged.platform || tracked?.platform || 'instagram'),
+        plays: Math.round(plays),
+        likes: Math.round(likes),
+        comments: Math.round(comments),
+        shares: Math.round(shares),
+        saves: Math.round(saves),
+        creatorMedianPlays: Math.round(creatorMedianPlays),
+        ratio: rawRatio !== null ? Math.round(rawRatio * 100) / 100 : null,
+        engRatePct: Math.round(engRatePct * 100) / 100,
+        duration: Number(merged.expectedDuration || merged.duration || tracked?.duration || 0) || 0,
+        isCommercial: Boolean(merged.isCommercial ?? tracked?.isCommercial),
+        contentClass: String(merged.contentClass || tracked?.contentClass || 'organic'),
+      };
+    }
+  }
+
+  return { reel: merged, tracked, empiricalMetrics };
+}
+
+function buildEmpiricalPromptGuidance(empCal, { isPreviewStub = false, expectedDuration = 0 } = {}) {
+  const lines = [];
+  if (isPreviewStub) {
+    lines.push(
+      `MEDIA INTEGRITY NOTICE: The attached MP4 clip is only a short muted hover preview stub${expectedDuration > 0 ? ` (full published reel is ${expectedDuration.toFixed(1)}s)` : ''}. Evaluate the FULL video using the hydrated transcript, caption, and real empirical performance below. NEVER penalize the reel for missing audio or a 3-second clip duration, and set "scores.audio": null.`
+    );
+  }
+  if (!empCal || !empCal.isPublished) {
+    lines.push(
+      'AUDIT MODE: BLIND PRE-POST DRAFT AUDIT. Calibrate strictly on real organic/ad creative mechanics (78-95 for peer-winner quality, 62-76 for solid average peer content, <55 only for genuinely weak/boring hooks or broken retention). NEVER crush strong raw creator videos for missing agency polish.'
+    );
+    return lines.join('\n');
+  }
+  const ratioTxt = empCal.ratio !== null ? `${formatRatioDisplay(empCal.ratio)}x creator median` : 'breakout velocity';
+  if (empCal.isProvenOutlier) {
+    lines.push(
+      `AUDIT MODE: PUBLISHED PROVEN OUTLIER REVERSE-ENGINEERING (${empCal.badgeLabel} | ${empCal.plays.toLocaleString()} views | ${ratioTxt} | ${empCal.engRatePct}% ER).`,
+      `- THIS VIDEO IS EMPIRICALLY PROVEN TO WORK. NEVER gaslight the user with a failing score (<${empCal.floor || 72}/100), NEVER hedge weakly ("measures reach and cannot establish what caused it"), and NEVER lecture them for lacking studio polish, B-roll, or a scripted CTA.`,
+      `- Anchor your overallScore to proven performance (expected range ${empCal.floor || 74}-${empCal.ceiling || 96}) and REVERSE-ENGINEER WHY IT EXPLODED: diagnose the 0-3s psychological trigger, curiosity/payoff loop, idea-to-audience fit, and share/save/debate catalyst. Extract the exact stealable blueprint and limit critique to surgical 10% upside refinements.`
+    );
+  } else if (empCal.tier === 'underperformer') {
+    lines.push(
+      `AUDIT MODE: PUBLISHED UNDERPERFORMER DIAGNOSIS (${empCal.badgeLabel} | ${empCal.plays.toLocaleString()} views | ${ratioTxt} | ${empCal.engRatePct}% ER). Diagnose the exact hook, pacing, stakes, or audience-fit drag that capped reach, and give word-for-word rewrites.`
+    );
+  } else if (empCal.tier === 'commercial_boosted') {
+    lines.push(
+      `AUDIT MODE: PUBLISHED COMMERCIAL / BOOSTED POST (${empCal.plays.toLocaleString()} views | ${empCal.engRatePct}% ER). Views likely include paid distribution or sponsorship — evaluate creative conversion craft honestly without inflating organic virality.`
+    );
+  } else {
+    lines.push(
+      `AUDIT MODE: PUBLISHED PEER BENCHMARK (${empCal.badgeLabel} | ${empCal.plays.toLocaleString()} views | ${ratioTxt} | ${empCal.engRatePct}% ER). Identify what worked to hit peer baseline and the 1-2 highest-leverage shifts to push this premise into 5x+ outlier territory.`
+    );
+  }
+  return lines.join('\n');
+}
+
+export async function finalizeAnalyzerRunResult({
   draftId,
   analysisMode,
   conversionGoal,
@@ -1688,6 +1827,9 @@ async function finalizeAnalyzerRunResult({
   coachMemoryMeta = null,
   mediaTelemetry = null,
   draftFallback = null,
+  empiricalMetrics = null,
+  blindMode = false,
+  isPreviewStub = false,
 }) {
   const mt = normalizeBridgeMediaTelemetry(mediaTelemetry);
   const drafts = await loadDraftsIndex();
@@ -1703,23 +1845,97 @@ async function finalizeAnalyzerRunResult({
   const latestVer = draft && Array.isArray(draft.versions) && draft.versions.length
     ? draft.versions[draft.versions.length - 1]
     : null;
+  const effectiveEmpirical = blindMode ? null : (empiricalMetrics || draft?.empiricalMetrics || null);
+  const expectedDur = Number(draft?.expectedDuration || effectiveEmpirical?.duration || 0) || 0;
+  const effectiveIsPreviewStub = Boolean(
+    isPreviewStub ||
+      draft?.isPreviewStub ||
+      latestVer?.isPreviewStub ||
+      (mt && mt.durationSec !== null && mt.durationSec > 0 && mt.durationSec <= 4.5 && !mt.hasAudio) ||
+      (expectedDur >= 10 && mt && mt.durationSec !== null && mt.durationSec > 0 && mt.durationSec < expectedDur * 0.35)
+  );
   const effectiveHasAudio = mt ? Boolean(mt.hasAudio) : Boolean(listenedAudio);
+  const visualsInspected = Boolean(watchedVideo || visionInspected);
+  const audioInspected = Boolean(
+    !effectiveIsPreviewStub &&
+      ((listenedAudio && effectiveHasAudio) || (watchedVideo && mt && mt.hasAudio && mt.integratedLufs !== null))
+  );
   const rawScores = (parsed && (parsed.scores || parsed.dimensions)) || {};
-  const normScores = {
-    hook: Number(rawScores.hook ?? 70),
-    pacing: Number(rawScores.pacing ?? 70),
-    audio: Number(rawScores.audio ?? (effectiveHasAudio ? 70 : 0)),
-    visuals: Number(rawScores.visuals ?? (watchedVideo ? 70 : 0)),
-    cta: Number(rawScores.cta ?? 70),
+  const contentItem = {
+    title: draft?.title || '',
+    hook: draft?.hook || draft?.title || '',
+    caption: draft?.caption || latestVer?.caption || '',
+    transcript: latestVer?.transcript || draft?.transcript || '',
+    duration: expectedDur || mt?.durationSec || latestVer?.duration || 0,
   };
+  const calibrated = calibrateAnalysisScores({
+    rawScores,
+    rawOverallScore: parsed?.overallScore ?? null,
+    inspected: {
+      hook: true,
+      pacing: true,
+      audio: audioInspected,
+      visuals: visualsInspected,
+      cta: true,
+    },
+    uninspectedReasons: {
+      audio: effectiveIsPreviewStub
+        ? 'Audio track unavailable (3s muted preview stub — full audio not inspected)'
+        : !effectiveHasAudio
+          ? 'No audio track detected in clip'
+          : 'Audio track not inspected (script-only mode)',
+      visuals: 'Video frames not inspected (script-only mode)',
+    },
+    empiricalMetrics: effectiveEmpirical,
+    contentItem,
+    analysisMode,
+    blindMode: Boolean(blindMode),
+    rubricWeights: coachMemoryMeta?.rubricWeights || null,
+  });
+
+  const cleanAdRubric =
+    analysisMode === 'ad' && parsed?.adRubric && typeof parsed.adRubric === 'object'
+      ? {
+          ...parsed.adRubric,
+          thumbstop: Number.isFinite(Number(parsed.adRubric.thumbstop)) ? Number(parsed.adRubric.thumbstop) : calibrated.scores.hook,
+          hold: Number.isFinite(Number(parsed.adRubric.hold)) ? Number(parsed.adRubric.hold) : calibrated.scores.pacing,
+          offerClarity: Number.isFinite(Number(parsed.adRubric.offerClarity)) ? Number(parsed.adRubric.offerClarity) : calibrated.overallScore,
+          proofStack: visualsInspected
+            ? (Number.isFinite(Number(parsed.adRubric.proofStack)) ? Number(parsed.adRubric.proofStack) : calibrated.scores.visuals)
+            : null,
+          directCta: Number.isFinite(Number(parsed.adRubric.directCta)) ? Number(parsed.adRubric.directCta) : calibrated.scores.cta,
+        }
+      : null;
+
+  const viralTriggers = Array.isArray(parsed?.viralTriggers)
+    ? parsed.viralTriggers.map((x) => sanitizeRatioFloats(String(x || '').trim())).filter(Boolean).slice(0, 6)
+    : [];
+  const surgicalUpside = Array.isArray(parsed?.surgicalUpside)
+    ? parsed.surgicalUpside.map((x) => sanitizeRatioFloats(String(x || '').trim())).filter(Boolean).slice(0, 4)
+    : [];
+  const whyItWorked = sanitizeRatioFloats(
+    String(parsed?.whyItWorked || parsed?.viralMechanics?.whyItWorked || parsed?.summary || '').trim()
+  ).slice(0, 500);
+  const stealableFormula = sanitizeRatioFloats(
+    String(parsed?.stealableFormula || parsed?.viralMechanics?.stealableFormula || '').trim()
+  ).slice(0, 280);
+
   const analysis = {
     analysisMode,
     conversionGoal,
-    overallScore: Number(parsed?.overallScore ?? 70),
-    scores: normScores,
-    adRubric: analysisMode === 'ad' ? (parsed?.adRubric || null) : null,
+    overallScore: calibrated.overallScore,
+    scores: calibrated.scores,
+    dimensionMeta: calibrated.dimensionMeta,
+    inspectedDimensions: calibrated.inspectedDimensions,
+    uninspectedDimensions: calibrated.uninspectedDimensions,
+    calibration: calibrated.calibration,
+    whyItWorked,
+    viralTriggers,
+    stealableFormula,
+    surgicalUpside,
+    adRubric: cleanAdRubric,
     conversionSignals: analysisMode === 'organic' ? (parsed?.conversionSignals || null) : null,
-    summary: String(parsed?.summary || '').slice(0, 600),
+    summary: sanitizeRatioFloats(String(parsed?.summary || '')).slice(0, 600),
     predictedViewsRange: parsed?.predictedViewsRange || {
       low: nicheBenchmarks?.peerAnchors?.p25Views || 1500,
       high: nicheBenchmarks?.peerAnchors?.p75Views || 8500,
@@ -1745,16 +1961,19 @@ async function finalizeAnalyzerRunResult({
 
   const modalityCoverage = {
     watchedVideo: Boolean(watchedVideo),
-    listenedAudio: Boolean(listenedAudio && effectiveHasAudio),
+    listenedAudio: Boolean(audioInspected),
     visionInspected: Boolean(visionInspected),
     twoPassUsed: Boolean(twoPassUsed),
     agenticVideo: Boolean(watchedVideo && agenticVideo),
     framesInspected: watchedVideo ? 1 : 0,
     hasAudio: effectiveHasAudio,
+    isPreviewStub: effectiveIsPreviewStub,
     hasMediaTelemetry: Boolean(mt),
     durationSec: mt?.durationSec ?? null,
     cutsPer10s: mt?.cutsPer10s ?? null,
     integratedLufs: mt?.integratedLufs ?? null,
+    inspectedDimensions: calibrated.inspectedDimensions,
+    uninspectedDimensions: calibrated.uninspectedDimensions,
     engine: engineUsed,
     visionError: String(visionError || ''),
   };
@@ -1766,8 +1985,9 @@ async function finalizeAnalyzerRunResult({
     latestVer.engine = engineUsed;
     latestVer.visionInspected = Boolean(visionInspected);
     latestVer.watchedVideo = Boolean(watchedVideo);
-    latestVer.listenedAudio = Boolean(listenedAudio && effectiveHasAudio);
+    latestVer.listenedAudio = Boolean(audioInspected);
     latestVer.twoPassUsed = Boolean(twoPassUsed);
+    latestVer.isPreviewStub = effectiveIsPreviewStub;
     latestVer.modalityCoverage = modalityCoverage;
     latestVer.perceptualLedger = perceptualLedger || null;
     latestVer.mediaTelemetry = mt || latestVer.mediaTelemetry || null;
@@ -1778,6 +1998,8 @@ async function finalizeAnalyzerRunResult({
     }
     latestVer.mediaInspected = Boolean(watchedVideo);
     draft.overallScore = analysis.overallScore ?? draft.overallScore;
+    draft.calibration = calibrated.calibration;
+    if (effectiveEmpirical) draft.empiricalMetrics = effectiveEmpirical;
     draft.analysisMode = analysisMode;
     draft.conversionGoal = conversionGoal;
     draft.nicheBenchmarks = nicheBenchmarks || draft.nicheBenchmarks || null;
@@ -1798,7 +2020,7 @@ async function finalizeAnalyzerRunResult({
     engine: engineUsed,
     visionInspected: Boolean(visionInspected),
     watchedVideo: Boolean(watchedVideo),
-    listenedAudio: Boolean(listenedAudio && effectiveHasAudio),
+    listenedAudio: Boolean(audioInspected),
     twoPassUsed: Boolean(twoPassUsed),
     mediaInspected: Boolean(watchedVideo),
     modalityCoverage,
@@ -1806,6 +2028,7 @@ async function finalizeAnalyzerRunResult({
     perceptualLedger: perceptualLedger || null,
     nicheBenchmarks: draft?.nicheBenchmarks || nicheBenchmarks || null,
     coachMemoryMeta: draft?.coachMemoryMeta || coachMemoryMeta || null,
+    calibration: calibrated.calibration,
     draft: draft || null,
     analysis,
   };
@@ -1983,6 +2206,9 @@ async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
           coachMemoryMeta: meta.coachMemoryMeta || null,
           mediaTelemetry: bridgeMediaTelemetry,
           draftFallback: meta.draftSnapshot || null,
+          empiricalMetrics: meta.empiricalMetrics || null,
+          blindMode: Boolean(meta.blindMode),
+          isPreviewStub: Boolean(meta.isPreviewStub),
         });
       }
       const parsed = extractJsonFromText(text) || { summary: text };
@@ -2003,6 +2229,9 @@ async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
         coachMemoryMeta: meta.coachMemoryMeta || null,
         mediaTelemetry: bridgeMediaTelemetry,
         draftFallback: meta.draftSnapshot || null,
+        empiricalMetrics: meta.empiricalMetrics || null,
+        blindMode: Boolean(meta.blindMode),
+        isPreviewStub: Boolean(meta.isPreviewStub),
       });
     }
     default:
@@ -2820,13 +3049,23 @@ function buildFallbackBeatsFromText(fullText, durationSec = 45) {
 export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null) {
   const creator = String(reel.creator_username || reel.creator || 'creator').replace(/^@+/, '');
   const platform = String(reel.platform || 'instagram');
-  const ratio = Number(reel.ratio || 1.0) || 1.0;
+  const rawRatio = Number(reel.ratio || 0);
+  const ratio = Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : 1.0;
+  const ratioStr = formatRatioDisplay(ratio);
   const plays = Number(reel.plays || 0) || 0;
   const likes = Number(reel.likes || 0) || 0;
   const comments = Number(reel.comments || 0) || 0;
   const duration = Number(reel.duration || 0) || 0;
-  const transcript = String(reel.transcript || '').trim().slice(0, 6000);
+  const rawTranscript = String(reel.transcript || '').trim().slice(0, 6000);
   const caption = String(reel.caption || reel.title || '').trim().slice(0, 1600);
+  const stubTranscript = isLikelyStubTranscript(rawTranscript, caption);
+  const transcriptLabel = stubTranscript
+    ? (rawTranscript
+        ? `Short Hook / Caption Snippet (NOT a full spoken transcript — full audio transcript not yet captured):\n"""${rawTranscript}"""`
+        : 'Spoken Transcript:\n"""[No spoken transcript captured — reverse-engineer from caption, hook structure, and empirical performance]"""')
+    : `Spoken Transcript:\n"""${rawTranscript}"""`;
+  const empCal = computeEmpiricalCalibration(reel, { analysisMode: 'organic', blindMode: false });
+  const empiricalGuidance = buildEmpiricalPromptGuidance(empCal);
   const brainText = formatBrainContext(workspaceProfile, { maxChars: 4200 }) || 'No custom workspace profile provided — write versatile high-converting B2B creator remixes.';
 
   const system = [
@@ -2836,8 +3075,12 @@ export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null) {
     WHITE_LABEL_RULE,
     ANTI_SLOP_CRAFT_STANDARD,
     SHORT_FORM_MASTERY_DOCTRINE,
+    VIRAL_SCORING_CALIBRATION_RUBRIC,
     'FORENSIC RIGOR RULES:',
     '- EVERY beat `text`, `evidence` item, and `storyAudit.elements` entry marked "Present" MUST quote or cite exact verbatim phrases from the actual transcript/caption. NEVER fabricate quotes or claim an element is Present if it is not actually in the text!',
+    '- NEVER output weak hedging filler like "measures reach and cannot establish what caused it" or "unable to determine causality". Diagnose the concrete psychological triggers, curiosity/payoff architecture, and audience resonance mechanics directly from the text and performance context!',
+    '- NEVER dump raw multi-decimal floating point ratios (always write clean 1-decimal multiples like "' + ratioStr + 'x").',
+    '- Because this is a text-only breakdown (video frames & audio waveform were NOT directly watched/listened to), set `"audio": null` and `"visuals": null` inside `"scores"` and compute `"overallScore"` STRICTLY from `"hook"`, `"pacing"`, `"cta"`, and empirical calibration!',
     '- `hook.formula` MUST be a true reusable Mad-Lib template with `[Bracketed Slots]` parameterized directly from the video\'s real opening line.',
     '- `idea.remixes` MUST contain 3 specific, film-ready premises + opening hooks naming the active Workspace Brain\'s real Offer, Avatar, Enemy, Insider Language, and Founder Persona voice.',
     'Return ONLY ONE valid JSON object (no markdown fences, no prose outside JSON) matching the exact requested schema.',
@@ -2845,11 +3088,12 @@ export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null) {
 
   const prompt = `Analyze THIS specific video deeply. Be concrete, sharp, forensic, and cite exact verbatim phrases from the transcript/caption. Never output filler.
 
+${empiricalGuidance}
+
 VIDEO DATA:
 - Creator: @${creator} (${platform})
-- Outlier Multiple: ${ratio}x creator median | Views: ${plays} | Likes: ${likes} | Comments: ${comments} | Duration: ${duration}s
-- Spoken Transcript:
-"""${transcript || '[No spoken transcript captured — analyze from caption + context]'}"""
+- Outlier Multiple: ${ratioStr}x creator median | Views: ${plays.toLocaleString()} | Likes: ${likes.toLocaleString()} | Comments: ${comments.toLocaleString()} | Duration: ${duration}s
+- ${transcriptLabel}
 - Caption:
 """${caption}"""
 
@@ -2858,7 +3102,15 @@ ${brainText}
 
 Return ONLY ONE valid JSON object with this EXACT schema:
 {
-  "summary": "2-3 razor-sharp sentences explaining the video's thesis, retention engine, psychological mechanism, and why it hit ${ratio}x median.",
+  "overallScore": ${empCal.empiricalAnchorScore || 78},
+  "scores": { "hook": ${empCal.empiricalAnchorScore || 80}, "pacing": ${empCal.empiricalAnchorScore || 78}, "audio": null, "visuals": null, "cta": ${empCal.empiricalAnchorScore ? Math.max(72, empCal.empiricalAnchorScore - 4) : 75} },
+  "summary": "2-3 razor-sharp sentences explaining the video's thesis, retention engine, psychological mechanism, and why it hit ${ratioStr}x median.",
+  "viralMechanics": {
+    "whyItWorked": "Crisp 2-sentence psychological + algorithmic diagnosis of WHY this video broke out (or stalled) — concrete triggers, zero hedging.",
+    "viralTriggers": ["3 to 4 specific organic viral triggers actually present (e.g. 0-3s curiosity gap, concrete dollar/tool anchor, shareable/saveable framework, debate/identity tension)"],
+    "stealableFormula": "Exact 1-line replicable beat/hook structure any creator can apply to their own niche.",
+    "surgicalUpside": ["1 to 2 optional 10% upside refinements that preserve raw authenticity (never generic 'add B-roll' fluff)."]
+  },
   "topic": "Specific 2-4 word topic cluster",
   "beatsOverview": "1 crisp Video Breakdown Architecture sentence summarizing the structural progression and retention arc.",
   "beats": [
@@ -2907,6 +3159,7 @@ Return ONLY ONE valid JSON object with this EXACT schema:
     "contextAnchor": "Fully Anchored | Partially Anchored | Floating",
     "coreStory": "Advances Character | Hybrid | Information Delivery",
     "deficitScore": 6,
+    "verdict": "1 crisp sentence diagnosing character magnetism and the single highest-leverage persona upgrade.",
     "elements": {
       "origin": {"status": "Present or Absent", "evidence": "Verbatim quote if Present, or concrete note on how to inject Origin if Absent"},
       "parables": {"status": "Present or Absent", "evidence": "Verbatim quote if Present, or missing opportunity if Absent"},
@@ -2936,7 +3189,7 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
       label: String(b.label || `Beat ${idx + 1}`).trim(),
       timeRange: String(b.timeRange || b.time || '0:00').trim(),
       text: String(b.text || b.transcript || '').trim(),
-      why: String(b.why || b.purpose || b.note || '').trim(),
+      why: sanitizeRatioFloats(String(b.why || b.purpose || b.note || '').trim()),
     }))
     .filter((b) => b.text || b.why);
   if (!cleanBeats.length && fullText) {
@@ -2966,6 +3219,7 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
 
   const rawDeficit = Number(auditIn.deficitScore ?? auditIn.score);
   const deficit = Number.isFinite(rawDeficit) ? Math.max(0, Math.min(12, Math.round(rawDeficit))) : 6;
+  const magnetismScore = Math.max(0, Math.min(100, Math.round(((12 - deficit) / 12) * 100)));
 
   const auditObj = {
     characterVsPlot: String(auditIn.characterVsPlot || auditIn.archetype || 'Balanced').trim(),
@@ -2974,6 +3228,10 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
     contextAnchor: String(auditIn.contextAnchor || 'Partially Anchored').trim(),
     coreStory: String(auditIn.coreStory || 'Hybrid').trim(),
     deficitScore: deficit,
+    magnetismScore,
+    verdict: sanitizeRatioFloats(
+      String(auditIn.verdict || `${String(auditIn.characterVsPlot || auditIn.archetype || 'Balanced').trim()} delivery with ${magnetismScore}/100 persona magnetism.`).trim()
+    ),
     elements: cleanEls,
     characterRewrite: String(auditIn.characterRewrite || auditIn.notes || '').trim(),
   };
@@ -2984,12 +3242,12 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
       ? idea.evidence
       : []
   )
-    .map((x) => String(x || '').trim())
+    .map((x) => sanitizeRatioFloats(String(x || '').trim()))
     .filter(Boolean)
     .slice(0, 5);
 
   const remixesList = (Array.isArray(idea.remixes) ? idea.remixes : [])
-    .map((x) => String(x || '').trim())
+    .map((x) => sanitizeRatioFloats(String(x || '').trim()))
     .filter(Boolean)
     .slice(0, 4);
 
@@ -2998,33 +3256,87 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
     .filter(Boolean)
     .slice(0, 6);
 
-  const summary =
+  const summary = sanitizeRatioFloats(
     String(raw.summary || '').trim() ||
     String(idea.whyItWorked || idea.uniqueAngle || idea.coreAngle || '').trim() ||
-    (firstSentence ? `Breakdown centered on: "${firstSentence}"` : 'AI breakdown generated.');
+    (firstSentence ? `Breakdown centered on: "${firstSentence}"` : 'AI breakdown generated.')
+  );
 
-  const beatOverview =
+  const beatOverview = sanitizeRatioFloats(
     String(raw.beatsOverview || raw.beatOverview || '').trim() ||
     (cleanBeats.length
       ? `${cleanBeats.length}-beat retention arc progressing from ${cleanBeats[0].label} to ${cleanBeats[cleanBeats.length - 1].label}.`
-      : summary);
+      : summary)
+  );
 
   const spokenHook = String(hook.spokenHook || hook.openingLine || firstSentence || '').trim();
   const visualHook = String(hook.visualHook || vis.visualHook || 'Direct-to-camera pattern interrupt with bold 3-second headline overlay').trim();
+
+  // Empirical calibration + null-dimension safety (text breakdown never fabricates audio/visual 0s!)
+  const hasReelPerformance = Boolean(
+    (Number(reel.plays || reel.views || 0) > 0) || (Number(reel.ratio || 0) > 0)
+  );
+  const calibrated = calibrateAnalysisScores({
+    rawScores: raw.scores || {},
+    rawOverallScore: raw.overallScore ?? null,
+    inspected: {
+      hook: true,
+      pacing: true,
+      audio: Boolean(raw.listenedAudio),
+      visuals: Boolean(raw.watchedVideo || raw.visionInspected),
+      cta: true,
+    },
+    uninspectedReasons: {
+      audio: 'Audio track not inspected in text breakdown',
+      visuals: 'Video frames not inspected in text breakdown',
+    },
+    empiricalMetrics: hasReelPerformance ? reel : null,
+    contentItem: reel,
+    analysisMode: 'organic',
+    blindMode: Boolean(raw.blindMode),
+  });
+
+  const vmIn = raw.viralMechanics && typeof raw.viralMechanics === 'object' ? raw.viralMechanics : {};
+  const viralTriggers = (Array.isArray(vmIn.viralTriggers) ? vmIn.viralTriggers : Array.isArray(raw.viralTriggers) ? raw.viralTriggers : [])
+    .map((x) => sanitizeRatioFloats(String(x || '').trim()))
+    .filter(Boolean)
+    .slice(0, 6);
+  const surgicalUpside = (Array.isArray(vmIn.surgicalUpside) ? vmIn.surgicalUpside : Array.isArray(raw.surgicalUpside) ? raw.surgicalUpside : [])
+    .map((x) => sanitizeRatioFloats(String(x || '').trim()))
+    .filter(Boolean)
+    .slice(0, 4);
+  const whyItWorked = sanitizeRatioFloats(
+    String(vmIn.whyItWorked || raw.whyItWorked || idea.whyItWorked || summary).trim()
+  ).slice(0, 500);
+  const stealableFormula = sanitizeRatioFloats(
+    String(vmIn.stealableFormula || raw.stealableFormula || hook.formula || hook.madLib || '').trim()
+  ).slice(0, 280);
 
   return {
     engine: String(engine || raw.engine || 'ai'),
     analyzedAt: new Date().toISOString(),
     wordCount: fullText ? fullText.split(/\s+/).filter(Boolean).length : 0,
+    overallScore: calibrated.overallScore,
+    scores: calibrated.scores,
+    dimensionMeta: calibrated.dimensionMeta,
+    inspectedDimensions: calibrated.inspectedDimensions,
+    uninspectedDimensions: calibrated.uninspectedDimensions,
+    calibration: calibrated.calibration,
+    viralMechanics: {
+      whyItWorked,
+      viralTriggers: viralTriggers.length ? viralTriggers : tacticsList.slice(0, 4),
+      stealableFormula,
+      surgicalUpside,
+    },
     summary,
     beatOverview,
     beats: cleanBeats,
     idea: {
       topic: String(raw.topic || idea.topic || 'Growth & Strategy').trim(),
-      ideaSeed: String(idea.ideaSeed || idea.whyItWorked || summary).trim(),
-      uniqueAngle: String(idea.uniqueAngle || idea.coreAngle || summary).trim(),
-      commonBelief: String(idea.commonBelief || 'Most creators default to generic surface-level tips without concrete proof.').trim(),
-      contrarianReality: String(idea.contrarianReality || idea.coreAngle || idea.uniqueAngle || 'Specific mechanism proof and tension outperform broad advice.').trim(),
+      ideaSeed: sanitizeRatioFloats(String(idea.ideaSeed || idea.whyItWorked || summary).trim()),
+      uniqueAngle: sanitizeRatioFloats(String(idea.uniqueAngle || idea.coreAngle || summary).trim()),
+      commonBelief: sanitizeRatioFloats(String(idea.commonBelief || 'Most creators default to generic surface-level tips without concrete proof.').trim()),
+      contrarianReality: sanitizeRatioFloats(String(idea.contrarianReality || idea.coreAngle || idea.uniqueAngle || 'Specific mechanism proof and tension outperform broad advice.').trim()),
       supportingEvidence: evidenceList,
       evidence: evidenceList,
       remixes: remixesList,
@@ -3034,12 +3346,12 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
       formula: String(hook.formula || hook.madLib || 'Stop [Common Mistake] — here is how to [Desired Outcome] using [Specific Mechanism].').trim(),
       spokenHook,
       visualHook,
-      analysis: String(hook.alignmentAssessment || hook.analysis || hook.alignment || 'Align the spoken opening line with a tight 3-second visual proof frame and matching headline text.').trim(),
+      analysis: sanitizeRatioFloats(String(hook.alignmentAssessment || hook.analysis || hook.alignment || 'Align the spoken opening line with a tight 3-second visual proof frame and matching headline text.').trim()),
     },
     format: {
       category: String(fmt.category || fmt.format || 'Breakdown Explainer').trim(),
       description: String(fmt.description || 'Structured short-form explainer moving from hook tension into concrete mechanism proof and payoff.').trim(),
-      analysis: String(fmt.analysis || summary).trim(),
+      analysis: sanitizeRatioFloats(String(fmt.analysis || summary).trim()),
       tactics: tacticsList,
     },
     visual: {
@@ -3085,8 +3397,17 @@ app.post('/api/ai/breakdown', async (req, res) => {
         data.brain && typeof data.brain === 'object' ? data.brain : {}
       ),
     ]);
-    const reel = data.reel && typeof data.reel === 'object' ? { ...data.reel } : {};
-    if (data.shortCode && !reel.shortCode) reel.shortCode = String(data.shortCode);
+    const rawReel = data.reel && typeof data.reel === 'object' ? { ...data.reel } : {};
+    if (data.shortCode && !rawReel.shortCode) rawReel.shortCode = String(data.shortCode);
+    const { reel, empiricalMetrics } = await hydrateReelEmpiricalData(rawReel, { config, workspaceId: wsId });
+    if (empiricalMetrics) {
+      if (!Number(reel.plays)) reel.plays = empiricalMetrics.plays;
+      if (!Number(reel.likes)) reel.likes = empiricalMetrics.likes;
+      if (!Number(reel.comments)) reel.comments = empiricalMetrics.comments;
+      if (!Number(reel.ratio) && empiricalMetrics.ratio) reel.ratio = empiricalMetrics.ratio;
+      if (!Number(reel.creatorMedianPlays) && empiricalMetrics.creatorMedianPlays) reel.creatorMedianPlays = empiricalMetrics.creatorMedianPlays;
+      if (!Number(reel.engRatePct) && empiricalMetrics.engRatePct) reel.engRatePct = empiricalMetrics.engRatePct;
+    }
     const sc = String(data.shortCode || reel.shortCode || '').trim();
 
     try {
@@ -3116,6 +3437,12 @@ app.post('/api/ai/breakdown', async (req, res) => {
               creator_username: reel.creator_username || reel.creator || '',
               platform: reel.platform || 'instagram',
               duration: reel.duration || 0,
+              plays: Number(reel.plays || 0) || 0,
+              likes: Number(reel.likes || 0) || 0,
+              comments: Number(reel.comments || 0) || 0,
+              ratio: Number(reel.ratio || 0) || 0,
+              creatorMedianPlays: Number(reel.creatorMedianPlays || 0) || 0,
+              engRatePct: Number(reel.engRatePct || 0) || 0,
               caption: String(reel.caption || '').slice(0, 1600),
               title: String(reel.title || '').slice(0, 300),
               transcript: String(reel.transcript || '').slice(0, 8000),
@@ -4095,6 +4422,9 @@ app.post('/api/creators/import', async (req, res) => {
   res.json({ ok: true, added, creators });
 });
 
+// Register /api/creators/lookalikes before wildcard /api/creators/:handle so Express doesn't swallow it.
+app.post('/api/creators/lookalikes', (req, res) => handleLookalikesSearch(req, res));
+
 app.post('/api/creators/:handle', async (req, res) => {
   const handle = normalizeHandle(req.params.handle);
   const config = await loadConfig();
@@ -4501,19 +4831,42 @@ app.post('/api/analyzer/upload', async (req, res) => {
       });
     }
 
-    // 1b. Attach an existing captured clip by shortCode
+    // 1b. Attach an existing captured clip by shortCode (auto-hydrating transcript + empirical performance)
     const shortCode = String(req.body?.shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
-    const title = String(req.body?.title || shortCode || 'Captured Clip').trim().slice(0, 160);
     if (!shortCode) {
       return res.status(400).json({ ok: false, message: 'Provide shortCode, R2 objectKey, or upload raw video bytes.' });
     }
-    const clipPath = path.resolve(CLIPS_DIR, `${shortCode}.mp4`);
-    if (!clipPath.startsWith(CLIPS_DIR + path.sep)) {
+    const fullClipPath = path.resolve(CLIPS_DIR, 'full', `${shortCode}.mp4`);
+    const rootClipPath = path.resolve(CLIPS_DIR, `${shortCode}.mp4`);
+    if (!rootClipPath.startsWith(CLIPS_DIR + path.sep) || !fullClipPath.startsWith(CLIPS_DIR + path.sep)) {
       return res.status(400).json({ ok: false, message: 'Invalid clip shortCode.' });
     }
     try {
-      const stat = await fs.stat(clipPath);
-      const drafts = await loadDraftsIndex();
+      let clipPath = rootClipPath;
+      let clipUrl = `/clips/${encodeURIComponent(shortCode)}.mp4`;
+      let stat = null;
+      try {
+        stat = await fs.stat(fullClipPath);
+        clipPath = fullClipPath;
+        clipUrl = `/clips/full/${encodeURIComponent(shortCode)}.mp4`;
+      } catch {
+        stat = await fs.stat(rootClipPath);
+      }
+      const [drafts, cfg] = await Promise.all([loadDraftsIndex(), loadConfig().catch(() => ({}))]);
+      const { reel: hydrated, empiricalMetrics } = await hydrateReelEmpiricalData(
+        {
+          shortCode,
+          ...(req.body?.reel && typeof req.body.reel === 'object' ? req.body.reel : {}),
+          title: req.body?.title || '',
+          transcript: req.body?.transcript || '',
+          caption: req.body?.caption || '',
+        },
+        { config: cfg, workspaceId: wsId }
+      );
+      const title = String(req.body?.title || hydrated.title || hydrated.hook || shortCode || 'Captured Clip').trim().slice(0, 160);
+      const expectedDuration = Number(hydrated.expectedDuration || hydrated.duration || 0) || 0;
+      const isPreviewStub = Boolean(clipPath === rootClipPath && expectedDuration >= 10 && stat.size < 180_000);
+
       let draft = parentId ? drafts.find((d) => d.draftId === parentId) : null;
       const nowIso = new Date().toISOString();
       if (!draft) {
@@ -4521,20 +4874,35 @@ app.post('/api/analyzer/upload', async (req, res) => {
           draftId: safeDraftId(`draft_${Date.now()}_${shortCode.slice(0, 8)}`),
           workspaceId: wsId,
           title,
+          sourceShortCode: shortCode,
+          expectedDuration,
+          isPreviewStub,
+          ...(hydrated.caption ? { caption: hydrated.caption.slice(0, 1600) } : {}),
+          ...(hydrated.hook ? { hook: hydrated.hook.slice(0, 240) } : {}),
+          ...(hydrated.creator_username ? { creator_username: hydrated.creator_username } : {}),
+          ...(hydrated.platform ? { platform: hydrated.platform } : {}),
+          ...(empiricalMetrics ? { empiricalMetrics } : {}),
           latestVersion: 1,
           createdAt: nowIso,
           updatedAt: nowIso,
           versions: [],
         };
         drafts.unshift(draft);
+      } else {
+        draft.sourceShortCode = draft.sourceShortCode || shortCode;
+        if (expectedDuration && !draft.expectedDuration) draft.expectedDuration = expectedDuration;
+        if (empiricalMetrics && !draft.empiricalMetrics) draft.empiricalMetrics = empiricalMetrics;
       }
       const nextVer = (draft.versions?.length || 0) + 1;
       const verEntry = {
         version: nextVer,
         filename: `${shortCode}.mp4`,
         fileSize: stat.size,
-        videoUrl: `/clips/${encodeURIComponent(shortCode)}.mp4`,
+        videoUrl: clipUrl,
         localPath: clipPath,
+        isPreviewStub,
+        ...(hydrated.transcript ? { transcript: hydrated.transcript.slice(0, 12000) } : {}),
+        ...(hydrated.caption ? { caption: hydrated.caption.slice(0, 1600) } : {}),
         createdAt: nowIso,
       };
       draft.versions.push(verEntry);
@@ -5013,22 +5381,66 @@ app.post('/api/analyzer/run', async (req, res) => {
     }
 
     const latestVer = draft.versions[draft.versions.length - 1];
-    const title = String(data.title || draft.title || 'Untitled Draft').trim().slice(0, 160);
-    draft.title = title;
+    const blindMode = Boolean(data.blindMode);
 
-    const [config, asideSettings, nichePkt, coachPkt] = await Promise.all([
+    const [config, asideSettings, coachPkt] = await Promise.all([
       loadConfig().catch(() => ({})),
       loadAsideSettingsDurable().catch(() => ({ enabled: true, aiStudioModel: 'gemini-4-neon', agenticVideoUnderstanding: true })),
-      buildGroundingPacket({
-        workspaceId: wsId,
-        topicHint: `${title} ${scriptHint.slice(0, 240)}`.trim(),
-        analysisMode,
-        conversionGoal,
-        myFollowers,
-        halfLifeDays,
-      }).catch(() => null),
       formatCoachMemoryForPrompt(wsId, analysisMode, conversionGoal).catch(() => null),
     ]);
+
+    // Auto-hydrate transcript, caption, and empirical performance if this draft comes from a tracked reel/clip!
+    const { reel: hydratedDraftReel, empiricalMetrics: hydratedEmpirical } = await hydrateReelEmpiricalData(
+      {
+        shortCode: data.shortCode || draft.sourceShortCode || latestVer.sourceShortCode || '',
+        filename: latestVer.filename || '',
+        originalName: latestVer.originalName || '',
+        url: data.url || draft.sourceUrl || '',
+        title: data.title || draft.title || '',
+        caption: data.caption || draft.caption || latestVer.caption || '',
+        transcript: scriptHint || latestVer.transcript || draft.transcript || '',
+        duration: latestVer.duration || draft.expectedDuration || 0,
+        ...(draft.empiricalMetrics && typeof draft.empiricalMetrics === 'object' ? draft.empiricalMetrics : {}),
+        ...(data.empiricalMetrics && typeof data.empiricalMetrics === 'object' ? data.empiricalMetrics : {}),
+      },
+      { config, workspaceId: wsId, blindMode }
+    );
+    if (hydratedDraftReel.shortCode && !draft.sourceShortCode) {
+      draft.sourceShortCode = hydratedDraftReel.shortCode;
+    }
+    if (hydratedDraftReel.transcript && (!latestVer.transcript || isLikelyStubTranscript(latestVer.transcript, hydratedDraftReel.caption))) {
+      latestVer.transcript = hydratedDraftReel.transcript.slice(0, 12000);
+    }
+    if (hydratedDraftReel.caption && !draft.caption) {
+      draft.caption = hydratedDraftReel.caption.slice(0, 1600);
+    }
+    if (hydratedDraftReel.expectedDuration && !draft.expectedDuration) {
+      draft.expectedDuration = hydratedDraftReel.expectedDuration;
+    }
+    const effectiveEmpirical = blindMode ? null : (hydratedEmpirical || draft.empiricalMetrics || null);
+    if (effectiveEmpirical && !blindMode) {
+      draft.empiricalMetrics = effectiveEmpirical;
+    }
+
+    const title = String(data.title || draft.title || hydratedDraftReel.title || 'Untitled Draft').trim().slice(0, 160);
+    draft.title = title;
+    const effectiveTranscript = String(scriptHint || latestVer.transcript || '').trim();
+    const effectiveCaption = String(data.caption || draft.caption || latestVer.caption || '').trim();
+    const expectedDur = Number(draft.expectedDuration || effectiveEmpirical?.duration || 0) || 0;
+    const draftIsPreviewStub = Boolean(
+      draft.isPreviewStub ||
+        latestVer.isPreviewStub ||
+        (expectedDur >= 10 && Number(latestVer.fileSize || 0) > 0 && Number(latestVer.fileSize || 0) < 180_000 && String(latestVer.videoUrl || '').includes('/clips/') && !String(latestVer.videoUrl || '').includes('/clips/full/'))
+    );
+
+    const nichePkt = await buildGroundingPacket({
+      workspaceId: wsId,
+      topicHint: `${title} ${(effectiveTranscript || effectiveCaption).slice(0, 240)}`.trim(),
+      analysisMode,
+      conversionGoal,
+      myFollowers,
+      halfLifeDays,
+    }).catch(() => null);
     const brain = await resolveRichWorkspaceBrain(
       { ...(data.workspaceBrain && typeof data.workspaceBrain === 'object' ? { brain: data.workspaceBrain } : {}), workspaceId: wsId },
       wsId
@@ -5071,10 +5483,17 @@ app.post('/api/analyzer/run', async (req, res) => {
 
     const modeSchema =
       analysisMode === 'ad'
-        ? '"adRubric": { "thumbstop": number, "hold": number, "offerClarity": number, "proofStack": number, "directCta": number, "complianceRisk": "low"|"medium"|"high", "safeZoneRisk": "low"|"medium"|"high", "funnelStage": "cold_prospecting"|"warm_retargeting"|"bofu_offer", "estimatedCtrTier": "below_avg"|"average"|"strong"|"top_decile", "roasReadiness": "ready_to_test"|"needs_hook_variants"|"needs_offer_fix" }, '
+        ? '"adRubric": { "thumbstop": number, "hold": number, "offerClarity": number, "proofStack": number|null, "directCta": number, "complianceRisk": "low"|"medium"|"high", "safeZoneRisk": "low"|"medium"|"high", "funnelStage": "cold_prospecting"|"warm_retargeting"|"bofu_offer", "estimatedCtrTier": "below_avg"|"average"|"strong"|"top_decile", "roasReadiness": "ready_to_test"|"needs_hook_variants"|"needs_offer_fix" }, '
         : '"conversionSignals": { "stopRatePotential": number, "rewatchPotential": number, "shareability": number, "saveability": number, "followConversion": number, "primaryGoalFit": "strong"|"moderate"|"weak" }, ';
 
+    const empCal = computeEmpiricalCalibration(effectiveEmpirical, { analysisMode, blindMode });
+    const empiricalPromptBlock = buildEmpiricalPromptGuidance(empCal, {
+      isPreviewStub: draftIsPreviewStub,
+      expectedDuration: expectedDur,
+    });
+
     const groundingBlocks = [
+      empiricalPromptBlock,
       brainText ? `ACTIVE WORKSPACE BRAND CONTEXT:\n${brainText}` : '',
       nichePkt?.promptText ? `GROUNDED NICHE BENCHMARKS (RECENCY & PEER-COHORT WEIGHTED):\n${nichePkt.promptText}` : '',
       coachPkt?.promptText ? `PERSONALIZED SELF-CALIBRATING COACH MEMORY:\n${coachPkt.promptText}` : '',
@@ -5082,10 +5501,10 @@ app.post('/api/analyzer/run', async (req, res) => {
       .filter(Boolean)
       .join('\n\n');
 
-    const canonicalSchema = `{ "overallScore": number (0-100), "summary": string, "scores": { "hook": number, "pacing": number, "audio": number, "visuals": number, "cta": number }, ${modeSchema}"predictedViewsRange": { "low": number, "high": number, "confidence": "low"|"medium"|"high", "rationale": string }, "timeline": [{ "sec": number, "timeLabel": string, "score": number, "status": "strong"|"watch"|"dip", "note": string }], "fixesBeforePosting": [{ "priority": number, "timestamp": string, "issue": string, "fix": string }], "rewrittenHooks": [string, string, string], "rewrittenCtas": [string, string], "onScreenTextDetected": [string] }`;
+    const canonicalSchema = `{ "overallScore": number (0-100, computed STRICTLY from inspected non-null dimensions), "summary": string, "whyItWorked": string, "viralTriggers": [string], "stealableFormula": string, "surgicalUpside": [string], "scores": { "hook": number, "pacing": number, "audio": number|null (null if audio not listened/absent — NEVER 0), "visuals": number|null (null if video frames not watched — NEVER 0), "cta": number }, ${modeSchema}"predictedViewsRange": { "low": number, "high": number, "confidence": "low"|"medium"|"high", "rationale": string }, "timeline": [{ "sec": number, "timeLabel": string, "score": number, "status": "strong"|"watch"|"dip", "note": string }], "fixesBeforePosting": [{ "priority": number, "timestamp": string, "issue": string, "fix": string }], "rewrittenHooks": [string, string, string], "rewrittenCtas": [string, string], "onScreenTextDetected": [string] }`;
 
-    // Refuse media-blind score fabrication if neither Aside Watch+Listen Bridge nor a script/transcript is available
-    if (!canUseAsideBridge && !scriptHint && !latestVer.transcript) {
+    // Refuse media-blind score fabrication if neither Aside Watch+Listen Bridge nor a script/transcript/caption is available
+    if (!canUseAsideBridge && !effectiveTranscript && !effectiveCaption) {
       return res.status(422).json({
         ok: false,
         mediaInspected: false,
@@ -5108,19 +5527,22 @@ app.post('/api/analyzer/run', async (req, res) => {
     const fullAuditPrompt = [
       analysisMode === 'ad'
         ? `You are a senior direct-response PAID ADS creative strategist auditing a PAID AD creative (Goal: ${conversionGoal}). Evaluate strictly on paid-media thumbstop, hold, offer clarity, visual proof, compliance/safe-zones, and direct-response CTA.`
-        : `You are a senior ORGANIC short-form creator coach auditing an ORGANIC REEL (Primary Conversion Goal: ${conversionGoal}). Evaluate strictly on organic stop rate, retention pacing, rewatch loop, vocal/audio energy, native authenticity, and shares/saves/comments/follows.`,
+        : `You are a senior ORGANIC short-form creator coach auditing an ORGANIC REEL (Primary Conversion Goal: ${conversionGoal}). Evaluate strictly on organic stop rate, 0-3s psychological pattern interrupt & tension, curiosity/payoff loop, idea-to-audience resonance, information density & retention momentum, native authenticity, and shares/saves/comments/follows.`,
       WHITE_LABEL_RULE,
       ANTI_SLOP_CRAFT_STANDARD,
       EDITING_VISUAL_RUBRIC,
+      VIRAL_SCORING_CALIBRATION_RUBRIC,
       analysisMode === 'ad' ? `${DIRECT_RESPONSE_DOCTRINE}\n\n${ADS_CRAFT_DOCTRINE}` : SHORT_FORM_MASTERY_DOCTRINE,
       [
         'SURGICAL AUDIT REQUIREMENTS:',
-        '- Every item in `fixesBeforePosting` MUST name an exact timestamp (e.g. "0:00–0:03", "0:14"), quote or cite the specific spoken line or visual beat causing drop-off in `issue`, and give a word-for-word cut/rewrite/visual swap in `fix` (ZERO generic advice like "improve energy" or "tighten pacing").',
+        '- Every item in `fixesBeforePosting` MUST name an exact timestamp (e.g. "0:00–0:03", "0:14"), quote or cite the specific spoken line or visual beat causing drop-off in `issue`, and give a word-for-word cut/rewrite/visual swap in `fix` (ZERO generic advice like "improve energy", "add B-roll", or "tighten pacing").',
         '- Every item in `rewrittenHooks` (3) and `rewrittenCtas` (2) MUST be written strictly in the active Founder Persona\'s voice, citing the workspace\'s real Offer, Enemy, or Insider Language.',
         '- Every `timeline` entry must correspond to a concrete second/beat with a specific retention diagnosis.',
+        '- Fill `whyItWorked`, `viralTriggers`, `stealableFormula`, and `surgicalUpside` with razor-sharp psychological & structural specifics (zero hedging, zero agency clichés).',
       ].join('\n'),
       `Video Title: "${title}" (v${latestVer.version}, file "${latestVer.originalName || latestVer.filename}").`,
-      scriptHint || latestVer.transcript ? `Script / Transcript Notes:\n${scriptHint || latestVer.transcript}` : '',
+      effectiveTranscript ? `Spoken Script / Transcript:\n${effectiveTranscript}` : '',
+      effectiveCaption && effectiveCaption !== effectiveTranscript ? `Caption:\n${effectiveCaption}` : '',
       groundingBlocks,
       `Return ONLY STRICTLY VALID JSON (no markdown fences, no commentary) matching:\n${canonicalSchema}`,
     ]
@@ -5228,12 +5650,15 @@ app.post('/api/analyzer/run', async (req, res) => {
               agenticVideo,
               nicheBenchmarks: nichePkt?.summary || null,
               coachMemoryMeta: coachPkt?.meta || null,
+              empiricalMetrics: effectiveEmpirical,
+              blindMode,
+              isPreviewStub: draftIsPreviewStub,
               draftSnapshot: draft,
             },
           });
         }
         visionError = String(asideErr?.message || 'Aside Bridge watch+listen failed').slice(0, 280);
-        if (!scriptHint && !latestVer.transcript) {
+        if (!effectiveTranscript && !effectiveCaption) {
           return res.status(503).json({
             ok: false,
             visionInspected: false,
@@ -5243,13 +5668,13 @@ app.post('/api/analyzer/run', async (req, res) => {
       }
     }
 
-    // Path 2: Script/transcript fallback when Aside Bridge is offline or failed (only when real script/transcript exists)
+    // Path 2: Script/transcript fallback when Aside Bridge is offline or failed (only when real script/transcript/caption exists)
     if (!parsed) {
       try {
         const out = await runTextCompletion({
           provider: String(data.provider || 'auto'),
           routingConfig: config.aiRouting,
-          system: `You are Outlier Lab ${analysisMode === 'ad' ? 'Ads-Only Creative Analyzer' : 'Organic Reel Analyzer'}. IMPORTANT: You are auditing the provided script/transcript ONLY (video pixels & audio were not inspected). Return STRICTLY VALID JSON matching: ${canonicalSchema}`,
+          system: `You are Outlier Lab ${analysisMode === 'ad' ? 'Ads-Only Creative Analyzer' : 'Organic Reel Analyzer'}. IMPORTANT: You are auditing the provided script/transcript ONLY (video pixels & audio were NOT inspected). You MUST set "scores.audio": null and "scores.visuals": null (NEVER 0!) and compute "overallScore" strictly from "hook", "pacing", and "cta" (plus empirical performance if provided). Return STRICTLY VALID JSON matching: ${canonicalSchema}`,
           prompt: fullAuditPrompt,
           jsonMode: true,
           ...ctx,
@@ -5274,6 +5699,9 @@ app.post('/api/analyzer/run', async (req, res) => {
               visionError,
               nicheBenchmarks: nichePkt?.summary || null,
               coachMemoryMeta: coachPkt?.meta || null,
+              empiricalMetrics: effectiveEmpirical,
+              blindMode,
+              isPreviewStub: draftIsPreviewStub,
               draftSnapshot: draft,
             },
           });
@@ -5303,6 +5731,9 @@ app.post('/api/analyzer/run', async (req, res) => {
       coachMemoryMeta: coachPkt?.meta || null,
       mediaTelemetry,
       draftFallback: draft,
+      empiricalMetrics: effectiveEmpirical,
+      blindMode,
+      isPreviewStub: draftIsPreviewStub,
     });
     return res.json(finalPayload);
   } catch (outerErr) {
@@ -6938,15 +7369,51 @@ app.post('/api/seo/package', async (req, res) => {
   }
 });
 
-app.post('/api/research/lookalikes', async (req, res) => {
+async function resolvePublicSearchApify(req, wsId = 'aisimple') {
+  const scopes = [req.body?.workspaceId, req.body?.workspace, req.query?.workspaceId, req.query?.workspace];
+  const hasExplicitScope = scopes.some((s) => s != null && String(s).trim() !== '');
+  let credOpts;
+  if (hasExplicitScope) {
+    credOpts = await videoCredentialOptions(req).catch(() => ({ useTeamCredentials: false, disableProviderCredentials: true }));
+  } else if (wsId === 'aisimple') {
+    const probed = await videoCredentialOptions({
+      method: req.method,
+      headers: req.headers,
+      socket: req.socket,
+      originalUrl: req.originalUrl,
+      url: req.url,
+      body: { ...(req.body && typeof req.body === 'object' ? req.body : {}), workspaceId: 'aisimple' },
+      query: { ...(req.query && typeof req.query === 'object' ? req.query : {}), workspaceId: 'aisimple' },
+    }).catch(() => ({ useTeamCredentials: false, disableProviderCredentials: true }));
+    credOpts = probed.useTeamCredentials
+      ? { useTeamCredentials: true, disableProviderCredentials: false }
+      : await videoCredentialOptions(req).catch(() => ({ useTeamCredentials: false, disableProviderCredentials: false }));
+  } else {
+    credOpts = await videoCredentialOptions(req).catch(() => ({ useTeamCredentials: false, disableProviderCredentials: false }));
+  }
+  const apifyCred = await resolveVideoProviderCredential('apify', credOpts);
+  return {
+    apifyToken: apifyCred.key,
+    apifyMeta: {
+      configured: apifyCred.configured,
+      source: apifyCred.source,
+      cached: apifyCred.cached,
+      transientError: apifyCred.transientError,
+      error: apifyCred.error,
+    },
+  };
+}
+
+async function handleLookalikesSearch(req, res) {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const seed = String(body.seed || body.handle || body.query || '').trim();
-    if (!seed) return res.status(400).json({ ok: false, message: 'Provide a seed creator handle or topic.' });
+    if (!seed) return res.status(400).json({ ok: false, creators: [], publicCreators: [], workspaceMatches: [], message: 'Provide a seed creator handle or topic.' });
     const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
-    const [{ config, knownReels }, ctx] = await Promise.all([
+    const [{ config, knownReels }, ctx, apify] = await Promise.all([
       loadKnownWorkspaceCatalog(wsId),
       resolveAiRequestContext(req, wsId),
+      resolvePublicSearchApify(req, wsId),
     ]);
     const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, {
       provider: body.provider || 'auto',
@@ -6959,13 +7426,17 @@ app.post('/api/research/lookalikes', async (req, res) => {
       limit: Math.max(1, Math.min(30, Number(body.limit || 12) || 12)),
       knownReels,
       aiComplete,
+      apifyToken: apify.apifyToken,
+      apifyMeta: apify.apifyMeta,
     });
     res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
-    res.status(500).json({ ok: false, creators: [], message: String(err?.message || 'Lookalike creator search failed') });
+    res.status(500).json({ ok: false, creators: [], publicCreators: [], workspaceMatches: [], message: String(err?.message || 'Lookalike creator search failed') });
   }
-});
+}
+
+app.post('/api/research/lookalikes', handleLookalikesSearch);
 
 app.post('/api/research/brand-deals', async (req, res) => {
   try {
@@ -7035,44 +7506,80 @@ app.post('/api/reports/account-audit', async (req, res) => {
   }
 });
 
-app.post('/api/videos/global-search', async (req, res) => {
+async function handleGlobalPublicSearch(req, res) {
   try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const query = String(body.query || body.q || '').trim();
-    if (!query) return res.status(400).json({ ok: false, items: [], message: 'Provide a search query.' });
-    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
-    const { knownReels } = await loadKnownWorkspaceCatalog(wsId);
+    const src = req.method === 'GET' ? (req.query || {}) : (req.body && typeof req.body === 'object' ? req.body : {});
+    const query = String(src.query || src.q || '').trim();
+    if (!query) {
+      return res.status(400).json({
+        ok: false,
+        items: [],
+        publicItems: [],
+        workspaceMatches: [],
+        sources: [],
+        message: 'Provide a search query.',
+      });
+    }
+    const wsId = safeWorkspaceId(src.workspaceId || src.workspace || 'aisimple');
+    const [{ knownReels }, apify] = await Promise.all([
+      loadKnownWorkspaceCatalog(wsId),
+      resolvePublicSearchApify(req, wsId),
+    ]);
     const result = await globalSearchVideos({
       query,
-      platform: String(body.platform || 'all'),
-      limit: Math.max(1, Math.min(48, Number(body.limit || 24) || 24)),
+      platform: String(src.platform || 'all'),
+      limit: Math.max(1, Math.min(48, Number(src.limit || 24) || 24)),
       knownReels,
+      apifyToken: apify.apifyToken,
+      apifyMeta: apify.apifyMeta,
+      deepMcp: Boolean(src.deepMcp === true || src.deepMcp === 'true' || src.deepMcp === '1'),
     });
     res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
-    res.status(500).json({ ok: false, items: [], sources: [], message: String(err?.message || 'Global video search failed') });
+    res.status(500).json({
+      ok: false,
+      items: [],
+      publicItems: [],
+      workspaceMatches: [],
+      sources: [],
+      message: String(err?.message || 'Global video search failed'),
+    });
   }
-});
+}
 
-app.get('/api/creators/discover', async (req, res) => {
+app.post('/api/videos/global-search', handleGlobalPublicSearch);
+app.post('/api/search/global', handleGlobalPublicSearch);
+app.get('/api/search/global', handleGlobalPublicSearch);
+
+async function handleDiscoverCreators(req, res) {
   try {
-    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
-    const { knownCreators } = await loadKnownWorkspaceCatalog(wsId);
+    const src = req.method === 'POST' ? (req.body && typeof req.body === 'object' ? req.body : {}) : (req.query || {});
+    const wsId = safeWorkspaceId(src.workspace || src.workspaceId || 'aisimple');
+    const [{ knownCreators }, apify] = await Promise.all([
+      loadKnownWorkspaceCatalog(wsId),
+      resolvePublicSearchApify(req, wsId),
+    ]);
     const result = await discoverCreators({
-      query: String(req.query.q || req.query.query || '').trim(),
-      platform: String(req.query.platform || 'youtube').trim(),
-      niche: String(req.query.niche || '').trim(),
-      mode: String(req.query.mode || 'search').trim(),
-      limit: Math.max(1, Math.min(30, Number(req.query.limit || 12) || 12)),
+      query: String(src.q || src.query || '').trim(),
+      platform: String(src.platform || 'youtube').trim(),
+      niche: String(src.niche || '').trim(),
+      mode: String(src.mode || 'search').trim(),
+      limit: Math.max(1, Math.min(30, Number(src.limit || 12) || 12)),
       knownCreators,
+      apifyToken: apify.apifyToken,
+      apifyMeta: apify.apifyMeta,
     });
     res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
-    res.status(500).json({ ok: false, creators: [], message: String(err?.message || 'Creator discovery failed') });
+    res.status(500).json({ ok: false, creators: [], publicCreators: [], workspaceMatches: [], message: String(err?.message || 'Creator discovery failed') });
   }
-});
+}
+
+app.get('/api/creators/discover', handleDiscoverCreators);
+app.get('/api/discover/creators', handleDiscoverCreators);
+app.post('/api/discover/creators', handleDiscoverCreators);
 
 app.post('/api/socials/sync', async (req, res) => {
   try {

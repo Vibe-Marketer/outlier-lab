@@ -13,9 +13,11 @@ Pure stdlib — no pip installs required.
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import tempfile
 import time
@@ -911,25 +913,314 @@ def _load_draft_record(draft_id):
         return None
 
 
+_DEFAULT_WEIGHTS_PY = {"hook": 0.30, "pacing": 0.24, "audio": 0.14, "visuals": 0.16, "cta": 0.16}
+_DIM_LABELS_ORGANIC_PY = {
+    "hook": "Hook (0–3s)",
+    "pacing": "Retention & Pacing",
+    "audio": "Audio & Delivery",
+    "visuals": "Visuals & Framing",
+    "cta": "Engagement / CTA",
+}
+_DIM_LABELS_AD_PY = {
+    "hook": "Thumbstop (0–3s)",
+    "pacing": "Hold (3–10s)",
+    "audio": "Offer Clarity",
+    "visuals": "Proof & Visuals",
+    "cta": "Direct CTA",
+}
+
+
+def _parse_opt_score(val):
+    if val is None or val == "":
+        return None
+    try:
+        n = float(val)
+        if not math.isfinite(n):
+            return None
+        return max(0, min(100, int(round(n))))
+    except (TypeError, ValueError):
+        return None
+
+
+def _lookup_tracked_empirical_metrics(short_code):
+    sc = str(short_code or "").strip()
+    if not sc or not DATA_DIR.is_dir():
+        return None
+    for fp in sorted(DATA_DIR.glob("*_posts.json")):
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        items = doc.get("items") if isinstance(doc, dict) else (doc if isinstance(doc, list) else [])
+        if not isinstance(items, list) or not items:
+            continue
+        hit = None
+        for it in items:
+            if isinstance(it, dict) and str(it.get("shortCode") or it.get("id") or "").strip() == sc:
+                hit = it
+                break
+        if hit is None:
+            continue
+        plays_list = [
+            float(it.get("videoPlayCount") or it.get("videoViewCount") or it.get("plays") or 0)
+            for it in items
+            if isinstance(it, dict) and float(it.get("videoPlayCount") or it.get("videoViewCount") or it.get("plays") or 0) > 0
+        ]
+        med = float(statistics.median(plays_list)) if plays_list else 1.0
+        plays = float(hit.get("videoPlayCount") or hit.get("videoViewCount") or hit.get("plays") or 0)
+        likes = float(hit.get("likesCount") or hit.get("likes") or 0)
+        comments = float(hit.get("commentsCount") or hit.get("comments") or 0)
+        shares = float(hit.get("shares") or 0)
+        saves = float(hit.get("saves") or 0)
+        ratio = round(plays / max(1.0, med), 2) if plays > 0 else None
+        er_pct = round(((likes + comments + shares + saves) / plays) * 100.0, 2) if plays > 0 else 0.0
+        cap = str(hit.get("caption") or "").strip()
+        is_comm = bool(
+            hit.get("isSponsored")
+            or hit.get("paidPartnership")
+            or re.search(r"#(?:ad|ads|sponsored|paidpartnership|brandpartner)\b", cap, re.I)
+            or (plays >= 200_000 and (likes + comments) > 0 and er_pct < 0.5)
+        )
+        return {
+            "shortCode": sc,
+            "creator": str(hit.get("ownerUsername") or fp.stem.replace("_posts", "")).lstrip("@"),
+            "platform": str(hit.get("platform") or "instagram"),
+            "plays": int(round(plays)),
+            "likes": int(round(likes)),
+            "comments": int(round(comments)),
+            "shares": int(round(shares)),
+            "saves": int(round(saves)),
+            "creatorMedianPlays": int(round(med)),
+            "ratio": ratio,
+            "engRatePct": er_pct,
+            "duration": float(hit.get("videoDuration") or hit.get("duration") or 0.0),
+            "transcript": str(hit.get("transcript") or "").strip(),
+            "caption": cap,
+            "isCommercial": is_comm,
+            "contentClass": "paid_boost_ad" if is_comm else "organic",
+        }
+    return None
+
+
+def _compute_empirical_calibration_py(empirical_metrics=None, analysis_mode="organic", blind_mode=False):
+    mode = _normalize_analysis_mode(analysis_mode)
+    em = empirical_metrics if isinstance(empirical_metrics, dict) else None
+    plays = float(em.get("plays") or em.get("views") or 0) if em else 0.0
+    likes = float(em.get("likes") or 0) if em else 0.0
+    comments = float(em.get("comments") or 0) if em else 0.0
+    shares = float(em.get("shares") or 0) if em else 0.0
+    saves = float(em.get("saves") or 0) if em else 0.0
+    med = float(em.get("creatorMedianPlays") or 0) if em else 0.0
+    raw_ratio = None
+    if em:
+        try:
+            r_val = float(em.get("ratio") or 0)
+            if r_val > 0:
+                raw_ratio = r_val
+        except (TypeError, ValueError):
+            pass
+        if raw_ratio is None and plays > 0 and med > 0:
+            raw_ratio = round(plays / med, 2)
+    er_pct = float(em.get("engRatePct") or em.get("engRate") or 0) if em else 0.0
+    if er_pct <= 0 and plays > 0:
+        er_pct = round(((likes + comments + shares + saves) / plays) * 100.0, 2)
+    sc = str(em.get("shortCode") or "").strip() if em else ""
+
+    if blind_mode or not em or (plays <= 0 and not raw_ratio):
+        return {
+            "mode": "blind_pre_post",
+            "isPublished": False,
+            "isProvenOutlier": False,
+            "tier": "unposted_draft",
+            "badgeLabel": "Blind Pre-Post Audit",
+            "shortCode": sc,
+            "ratio": None,
+            "plays": 0,
+            "likes": 0,
+            "comments": 0,
+            "engRatePct": 0.0,
+            "creatorMedianPlays": 0,
+            "empiricalAnchorScore": None,
+            "floor": None,
+            "ceiling": None,
+            "empWeight": 0.0,
+            "reason": "Unposted draft — scored strictly on inspected creative and retention signals.",
+        }
+
+    is_comm = bool(em.get("isCommercial")) or str(em.get("contentClass") or "") in {"paid_boost_ad", "sponsored_brand_deal"}
+    if mode != "ad" and is_comm:
+        return {
+            "mode": "published_commercial",
+            "isPublished": True,
+            "isProvenOutlier": False,
+            "tier": "commercial_boosted",
+            "badgeLabel": "Sponsored / Paid-Boosted Post",
+            "shortCode": sc,
+            "ratio": raw_ratio,
+            "plays": int(round(plays)),
+            "likes": int(round(likes)),
+            "comments": int(round(comments)),
+            "engRatePct": round(er_pct, 2),
+            "creatorMedianPlays": int(round(med)),
+            "empiricalAnchorScore": None,
+            "floor": None,
+            "ceiling": None,
+            "empWeight": 0.0,
+            "reason": f"Published commercial/boosted clip ({int(round(plays)):,} views, {er_pct:.2f}% ER) — organic viral floor not applied.",
+        }
+
+    r_lbl = f"{raw_ratio:.1f}×" if (raw_ratio is not None and raw_ratio >= 10) else (f"{raw_ratio:.2f}×".replace(".00×", ".0×") if raw_ratio is not None else "")
+    er_bonus = 3 if er_pct >= 5.0 else (1 if er_pct >= 2.5 else 0)
+
+    if (raw_ratio is not None and raw_ratio >= 20) or (raw_ratio is not None and raw_ratio >= 10 and plays >= 250_000) or (plays >= 1_000_000 and er_pct >= 1.5):
+        eff_r = max(raw_ratio or 20.0, 10.0)
+        anchor = _clamp_int(87 + min(8.0, math.log2(eff_r) * 1.45) + er_bonus, 86, 97, 92)
+        return {
+            "mode": "published_outlier",
+            "isPublished": True,
+            "isProvenOutlier": True,
+            "tier": "mega_outlier",
+            "badgeLabel": f"Proven {r_lbl} Viral Outlier" if r_lbl else "Proven 1M+ Viral Outlier",
+            "shortCode": sc,
+            "ratio": raw_ratio,
+            "plays": int(round(plays)),
+            "likes": int(round(likes)),
+            "comments": int(round(comments)),
+            "engRatePct": round(er_pct, 2),
+            "creatorMedianPlays": int(round(med)),
+            "empiricalAnchorScore": anchor,
+            "floor": 84,
+            "ceiling": 98,
+            "empWeight": 0.72,
+            "reason": f"Proven {r_lbl or 'breakout'} organic viral outlier ({int(round(plays)):,} views, {er_pct:.2f}% ER) — calibrated to reverse-engineer why it exploded.",
+        }
+
+    if (raw_ratio is not None and raw_ratio >= 5) or (raw_ratio is not None and raw_ratio >= 3 and plays >= 100_000) or (plays >= 250_000 and er_pct >= 2.0):
+        eff_r = max(raw_ratio or 5.0, 3.0)
+        anchor = _clamp_int(80 + min(9.0, math.log2(eff_r) * 2.1) + er_bonus, 80, 92, 85)
+        return {
+            "mode": "published_outlier",
+            "isPublished": True,
+            "isProvenOutlier": True,
+            "tier": "strong_outlier",
+            "badgeLabel": f"Proven {r_lbl} Outlier" if r_lbl else "Proven High-Velocity Outlier",
+            "shortCode": sc,
+            "ratio": raw_ratio,
+            "plays": int(round(plays)),
+            "likes": int(round(likes)),
+            "comments": int(round(comments)),
+            "engRatePct": round(er_pct, 2),
+            "creatorMedianPlays": int(round(med)),
+            "empiricalAnchorScore": anchor,
+            "floor": 78,
+            "ceiling": 95,
+            "empWeight": 0.62,
+            "reason": f"Proven {r_lbl or 'high-velocity'} organic outlier ({int(round(plays)):,} views, {er_pct:.2f}% ER).",
+        }
+
+    if (raw_ratio is not None and raw_ratio >= 2.0) or (plays >= 75_000 and er_pct >= 3.0):
+        eff_r = max(raw_ratio or 2.5, 1.5)
+        anchor = _clamp_int(74 + min(9.0, math.log2(eff_r) * 3.0) + (2 if er_pct >= 4.0 else 0), 74, 86, 78)
+        return {
+            "mode": "published_outlier",
+            "isPublished": True,
+            "isProvenOutlier": True,
+            "tier": "outperformer",
+            "badgeLabel": f"Proven {r_lbl} Outperformer" if r_lbl else "Proven Outperformer",
+            "shortCode": sc,
+            "ratio": raw_ratio,
+            "plays": int(round(plays)),
+            "likes": int(round(likes)),
+            "comments": int(round(comments)),
+            "engRatePct": round(er_pct, 2),
+            "creatorMedianPlays": int(round(med)),
+            "empiricalAnchorScore": anchor,
+            "floor": 72,
+            "ceiling": 90,
+            "empWeight": 0.50,
+            "reason": f"Proven {r_lbl or 'above-median'} organic outperformer ({int(round(plays)):,} views, {er_pct:.2f}% ER).",
+        }
+
+    if raw_ratio is None or raw_ratio >= 0.85:
+        r = raw_ratio if raw_ratio is not None else 1.0
+        anchor = _clamp_int(66 + (r - 0.85) * 7 + (2 if er_pct >= 4.0 else 0), 64, 78, 70)
+        return {
+            "mode": "published_audit",
+            "isPublished": True,
+            "isProvenOutlier": False,
+            "tier": "solid_peer",
+            "badgeLabel": f"Published Peer Benchmark ({r_lbl} median)" if r_lbl else "Published Reel Audit",
+            "shortCode": sc,
+            "ratio": raw_ratio,
+            "plays": int(round(plays)),
+            "likes": int(round(likes)),
+            "comments": int(round(comments)),
+            "engRatePct": round(er_pct, 2),
+            "creatorMedianPlays": int(round(med)),
+            "empiricalAnchorScore": anchor,
+            "floor": 58,
+            "ceiling": 85,
+            "empWeight": 0.35,
+            "reason": f"Published peer-range performance ({int(round(plays)):,} views).",
+        }
+
+    anchor = _clamp_int(42 + raw_ratio * 23, 38, 62, 52)
+    return {
+        "mode": "published_audit",
+        "isPublished": True,
+        "isProvenOutlier": False,
+        "tier": "underperformer",
+        "badgeLabel": f"Published Underperformer ({raw_ratio:.2f}× median)",
+        "shortCode": sc,
+        "ratio": raw_ratio,
+        "plays": int(round(plays)),
+        "likes": int(round(likes)),
+        "comments": int(round(comments)),
+        "engRatePct": round(er_pct, 2),
+        "creatorMedianPlays": int(round(med)),
+        "empiricalAnchorScore": anchor,
+        "floor": 25,
+        "ceiling": 66,
+        "empWeight": 0.45,
+        "reason": f"Published below creator median ({int(round(plays)):,} views, {raw_ratio:.2f}× median).",
+    }
+
+
 def _heuristic_draft_analysis(meta, audio_dips, frames, transcript, script_hint, prev_analysis):
     dur = float(meta.get("duration") or 0)
     dip_total = sum(float(d.get("duration") or 0) for d in audio_dips)
     has_audio = bool(meta.get("hasAudio"))
+    is_stub = bool(meta.get("isPreviewStub"))
     text_body = (transcript or script_hint or "").strip()
+    low_body = text_body.lower()
 
-    hook_score = 72 if dur > 0 else 60
-    if audio_dips and audio_dips[0]["start"] < 2.0:
-        hook_score -= 12
-    pacing_score = max(45, min(92, int(86 - len(audio_dips) * 7 - dip_total * 3)))
-    audio_score = 80 if (has_audio and len(audio_dips) <= 1) else (62 if has_audio else 45)
-    visuals_score = 74 if (meta.get("height", 0) >= meta.get("width", 0) and meta.get("width", 0) >= 540) else 65
-    cta_score = 72 if any(k in text_body.lower() for k in ("comment", "follow", "link", "dm", "save", "share", "subscribe")) else 58
-    overall = int(round((hook_score * 0.28 + pacing_score * 0.22 + audio_score * 0.16 + visuals_score * 0.18 + cta_score * 0.16)))
+    hook_score = 76 if dur > 0 else 66
+    if audio_dips and audio_dips[0]["start"] < 2.0 and not is_stub:
+        hook_score -= 10
+    if re.search(r"\b(stop|never|secret|why|how|mistake|\d+\s+(?:ways|steps|codes|things|rules|secrets)|\$\d+)\b", low_body[:200]):
+        hook_score = min(92, hook_score + 8)
+    pacing_score = max(55, min(92, int(86 - len(audio_dips) * 6 - dip_total * 2.5)))
+    audio_score = (82 if len(audio_dips) <= 1 else 68) if (has_audio and not is_stub) else None
+    visuals_score = None  # Heuristic telemetry does not watch video pixels
+    has_cta_or_trigger = any(
+        k in low_body for k in ("comment", "follow", "link", "dm", "save", "share", "subscribe", "number one", "step", "secret", "rule", "framework")
+    )
+    cta_score = 78 if has_cta_or_trigger else 68
+
+    inspected_vals = [
+        (hook_score, 0.30),
+        (pacing_score, 0.24),
+        (cta_score, 0.16),
+    ]
+    if audio_score is not None:
+        inspected_vals.append((audio_score, 0.14))
+    w_sum = sum(w for _, w in inspected_vals) or 1.0
+    overall = int(round(sum(v * w for v, w in inspected_vals) / w_sum))
 
     timeline = []
     for f in frames:
         in_dip = any(d["start"] <= f["sec"] <= d["end"] for d in audio_dips)
-        sc = max(48, pacing_score - 14) if in_dip else min(90, hook_score + (4 if f["index"] == 1 else 0))
+        sc = max(54, pacing_score - 12) if in_dip else min(90, hook_score + (4 if f["index"] == 1 else 0))
         timeline.append({
             "sec": f["sec"],
             "timeLabel": f["timeLabel"],
@@ -940,26 +1231,26 @@ def _heuristic_draft_analysis(meta, audio_dips, frames, transcript, script_hint,
         })
 
     fixes = []
-    if audio_dips:
+    if audio_dips and not is_stub:
         d0 = audio_dips[0]
         fixes.append({
             "priority": 1,
             "timestamp": d0["timeLabel"],
             "issue": f"Dead-air pause lasting {d0['duration']}s interrupts retention momentum.",
-            "fix": "Jump-cut the silence gap or insert a B-roll pattern interrupt immediately.",
+            "fix": "Trim the silence gap cleanly so the next spoken beat lands without hesitation.",
         })
     fixes.append({
         "priority": len(fixes) + 1,
         "timestamp": "0:00–0:03",
-        "issue": "Opening frame must telegraph the core payoff before viewers swipe.",
-        "fix": "Overlay a 4-to-7 word bold headline hook and tighten the first breath.",
+        "issue": "Ensure the first spoken line establishes immediate stakes or curiosity tension.",
+        "fix": "Start directly on the sharpest conflict, number, or unexpected reveal with zero greeting.",
     })
-    if cta_score < 70:
+    if cta_score < 74:
         fixes.append({
             "priority": len(fixes) + 1,
             "timestamp": f"{_fmt_time(max(0, dur - 4))}–{_fmt_time(dur)}",
-            "issue": "No explicit next-step CTA detected in the closing seconds.",
-            "fix": "End on a single-action CTA tied to the exact payoff promised in the hook.",
+            "issue": "Closing seconds can trigger stronger saves, shares, or comment intent.",
+            "fix": "End on a crisp takeaway or single-action trigger tied directly to the hook promise.",
         })
 
     prev_overall = None
@@ -981,19 +1272,19 @@ def _heuristic_draft_analysis(meta, audio_dips, frames, transcript, script_hint,
         "timeline": timeline,
         "fixesBeforePosting": fixes,
         "rewrittenHooks": [
-            "Stop scrolling if you are still doing this the slow way — here is the 30-second fix.",
+            "Stop doing this the slow way — here is the 30-second shift that actually works.",
             "Most creators miss this one detail in the first 3 seconds (and it costs half their reach).",
             "I tested this exact workflow so you do not have to — watch what happens next.",
         ],
         "rewrittenCtas": [
-            "Save this checklist before you film your next video.",
-            "Comment the word GUIDE and I will send you the exact template.",
+            "Save this before you film your next video.",
+            "Comment GUIDE and I will send you the exact template.",
         ],
         "predictedViewsRange": {
             "low": 1500,
             "high": 8500,
             "confidence": "low",
-            "rationale": "Estimated from video length, resolution, and pacing telemetry without live vision model.",
+            "rationale": "Estimated from telemetry and transcript signals without live vision model.",
         },
         "versionDelta": {
             "overallDelta": delta,
@@ -1011,29 +1302,153 @@ def _normalize_analysis_mode(raw):
     return "ad" if val in {"ad", "ads", "paid", "paid_ad", "ads_only"} else "organic"
 
 
-def _normalize_draft_analysis(raw, frames, prev_analysis, analysis_mode="organic", conversion_goal="balanced"):
+def _normalize_draft_analysis(
+    raw,
+    frames,
+    prev_analysis,
+    analysis_mode="organic",
+    conversion_goal="balanced",
+    watched_video=True,
+    listened_audio=True,
+    vision_inspected=True,
+    has_audio=True,
+    is_preview_stub=False,
+    empirical_metrics=None,
+    blind_mode=False,
+):
     mode = _normalize_analysis_mode(analysis_mode)
+    labels = _DIM_LABELS_AD_PY if mode == "ad" else _DIM_LABELS_ORGANIC_PY
     scores_in = raw.get("scores") if isinstance(raw.get("scores"), dict) else {}
+    ad_in = raw.get("adRubric") if isinstance(raw.get("adRubric"), dict) else {}
+
+    visuals_inspected = bool(watched_video or vision_inspected)
+    audio_inspected = bool(listened_audio and has_audio and not is_preview_stub)
+
+    raw_dim_candidates = {
+        "hook": ad_in.get("thumbstop") if (mode == "ad" and ad_in.get("thumbstop") is not None) else scores_in.get("hook"),
+        "pacing": ad_in.get("hold") if (mode == "ad" and ad_in.get("hold") is not None) else scores_in.get("pacing"),
+        "audio": ad_in.get("offerClarity") if (mode == "ad" and ad_in.get("offerClarity") is not None) else scores_in.get("audio"),
+        "visuals": ad_in.get("visuals") if (mode == "ad" and ad_in.get("visuals") is not None) else scores_in.get("visuals"),
+        "cta": ad_in.get("directCta") if (mode == "ad" and ad_in.get("directCta") is not None) else scores_in.get("cta"),
+    }
+
+    inspected_flags = {
+        "hook": True,
+        "pacing": True,
+        "audio": audio_inspected,
+        "visuals": visuals_inspected,
+        "cta": True,
+    }
+    uninspected_reasons = {
+        "audio": (
+            "Audio track unavailable (3s muted preview stub)"
+            if is_preview_stub
+            else ("No audio track in clip" if not has_audio else "Audio track not listened to")
+        ),
+        "visuals": "Video frames not visually inspected",
+    }
+
+    scores = {}
+    dimension_meta = {}
+    inspected_dims = []
+    uninspected_dims = []
+    for k in ("hook", "pacing", "audio", "visuals", "cta"):
+        if not inspected_flags[k]:
+            scores[k] = None
+            uninspected_dims.append(k)
+            dimension_meta[k] = {
+                "score": None,
+                "inspected": False,
+                "label": labels[k],
+                "reason": uninspected_reasons.get(k, "Dimension not inspected"),
+            }
+        else:
+            parsed_val = _parse_opt_score(raw_dim_candidates[k])
+            val = parsed_val if parsed_val is not None else 70
+            scores[k] = val
+            inspected_dims.append(k)
+            dimension_meta[k] = {
+                "score": val,
+                "inspected": True,
+                "label": labels[k],
+                "reason": "",
+            }
+
+    w_num = sum(scores[k] * _DEFAULT_WEIGHTS_PY[k] for k in inspected_dims)
+    w_den = sum(_DEFAULT_WEIGHTS_PY[k] for k in inspected_dims) or 1.0
+    inspected_weighted = _clamp_int(w_num / w_den, 0, 100, 70)
+
+    raw_overall = _parse_opt_score(raw.get("overallScore"))
+    had_raw_zero = any(raw_dim_candidates.get(k) in (0, "0", 0.0) for k in uninspected_dims)
+    pre_cal_overall = inspected_weighted
+    if raw_overall is not None:
+        if uninspected_dims:
+            if not had_raw_zero and abs(raw_overall - inspected_weighted) <= 5:
+                pre_cal_overall = raw_overall
+            else:
+                pre_cal_overall = inspected_weighted
+        elif abs(raw_overall - inspected_weighted) <= 12:
+            pre_cal_overall = raw_overall
+        else:
+            delta_dir = 8 if raw_overall > inspected_weighted else -8
+            pre_cal_overall = _clamp_int(inspected_weighted + delta_dir, 0, 100, inspected_weighted)
+
+    emp = _compute_empirical_calibration_py(empirical_metrics, analysis_mode=mode, blind_mode=blind_mode)
+    overall = pre_cal_overall
+    cal_applied = False
+    if emp["empiricalAnchorScore"] is not None and emp["empWeight"] > 0:
+        blended = int(round(pre_cal_overall * (1.0 - emp["empWeight"]) + emp["empiricalAnchorScore"] * emp["empWeight"]))
+        if emp["floor"] is not None:
+            blended = max(emp["floor"], blended)
+        if emp["ceiling"] is not None:
+            blended = min(emp["ceiling"], blended)
+        overall = _clamp_int(blended, 0, 100, pre_cal_overall)
+        cal_applied = bool(overall != (raw_overall if raw_overall is not None else pre_cal_overall) or emp["isProvenOutlier"])
+    elif raw_overall is not None and overall != raw_overall:
+        cal_applied = True
+
+    shift = overall - inspected_weighted
+    if emp["empiricalAnchorScore"] is not None and abs(shift) > 4 and inspected_dims:
+        min_fl = max(66, (emp["floor"] or 72) - 10) if emp["isProvenOutlier"] else 25
+        max_cl = 74 if emp["tier"] == "underperformer" else 98
+        for k in inspected_dims:
+            lifted = _clamp_int(scores[k] + int(round(shift * 0.92)), min_fl, max_cl, scores[k])
+            scores[k] = lifted
+            dimension_meta[k]["score"] = lifted
+
+    cal_reasons = [emp["reason"]] if emp.get("reason") else []
+    if uninspected_dims:
+        cal_reasons.append(f"Uninspected {' & '.join(uninspected_dims)} excluded from overallScore (marked null, not 0).")
+
+    calibration = {
+        "mode": emp["mode"],
+        "isPublished": emp["isPublished"],
+        "isProvenOutlier": emp["isProvenOutlier"],
+        "tier": emp["tier"],
+        "badgeLabel": emp["badgeLabel"],
+        "shortCode": emp["shortCode"],
+        "ratio": emp["ratio"],
+        "plays": emp["plays"],
+        "likes": emp["likes"],
+        "comments": emp["comments"],
+        "engRatePct": emp["engRatePct"],
+        "creatorMedianPlays": emp["creatorMedianPlays"],
+        "rawModelScore": raw_overall,
+        "inspectedWeightedScore": inspected_weighted,
+        "empiricalAnchorScore": emp["empiricalAnchorScore"],
+        "calibratedScore": overall,
+        "calibrationDelta": (overall - raw_overall) if raw_overall is not None else 0,
+        "calibrationApplied": cal_applied,
+        "reason": " ".join(cal_reasons),
+    }
+
     if mode == "ad":
-        ad_in = raw.get("adRubric") if isinstance(raw.get("adRubric"), dict) else {}
-        thumbstop = _clamp_int(ad_in.get("thumbstop") if ad_in.get("thumbstop") is not None else scores_in.get("hook"), 0, 100, 70)
-        hold = _clamp_int(ad_in.get("hold") if ad_in.get("hold") is not None else scores_in.get("pacing"), 0, 100, 70)
-        offer_clarity = _clamp_int(ad_in.get("offerClarity") if ad_in.get("offerClarity") is not None else scores_in.get("audio"), 0, 100, 70)
-        visuals = _clamp_int(ad_in.get("visuals") if ad_in.get("visuals") is not None else scores_in.get("visuals"), 0, 100, 70)
-        direct_cta = _clamp_int(ad_in.get("directCta") if ad_in.get("directCta") is not None else scores_in.get("cta"), 0, 100, 70)
-        scores = {
-            "hook": thumbstop,
-            "pacing": hold,
-            "audio": offer_clarity,
-            "visuals": visuals,
-            "cta": direct_cta,
-        }
         ad_rubric = {
-            "thumbstop": thumbstop,
-            "hold": hold,
-            "offerClarity": offer_clarity,
-            "proofStack": _clamp_int(ad_in.get("proofStack"), 0, 100, visuals),
-            "directCta": direct_cta,
+            "thumbstop": scores["hook"],
+            "hold": scores["pacing"],
+            "offerClarity": _clamp_int(ad_in.get("offerClarity"), 0, 100, scores["audio"] if scores["audio"] is not None else overall),
+            "proofStack": _clamp_int(ad_in.get("proofStack"), 0, 100, scores["visuals"]) if visuals_inspected else None,
+            "directCta": scores["cta"],
             "complianceRisk": str(ad_in.get("complianceRisk") or "low").strip().lower(),
             "safeZoneRisk": str(ad_in.get("safeZoneRisk") or "low").strip().lower(),
             "funnelStage": str(ad_in.get("funnelStage") or "cold_prospecting").strip()[:60],
@@ -1042,25 +1457,17 @@ def _normalize_draft_analysis(raw, frames, prev_analysis, analysis_mode="organic
         }
         conversion_signals = None
     else:
-        scores = {
-            "hook": _clamp_int(scores_in.get("hook"), 0, 100, 70),
-            "pacing": _clamp_int(scores_in.get("pacing"), 0, 100, 70),
-            "audio": _clamp_int(scores_in.get("audio"), 0, 100, 70),
-            "visuals": _clamp_int(scores_in.get("visuals"), 0, 100, 70),
-            "cta": _clamp_int(scores_in.get("cta"), 0, 100, 70),
-        }
         ad_rubric = None
         cs_in = raw.get("conversionSignals") if isinstance(raw.get("conversionSignals"), dict) else {}
+        vis_or_ov = scores["visuals"] if scores["visuals"] is not None else overall
         conversion_signals = {
             "stopRatePotential": _clamp_int(cs_in.get("stopRatePotential"), 0, 100, scores["hook"]),
             "rewatchPotential": _clamp_int(cs_in.get("rewatchPotential"), 0, 100, scores["pacing"]),
             "shareability": _clamp_int(cs_in.get("shareability"), 0, 100, int((scores["hook"] + scores["pacing"]) / 2)),
-            "saveability": _clamp_int(cs_in.get("saveability"), 0, 100, int((scores["visuals"] + scores["cta"]) / 2)),
+            "saveability": _clamp_int(cs_in.get("saveability"), 0, 100, int((vis_or_ov + scores["cta"]) / 2)),
             "followConversion": _clamp_int(cs_in.get("followConversion"), 0, 100, scores["cta"]),
             "primaryGoalFit": str(cs_in.get("primaryGoalFit") or conversion_goal or "balanced").strip()[:60],
         }
-    avg_score = int(round(sum(scores.values()) / 5))
-    overall = _clamp_int(raw.get("overallScore"), 0, 100, avg_score)
 
     raw_tl = raw.get("timeline") if isinstance(raw.get("timeline"), list) else []
     timeline = []
@@ -1093,6 +1500,8 @@ def _normalize_draft_analysis(raw, frames, prev_analysis, analysis_mode="organic
     hooks = [str(h).strip()[:220] for h in (raw.get("rewrittenHooks") or []) if str(h).strip()][:5]
     ctas = [str(c).strip()[:220] for c in (raw.get("rewrittenCtas") or []) if str(c).strip()][:4]
     on_screen = [str(t).strip()[:200] for t in (raw.get("onScreenTextDetected") or []) if str(t).strip()][:20]
+    viral_triggers = [str(x).strip()[:200] for x in (raw.get("viralTriggers") or []) if str(x).strip()][:6]
+    surgical_upside = [str(x).strip()[:240] for x in (raw.get("surgicalUpside") or []) if str(x).strip()][:4]
 
     pred_in = raw.get("predictedViewsRange") if isinstance(raw.get("predictedViewsRange"), dict) else {}
     low_v = max(100, _clamp_int(pred_in.get("low"), 100, 50_000_000, 2500))
@@ -1112,14 +1521,26 @@ def _normalize_draft_analysis(raw, frames, prev_analysis, analysis_mode="organic
             else "Initial v1 pre-post baseline."
         )
 
+    summary_txt = str(raw.get("summary") or "").strip()[:600]
+    why_worked = str(raw.get("whyItWorked") or summary_txt).strip()[:500]
+    stealable_formula = str(raw.get("stealableFormula") or "").strip()[:280]
+
     return {
         "analysisMode": mode,
         "conversionGoal": str(conversion_goal or ("purchases_roas" if mode == "ad" else "balanced")).strip()[:60],
         "overallScore": overall,
         "scores": scores,
+        "dimensionMeta": dimension_meta,
+        "inspectedDimensions": inspected_dims,
+        "uninspectedDimensions": uninspected_dims,
+        "calibration": calibration,
+        "whyItWorked": why_worked,
+        "viralTriggers": viral_triggers,
+        "stealableFormula": stealable_formula,
+        "surgicalUpside": surgical_upside,
         "adRubric": ad_rubric,
         "conversionSignals": conversion_signals,
-        "summary": str(raw.get("summary") or "").strip()[:600],
+        "summary": summary_txt,
         "onScreenTextDetected": on_screen,
         "timeline": timeline,
         "fixesBeforePosting": fixes,
@@ -1177,15 +1598,20 @@ def analyze_reel_draft(
     draft_title = (title or existing.get("title") or vp.stem).strip()[:140]
 
     meta = probe_video(vp)
-    integrity = media_capture.probe_clip_integrity(vp, expected_duration=float(existing.get("expectedDuration") or 0.0))
-    meta["isPreviewStub"] = bool(integrity.get("isPreviewStub"))
+    source_sc = str(existing.get("sourceShortCode") or "").strip()
+    tracked_emp = _lookup_tracked_empirical_metrics(source_sc) if (source_sc and not blind_mode) else None
+    empirical_metrics = None if blind_mode else (existing.get("empiricalMetrics") or tracked_emp)
+    exp_dur = float(existing.get("expectedDuration") or (empirical_metrics or {}).get("duration") or 0.0)
+    integrity = media_capture.probe_clip_integrity(vp, expected_duration=exp_dur)
+    meta["isPreviewStub"] = bool(existing.get("isPreviewStub") or integrity.get("isPreviewStub"))
     meta["integrityReason"] = integrity.get("reason") or "full_verified"
     audio_dips = detect_audio_energy_dips(vp)
     frames_dir = _draft_dir(did) / "frames"
     frames = extract_frames(vp, frames_dir, max_frames=8, prefix=f"v{cur_version}_frame", dense_hook=True)
     transcript, transcript_segments = transcribe_draft_local_detailed(vp)
-    if not transcript and existing.get("sourceTranscript") and len(str(existing.get("sourceTranscript") or "").strip()) >= 12:
-        transcript = str(existing.get("sourceTranscript") or "").strip()[:12000]
+    fallback_tr = str(existing.get("sourceTranscript") or (tracked_emp or {}).get("transcript") or "").strip()
+    if (not transcript or len(transcript.split()) <= 4) and len(fallback_tr) >= 12:
+        transcript = fallback_tr[:12000]
     telemetry_packet = media_telemetry.collect_media_telemetry(
         vp, meta, audio_dips, transcript=transcript, segments=transcript_segments
     )
@@ -1196,8 +1622,8 @@ def analyze_reel_draft(
         f"- Frame {f['index']} at {f['timeLabel']} ({f['sec']}s): {f['path']} (relUrl: {f['relUrl']})"
         for f in frames
     )
-    if not meta.get("hasAudio"):
-        dips_text = "NO AUDIO TRACK IN THIS FILE — do NOT claim clean audio energy; flag missing audio or muted preview stub honestly."
+    if not meta.get("hasAudio") or meta.get("isPreviewStub"):
+        dips_text = "NO FULL AUDIO TRACK IN THIS FILE (muted clip or 3s hover preview stub) — do NOT penalize audio or set audio: 0; emit scores.audio: null and evaluate from transcript + visuals."
     elif audio_dips:
         dips_text = "\n".join(f"- Silence dip {d['timeLabel']} ({d['duration']}s)" for d in audio_dips[:10])
     else:
@@ -1223,6 +1649,19 @@ def analyze_reel_draft(
     elif isinstance(coach_memory, dict) and coach_memory.get("promptText"):
         coach_block = f"\nPERSONALIZED SELF-CALIBRATING COACH MEMORY:\n{str(coach_memory['promptText'])[:2200]}\n"
 
+    emp_cal_preview = _compute_empirical_calibration_py(empirical_metrics, analysis_mode=mode, blind_mode=blind_mode)
+    emp_block = ""
+    if emp_cal_preview.get("isProvenOutlier"):
+        emp_block = (
+            f"\nEMPIRICAL OUTLIER REALITY ANCHOR ({emp_cal_preview['badgeLabel']} · {emp_cal_preview['plays']:,} views · {emp_cal_preview['engRatePct']}% ER):\n"
+            f"- This published reel ALREADY broke out organically. NEVER score it below {emp_cal_preview['floor']}/100 or lecture it for lacking studio polish/B-roll/explicit CTA.\n"
+            f"- Reverse-engineer WHY it exploded (0-3s psychological trigger, curiosity/payoff loop, audience resonance, share/save/debate catalyst) and limit critique to surgical 10% upside refinements.\n"
+        )
+    elif emp_cal_preview.get("isPublished"):
+        emp_block = (
+            f"\nPUBLISHED PERFORMANCE CONTEXT ({emp_cal_preview['badgeLabel']} · {emp_cal_preview['plays']:,} views · {emp_cal_preview['engRatePct']}% ER).\n"
+        )
+
     if mode == "ad":
         role_header = (
             f"You are a senior direct-response PAID ADS creative strategist conducting a PAID AD / BOOSTED CREATIVE audit "
@@ -1244,11 +1683,13 @@ def analyze_reel_draft(
   },"""
     else:
         role_header = (
-            f"You are a senior ORGANIC short-form creator coach conducting a PRE-POST ORGANIC REEL audit "
+            f"You are a senior ORGANIC short-form creator coach conducting an ORGANIC REEL audit "
             f"(Primary Conversion Goal: {goal} — e.g. views/reach, follows, shares, saves, comments/DM). "
-            f"Evaluate strictly on organic distribution mechanics — 0-3s stop rate & curiosity gap, story/value retention pacing, "
-            f"rewatch loop, native authenticity (non-ad feel), vocal/audio energy, visual framing/captions, and organic conversion triggers "
-            f"(shares, saves, comments, profile-visit-to-follow). Penalize overly salesy ad clichés that trigger immediate organic swipes."
+            f"Evaluate on what actually drives organic virality — 0-3s psychological pattern interrupt & tension, curiosity/payoff loop, "
+            f"idea-to-audience resonance, information density & retention momentum, native authenticity, and shares/saves/comments/follows. "
+            f"NEVER penalize authentic raw talking-head or handheld reels for lacking studio polish, B-roll, or an explicit keyword CTA. "
+            f"Calibrated scale: 85-97 viral outlier, 76-84 strong peer winner, 62-75 solid average peer, <55 only for genuinely weak/boring hooks or broken retention. "
+            f"Set scores.audio=null if audio is absent/not listened and scores.visuals=null if frames are not inspected — NEVER 0."
         )
         extra_schema_fields = """  "conversionSignals": {
     "stopRatePotential": 82,
@@ -1268,20 +1709,24 @@ VIDEO TELEMETRY:
 - Analysis Mode: {"PAID ADS ONLY (Direct-Response Creative)" if mode == "ad" else "ORGANIC REEL (Non-Sponsored / Non-Boosted)"}
 - Primary Goal: {goal}
 - Title: {draft_title}
-- Duration: {meta['duration']}s | Resolution: {meta['width']}x{meta['height']} | FPS: {meta['fps']} | Has Audio: {meta['hasAudio']}
+- Duration: {meta['duration']}s | Resolution: {meta['width']}x{meta['height']} | FPS: {meta['fps']} | Has Audio: {meta['hasAudio']} | Preview Stub: {meta['isPreviewStub']}
 {telemetry_block}
 - Detected Audio Energy Dips (silencedetect -32dB >=0.6s):
 {dips_text}
 - Local Audio Transcript: {transcript[:2500] or "(no local speech transcript detected)"}
 - Script / Notes Hint: {(script_hint or '')[:2000] or "(none provided)"}
-{f"{chr(10)}ACTIVE WORKSPACE BRAND CONTEXT:{chr(10)}{brain_block}" if brain_block else ""}{niche_block}{coach_block}{prev_block}
+{emp_block}{f"{chr(10)}ACTIVE WORKSPACE BRAND CONTEXT:{chr(10)}{brain_block}" if brain_block else ""}{niche_block}{coach_block}{prev_block}
 
 STEP 2: Return ONLY strictly valid JSON (no markdown fences, no commentary) matching this EXACT schema:
 {{
   "overallScore": 78,
-  "scores": {{"hook": 82, "pacing": 71, "audio": 80, "visuals": 76, "cta": 74}},
+  "scores": {{"hook": 82, "pacing": 78, "audio": 80, "visuals": 76, "cta": 74}},
 {extra_schema_fields}
   "summary": "2-3 sentence executive diagnosis grounded in what you literally saw in the frames, heard in audio/pacing, and how it compares to recent organic peer benchmarks.",
+  "whyItWorked": "Razor-sharp psychological diagnosis of why this reel will win/exploded or stall.",
+  "viralTriggers": ["Concrete viral trigger 1", "Concrete viral trigger 2"],
+  "stealableFormula": "Reusable 1-line hook/structure blueprint.",
+  "surgicalUpside": ["Optional 10% surgical refinement preserving authenticity"],
   "onScreenTextDetected": ["Exact text overlay phrases read directly from the inspected frames"],
   "timeline": [
     {{"sec": 0.5, "timeLabel": "0:00", "frameUrl": "data/drafts/.../v1_frame_01.jpg", "score": 84, "status": "strong|watch|dip", "note": "Specific visual + retention critique of this exact frame"}}
@@ -1299,7 +1744,7 @@ Rules:
 - Provide one timeline entry per extracted frame in chronological order.
 - Reference concrete visual/audio details from the actual media (framing, text legibility, contrast, cuts/10s, vocal onset, movement, pattern interrupts).
 - Provide 3 to 5 prioritized fixesBeforePosting, 3 rewrittenHooks, and 2 rewrittenCtas tailored to the Brand Context and {"Paid Ad" if mode == "ad" else "Organic Reel"} mode.
-- Never mention third-party competitor tool names. Return valid JSON only.
+- NEVER put 0 for an uninspected dimension (use null instead) and NEVER mention third-party competitor tool names. Return valid JSON only.
 """
 
     engine_used = "telemetry-fallback"
@@ -1385,7 +1830,20 @@ Rules:
             raw_result = _heuristic_draft_analysis(meta, audio_dips, frames, transcript, script_hint, prev_analysis)
             engine_used = "heuristic-telemetry"
 
-    analysis = _normalize_draft_analysis(raw_result or {}, frames, prev_analysis, analysis_mode=mode, conversion_goal=goal)
+    analysis = _normalize_draft_analysis(
+        raw_result or {},
+        frames,
+        prev_analysis,
+        analysis_mode=mode,
+        conversion_goal=goal,
+        watched_video=watched_video,
+        listened_audio=listened_audio,
+        vision_inspected=vision_inspected,
+        has_audio=bool(meta.get("hasAudio")),
+        is_preview_stub=bool(meta.get("isPreviewStub")),
+        empirical_metrics=empirical_metrics,
+        blind_mode=blind_mode,
+    )
     if perceptual_ledger and not analysis.get("onScreenTextDetected"):
         obs_txt = perceptual_ledger.get("onScreenTextDetected")
         if isinstance(obs_txt, list):
@@ -1401,6 +1859,8 @@ Rules:
         "framesExtracted": len(frames),
         "hasAudio": bool(meta.get("hasAudio")),
         "isPreviewStub": bool(meta.get("isPreviewStub")),
+        "inspectedDimensions": analysis.get("inspectedDimensions") or [],
+        "uninspectedDimensions": analysis.get("uninspectedDimensions") or [],
         "transcriptWords": len(transcript.split()) if transcript else 0,
         "engine": engine_used,
         "visionError": vision_error,
@@ -1468,6 +1928,8 @@ Rules:
         "twoPassUsed": two_pass_used,
         "visionError": vision_error,
         "modalityCoverage": modality_coverage,
+        "calibration": analysis.get("calibration"),
+        "empiricalMetrics": empirical_metrics,
         "analysis": analysis,
         "versions": updated_versions,
         "createdAt": existing.get("createdAt") or now_iso,
@@ -2033,14 +2495,19 @@ def create_draft_from_clip(short_code, workspace_id="aisimple", parent_draft_id=
         title=title or f"Clip {sc}",
         move_source=False,
     )
-    # Persist source metadata + any valid existing transcript onto the draft record
+    # Persist source metadata + empirical performance + any valid existing transcript onto the draft record
     did = res.get("draftId")
+    emp_meta = _lookup_tracked_empirical_metrics(sc)
     if did:
         rec = _load_draft_record(did) or {}
         rec["sourceShortCode"] = sc
-        rec["expectedDuration"] = exp_dur
+        rec["expectedDuration"] = exp_dur or (emp_meta or {}).get("duration") or 0.0
         rec["isPreviewStub"] = is_stub
-        src_tr = str(src_meta.get("transcript") or "").strip()
+        if emp_meta:
+            rec["empiricalMetrics"] = {k: v for k, v in emp_meta.items() if k not in {"transcript", "caption"}}
+            if emp_meta.get("caption"):
+                rec["sourceCaption"] = str(emp_meta["caption"])[:1600]
+        src_tr = str(src_meta.get("transcript") or (emp_meta or {}).get("transcript") or "").strip()
         if len(src_tr) >= 12:
             rec["sourceTranscript"] = src_tr[:12000]
         _atomic_write_json(_draft_analysis_path(did), rec, mode=0o600)

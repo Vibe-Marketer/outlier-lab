@@ -454,7 +454,7 @@ test('computeAccountAudit computes deterministic 0-100 score, exact 2 winners, 2
   assert.equal(emptyAudit.ok, false);
 });
 
-test('globalSearchVideos merges live public YouTube + DDG + workspace library and ranks by outlier ratio', async () => {
+test('globalSearchVideos returns live public YouTube + DDG items strictly separated from workspaceMatches and ranks by outlier ratio', async () => {
   const ytHtml = makeYtResultsHtml([
     { id: 'gs000000001', title: 'Viral Hooks Breakdown Shorts', channel: 'Devin Jatho', handle: 'devinjatho', views: 500000, lengthText: '0:44' },
     { id: 'gs000000002', title: 'Basic Hook Tip', channel: 'Small Creator', handle: 'smallcreator', views: 25000, lengthText: '0:39' },
@@ -480,7 +480,9 @@ test('globalSearchVideos merges live public YouTube + DDG + workspace library an
 
   assert.equal(res.ok, true);
   assert.ok(res.count >= 4);
-  assert.ok(res.items.some((i) => i.shortCode === 'WS_001'));
+  assert.ok(!res.items.some((i) => i.shortCode === 'WS_001'), 'workspace videos must never silently mix into public items');
+  assert.ok(res.workspaceMatches.some((i) => i.shortCode === 'WS_001'), 'matching workspace videos should be returned in workspaceMatches');
+  assert.ok(res.items.every((i) => i.isPublicResult === true));
   assert.ok(res.items.some((i) => i.shortCode === 'yt_gs000000001'));
   assert.equal(res.items[0].shortCode, 'yt_gs000000001');
   assert.ok(res.items[0].ratio >= 2);
@@ -823,8 +825,9 @@ test('A+ output quality: distinct archetypes, concrete fixes, noise dedup, rich 
     },
     { fetchImpl: async () => makeResponse('<html></html>') }
   );
-  const peer = lk.creators.find((c) => c.handle === '@peerpro');
+  const peer = lk.workspaceMatches.find((c) => c.handle === '@peerpro');
   assert.ok(peer);
+  assert.ok(!lk.creators.some((c) => c.handle === '@peerpro'), 'workspace peers stay separated from external public lookalikes');
   assert.ok(peer.matchReason.includes('Topic overlap:'));
   assert.ok(peer.matchReason.includes('Format:'));
   assert.ok(peer.matchReason.includes('Cadence:'));

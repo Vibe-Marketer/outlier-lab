@@ -10,9 +10,202 @@
  */
 
 import crypto from 'node:crypto';
-import { getEnvValue, loadAiConfigDoc, resolveStoredKeyInfo, videoProviderInfo, videoProviderEnvironmentKey } from './bridge-store.js';
+import {
+  FirestoreError,
+  getEnvValue,
+  isFirestoreQuotaError,
+  loadAiConfigDoc,
+  resolveStoredKeyInfo,
+  videoProviderEnvironmentKey,
+  videoProviderInfo,
+} from './bridge-store.js';
 
 const TOKSCRIPT_ENDPOINT = 'https://api.tokscript.com/mcp';
+const TEAM_CRED_CACHE_TTL_MS = 30 * 60 * 1000;
+const _teamProviderCredCache = new Map();
+
+export function resetVideoProviderCredentialCache(provider = '') {
+  if (provider) _teamProviderCredCache.delete(String(provider).toLowerCase());
+  else _teamProviderCredCache.clear();
+}
+
+function isTransientProviderStorageError(err) {
+  if (!err) return false;
+  if (isFirestoreQuotaError(err)) return true;
+  if (err instanceof FirestoreError && (err.status === 429 || err.status === 503 || err.status === 504)) return true;
+  const msg = String(err?.message || '');
+  return /\b429\b|RESOURCE_EXHAUSTED|quota\s+exceeded|temporarily\s+unavailable/i.test(msg);
+}
+
+/**
+ * Safely resolve a video provider credential (`apify` | `tokscript` | `composio`)
+ * preserving fail-closed security invariants while serving a warm in-memory team
+ * credential cache during transient Firestore 429 quota spikes.
+ */
+export async function resolveVideoProviderCredential(
+  provider,
+  { useTeamCredentials = false, disableProviderCredentials = false } = {}
+) {
+  const pid = String(provider || '').trim().toLowerCase();
+  const label = pid === 'tokscript' ? 'TokScript' : pid === 'apify' ? 'Apify' : pid === 'composio' ? 'Composio' : pid;
+  if (disableProviderCredentials) {
+    return { key: '', source: 'disabled', configured: false, transientError: false, cached: false, error: '' };
+  }
+  if (useTeamCredentials) {
+    try {
+      const info = await videoProviderInfo(pid);
+      const key = String(info?.key || '').trim();
+      const source = String(info?.source || (key ? 'saved' : 'none'));
+      if (key) {
+        _teamProviderCredCache.set(pid, { key, source, cachedAt: Date.now() });
+      } else {
+        _teamProviderCredCache.delete(pid);
+      }
+      return {
+        key,
+        source,
+        configured: Boolean(key),
+        transientError: false,
+        cached: false,
+        error: key ? '' : `${label} token not configured`,
+      };
+    } catch (err) {
+      if (isTransientProviderStorageError(err)) {
+        const cached = _teamProviderCredCache.get(pid);
+        if (cached && cached.key && Date.now() - cached.cachedAt < TEAM_CRED_CACHE_TTL_MS) {
+          return {
+            key: cached.key,
+            source: cached.source,
+            configured: true,
+            transientError: true,
+            cached: true,
+            error: `Using cached ${label} credential during Firestore quota 429.`,
+          };
+        }
+        return {
+          key: '',
+          source: 'unavailable',
+          configured: false,
+          transientError: true,
+          cached: false,
+          error: `Firestore quota temporarily reached (HTTP 429) while loading saved ${label} credential.`,
+        };
+      }
+      _teamProviderCredCache.delete(pid);
+      return {
+        key: '',
+        source: 'error',
+        configured: false,
+        transientError: false,
+        cached: false,
+        error: `${label} credential unavailable`,
+      };
+    }
+  }
+  try {
+    const key = String(videoProviderEnvironmentKey(pid) || '').trim();
+    return {
+      key,
+      source: key ? 'env' : 'none',
+      configured: Boolean(key),
+      transientError: false,
+      cached: false,
+      error: key ? '' : `${label} token not configured`,
+    };
+  } catch {
+    return {
+      key: '',
+      source: 'error',
+      configured: false,
+      transientError: false,
+      cached: false,
+      error: `${label} credential unavailable`,
+    };
+  }
+}
+
+/**
+ * Execute an Apify Actor synchronously and return dataset items with strict timeout,
+ * spend cap, Bearer authentication (never in query string), and honest HTTP error reporting.
+ */
+export async function runApifyActorSync(
+  actorId,
+  input = {},
+  { token = '', timeoutMs = 19_000, maxTotalChargeUsd = 0.08, fetchImpl = fetch } = {}
+) {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) {
+    return { ok: false, status: 0, items: [], error: 'Apify token not configured.' };
+  }
+  const cleanActor = String(actorId || '').trim();
+  if (!cleanActor) {
+    return { ok: false, status: 0, items: [], error: 'Missing Apify actor ID.' };
+  }
+  const actorTimeoutSec = Math.max(8, Math.min(45, Math.floor((Number(timeoutMs) || 19_000) / 1000) - 2));
+  const qs = new URLSearchParams({
+    maxTotalChargeUsd: String(Number(maxTotalChargeUsd || 0.08)),
+    timeout: String(actorTimeoutSec),
+  });
+  const endpoint = `https://api.apify.com/v2/acts/${encodeURIComponent(cleanActor)}/run-sync-get-dataset-items?${qs.toString()}`;
+  const scrub = (s) => (cleanToken ? String(s || '').split(cleanToken).join('[REDACTED]') : String(s || ''));
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${cleanToken}`,
+      },
+      body: JSON.stringify(input && typeof input === 'object' ? input : {}),
+      signal: AbortSignal.timeout(Math.max(4_000, Number(timeoutMs) || 19_000)),
+    });
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const errBody = await res.json();
+        detail = String(errBody?.error?.message || errBody?.message || '').trim().slice(0, 140);
+      } catch {
+        detail = '';
+      }
+      const statusHint =
+        res.status === 401
+          ? 'invalid or revoked Apify API token'
+          : res.status === 402
+            ? 'Apify monthly usage or credit limit reached'
+            : res.status === 403
+              ? 'Apify actor access forbidden'
+              : res.status === 408
+                ? 'Apify actor run timed out'
+                : res.status === 429
+                  ? 'Apify rate limit reached'
+                  : detail || 'Apify request failed';
+      return {
+        ok: false,
+        status: res.status,
+        items: [],
+        error: scrub(`Apify ${cleanActor} HTTP ${res.status}: ${detail || statusHint}`),
+      };
+    }
+    const raw = await res.json().catch(() => []);
+    const arr = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
+    const firstErr = arr.find((it) => it && typeof it === 'object' && it.error && Object.keys(it).length <= 4);
+    const valid = arr.filter((it) => it && typeof it === 'object' && !it.error);
+    if (!valid.length && firstErr) {
+      return {
+        ok: false,
+        status: res.status,
+        items: [],
+        error: scrub(`Apify ${cleanActor} returned error: ${String(firstErr.errorDescription || firstErr.error || 'empty').slice(0, 140)}`),
+      };
+    }
+    return { ok: true, status: res.status, items: valid, error: '' };
+  } catch (err) {
+    const msg = scrub(err?.name === 'TimeoutError' || /timeout|aborted/i.test(String(err?.message || ''))
+      ? `Apify ${cleanActor} timed out after ${Math.round((Number(timeoutMs) || 19_000) / 1000)}s`
+      : `Apify ${cleanActor} network error: ${String(err?.message || 'failed').slice(0, 140)}`);
+    return { ok: false, status: 0, items: [], error: msg };
+  }
+}
 
 export function detectPlatformFromUrl(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -184,10 +377,9 @@ async function fetchTokScriptSingle(cleanUrl, plat, useTeamCredentials, disableP
   };
   const toolName = toolMap[plat];
   if (!toolName || disableProviderCredentials) return { data: null, err: '' };
-  let key;
-  try { key = useTeamCredentials ? (await videoProviderInfo('tokscript')).key : videoProviderEnvironmentKey('tokscript'); }
-  catch { return { data: null, err: 'TokScript credential unavailable' }; }
-  if (!key) return { data: null, err: 'TokScript key not configured' };
+  const cred = await resolveVideoProviderCredential('tokscript', { useTeamCredentials, disableProviderCredentials });
+  if (!cred.key) return { data: null, err: cred.error || 'TokScript key not configured' };
+  const key = cred.key;
 
   try {
     const headers = {
@@ -261,10 +453,9 @@ async function fetchTokScriptSingle(cleanUrl, plat, useTeamCredentials, disableP
 
 async function fetchApifyInstagramSingle(cleanUrl, useTeamCredentials, disableProviderCredentials) {
   if (disableProviderCredentials) return { data: null, err: '' };
-  let token;
-  try { token = useTeamCredentials ? (await videoProviderInfo('apify')).key : videoProviderEnvironmentKey('apify'); }
-  catch { return { data: null, err: 'Apify credential unavailable' }; }
-  if (!token) return { data: null, err: 'Apify token not configured' };
+  const cred = await resolveVideoProviderCredential('apify', { useTeamCredentials, disableProviderCredentials });
+  if (!cred.key) return { data: null, err: cred.error || 'Apify token not configured' };
+  const token = cred.key;
   try {
     const res = await fetch(
       'https://api.apify.com/v2/acts/apify~instagram-scraper/run-sync-get-dataset-items?maxTotalChargeUsd=0.05',

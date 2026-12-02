@@ -301,18 +301,39 @@ export function classifyConversionIntent(row) {
   return 'balanced';
 }
 
+const CONCRETE_ANCHOR_RE =
+  /(?:\$\s*\d|\b\d+(?:\.\d+)?\s*(?:%|k|m|b|x|million|billion|thousand|days?|months?|years?|hrs?|hours?|mins?|minutes?|seconds?|steps?|ways?|tools?|codes?|things?|rules?|secrets?|mistakes?|prompts?|clients?|leads?|views?)\b|\b(?:gemini|claude|chatgpt|openai|gpt|ferrari|youtube|instagram|tiktok|stripe|zapier|iphone|smartphone|robot|ai\s+agent|opus|sora|meta|google|apple|tesla)\b)/i;
+
+const CURIOSITY_GAP_RE =
+  /\b(?:not\s+many\s+people|nobody\s+(?:tells|talks|knows)|secret|here(?:'s| is)\s+(?:why|how|the\s+truth|what)|this\s+is\s+(?:why|the\s+coolest|insane)|watch\s+what|what\s+happens\s+(?:next|when)|only\s+because|one\s+thing|three\s+things|truth\s+about|mistake|the\s+beauty\s+of|why\s+is|how\s+would\s+i|stop\s+asking|stop\s+doing|stop\s+making|turn\s+\w+\s+into|just\s+integrated|just\s+dropped|just\s+launched)\b/i;
+
+const THROAT_CLEARING_RE =
+  /^(?:(?:hey|hi|hello|what'?s\s+up|yo)\s+(?:guys|everyone|everybody|friends|folks|y'?all)|welcome\s+back|good\s+(?:morning|afternoon|evening)|happy\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|just\s+wanted\s+to\s+(?:hop\s+on|check\s+in|share|say)|(?:my\s+)?daily\s+update|quick\s+update|in\s+today'?s\s+(?:video|reel|episode))\b/i;
+
+const IMPLICIT_ENGAGEMENT_RE =
+  /\b(?:number\s+(?:one|two|three|1|2|3)|first|second|third|step\s+one|checklist|framework|rule|standard|formula|playbook|secret\s+codes?|free\s+(?:tools?|prompts?|templates?)|you\s+only\s+get\s+what\s+you\s+think|most\s+people|everyone\s+tells\s+you|saturated|goat|coolest\s+thing|million\s+dollars|consequence|contrarian|unpopular)\b/i;
+
 export function extractContentComponents(row) {
-  const hook = String(row?.hook || row?.title || row?.caption || '').trim().slice(0, 240);
-  const full = `${hook} ${row?.transcript || ''}`.toLowerCase();
+  const transcript = String(row?.transcript || '').trim();
+  const caption = String(row?.caption || '').trim();
+  const rawHook = String(row?.hook || '').trim();
+  const rawTitle = String(row?.title || '').trim();
+  const firstTranscriptLine = transcript
+    ? (transcript.split(/(?<=[.!?…])\s+|\n+/)[0] || transcript).trim().slice(0, 240)
+    : '';
+  const hook = (rawHook || firstTranscriptLine || rawTitle || caption).trim().slice(0, 240);
+  const openingWindow = `${hook} ${transcript.slice(0, 220)}`.trim();
+  const full = `${hook} ${caption} ${transcript}`.toLowerCase();
   const hl = hook.toLowerCase();
+  const openLow = openingWindow.toLowerCase();
   const dur = Number(row?.duration ?? row?.videoDuration ?? 0) || 0;
 
   let hookType = 'direct_callout';
-  if (/\b(stop|don'?t|never|wrong|myth|lie|nobody tells|unpopular|secret)\b/i.test(hl)) hookType = 'contrarian';
-  else if (hook.slice(0, 120).includes('?') || /^(why|how|what|did you|have you|would you)\b/i.test(hl)) hookType = 'question';
-  else if (/\b(\d+\s+(ways|steps|tools|mistakes|things|tips|rules|prompts|reasons)|top\s+\d+)\b/i.test(hl)) hookType = 'number_list';
-  else if (/\b(how to|step by step|tutorial|watch me|let me show|here'?s how)\b/i.test(hl)) hookType = 'tutorial_how_to';
-  else if (/\b(i tried|i tested|i spent|i built|last week|yesterday|story|when i)\b/i.test(hl)) hookType = 'story_reveal';
+  if (/\b(stop|don'?t|never|wrong|myth|lie|nobody tells|unpopular|secret|actually|instead of|kill|delete)\b/i.test(hl)) hookType = 'contrarian';
+  else if (hook.slice(0, 140).includes('?') || /^(why|how|what|did you|have you|would you|can i|could you|ever wonder)\b/i.test(hl)) hookType = 'question';
+  else if (/\b(\d+\s+(ways|steps|tools|mistakes|things|tips|rules|prompts|reasons|codes|secrets|habits|lessons|frameworks|hacks)|top\s+\d+|there(?:'s| are)\s+(?:three|3|four|4|five|5|seven|7|ten|10)\s+things)\b/i.test(openLow)) hookType = 'number_list';
+  else if (/\b(how to|step by step|tutorial|watch me|let me show|here'?s how|you can turn|use these|type this)\b/i.test(openLow)) hookType = 'tutorial_how_to';
+  else if (/\b(i tried|i tested|i spent|i built|i sell|last week|last \d+|yesterday|story|when i|this is the coolest|just integrated|just launched|just dropped|somebody turned|only because)\b/i.test(openLow)) hookType = 'story_reveal';
 
   let durationBand = 'unknown';
   if (dur > 0 && dur < 15) durationBand = 'micro_<15s';
@@ -321,18 +342,45 @@ export function extractContentComponents(row) {
   else if (dur > 60) durationBand = 'long_60s+';
 
   let ctaType = 'none';
-  if (/\b(comment\s+['"]?[a-z0-9_-]+|dm\s+me|send\s+me\s+a\s+dm)\b/i.test(full)) ctaType = 'comment_keyword';
+  if (/\b(comment\s+['"“”]?[a-z0-9_-]+|dm\s+me|send\s+me\s+a\s+dm|drop\s+['"“”]?[a-z0-9_-]+)\b/i.test(full)) ctaType = 'comment_keyword';
   else if (/\b(save\s+this|bookmark)\b/i.test(full)) ctaType = 'save_bookmark';
-  else if (/\b(share\s+this|send\s+this\s+to)\b/i.test(full)) ctaType = 'share_send';
+  else if (/\b(share\s+this|send\s+this\s+to|tag\s+a\s+friend)\b/i.test(full)) ctaType = 'share_send';
   else if (/\b(follow\s+for|follow\s+me|subscribe)\b/i.test(full)) ctaType = 'follow_series';
   else if (/\b(link\s+in\s+bio|click\s+the\s+link|book\s+a\s+call|sign\s+up|free\s+trial)\b/i.test(full)) ctaType = 'link_offer';
 
   let format = 'talking_head';
-  if (/\b(screen|dashboard|workflow|automation|claude|gpt|prompt|demo|click|tool)\b/i.test(full)) format = 'screen_demo_hybrid';
+  if (/\b(screen|dashboard|workflow|automation|claude|gpt|chatgpt|gemini|prompt|demo|click|tool|mockup|ui)\b/i.test(full)) format = 'screen_demo_hybrid';
   else if (hookType === 'number_list') format = 'listicle_breakdown';
   else if (hookType === 'story_reveal') format = 'story_talking_head';
 
-  return { hookType, format, durationBand, ctaType };
+  const openingWordCount = hook ? hook.split(/\s+/).filter(Boolean).length : 0;
+  const transcriptWordCount = transcript ? transcript.split(/\s+/).filter(Boolean).length : 0;
+  const fullWordCount = `${caption} ${transcript}`.trim().split(/\s+/).filter(Boolean).length;
+  const speechDensityWps = dur > 0 && transcriptWordCount > 0 ? Math.round((transcriptWordCount / dur) * 100) / 100 : 0;
+  const hasConcreteAnchor = CONCRETE_ANCHOR_RE.test(openingWindow) || CONCRETE_ANCHOR_RE.test(caption.slice(0, 220));
+  const hasCuriosityGap = CURIOSITY_GAP_RE.test(openingWindow) || hook.slice(0, 120).includes('?');
+  const hasThroatClearing = THROAT_CLEARING_RE.test(hook) || THROAT_CLEARING_RE.test(firstTranscriptLine);
+  const hasImplicitEngagementTrigger =
+    ctaType !== 'none' ||
+    IMPLICIT_ENGAGEMENT_RE.test(full) ||
+    (hasCuriosityGap && hasConcreteAnchor) ||
+    hookType === 'number_list' ||
+    hookType === 'contrarian';
+
+  return {
+    hookType,
+    format,
+    durationBand,
+    ctaType,
+    openingWordCount,
+    transcriptWordCount,
+    fullWordCount,
+    speechDensityWps,
+    hasConcreteAnchor,
+    hasCuriosityGap,
+    hasThroatClearing,
+    hasImplicitEngagementTrigger,
+  };
 }
 
 export function computeOrganicVelocityScore(row, myFollowers = 0, halfLifeDays = 30, nowSec = Date.now() / 1000) {
@@ -529,6 +577,7 @@ export async function loadWorkspaceCorpus(
                 plays,
                 likes: safeFiniteNonNeg(it.likesCount ?? it.likes, 0),
                 comments: safeFiniteNonNeg(it.commentsCount ?? it.comments, 0),
+                creatorMedianPlays: Math.round(med),
                 ratio: Math.round((plays / Math.max(1, med)) * 100) / 100,
                 duration: safeFiniteNonNeg(it.videoDuration ?? it.duration, 0),
                 caption: cap.slice(0, 500),
@@ -742,7 +791,9 @@ export async function buildGroundingPacket({
     }
   }
   if (fallbackNote) lines.push(`- Note: ${fallbackNote}`);
-  lines.push('Anchor your predictedViewsRange, hook rewrites, and critique explicitly in these peer-cohort numbers and recent winning patterns.');
+  lines.push(
+    'Anchor your predictedViewsRange, hook rewrites, and critique explicitly in these peer-cohort numbers and recent winning patterns. Calibrate scores against real peer winners (raw talking-head and in-world formats score 78-95 when psychological hook tension, density, and audience fit match top peer winners — NEVER dock raw authentic reels for missing studio polish).'
+  );
 
   return {
     ok: true,
@@ -761,4 +812,178 @@ export async function buildGroundingPacket({
     },
     promptText: lines.join('\n'),
   };
+}
+
+let _trackedIndexCache = { dataDir: '', expiresAt: 0, byShortCode: new Map() };
+
+export function extractCandidateShortCode(...candidates) {
+  for (const raw of candidates) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    const base = path.basename(s).replace(/\.[a-z0-9]{2,5}$/i, '');
+    // Match prefixed TikTok/YouTube IDs (ti_..., yo_...) or standard Instagram shortcodes (9-15 chars, mixed case/digits/_/-)
+    if (/^(?:ti_\d{8,}|yo_[A-Za-z0-9_-]{8,16})$/.test(base)) return base;
+    if (/^[A-Za-z0-9_-]{8,24}$/.test(base) && !/^(?:draft|video|clip|upload|screen|recording|untitled)/i.test(base)) {
+      return base;
+    }
+    const urlMatch = s.match(/(?:\/reel\/|\/reels\/|\/p\/|\/shorts\/|\/video\/|[?&]v=)([A-Za-z0-9_-]{8,24})/i);
+    if (urlMatch) return urlMatch[1];
+  }
+  return '';
+}
+
+export async function lookupTrackedReelByShortCode(
+  shortCode,
+  { dataDir = DATA_DIR, config = null, workspaceId = 'aisimple' } = {}
+) {
+  const sc = String(shortCode || '').trim();
+  if (!sc) return null;
+
+  // 1. Check config.singleVideos first if provided
+  if (config && Array.isArray(config.singleVideos)) {
+    const hit = config.singleVideos.find((v) => String(v?.shortCode || v?.id || '').trim() === sc);
+    if (hit && typeof hit === 'object') {
+      const plays = safeFiniteNonNeg(hit.plays ?? hit.views, 0);
+      const likes = safeFiniteNonNeg(hit.likes, 0);
+      const comments = safeFiniteNonNeg(hit.comments, 0);
+      const ratio = safeFiniteNonNeg(hit.ratio, 0);
+      const cl = classifyPost(hit);
+      return {
+        shortCode: sc,
+        platform: String(hit.platform || 'instagram'),
+        creator_username: String(hit.creator_username || hit.creator || '').replace(/^@+/, ''),
+        url: String(hit.url || ''),
+        title: String(hit.title || ''),
+        caption: String(hit.caption || ''),
+        hook: String(hit.hook || ''),
+        transcript: String(hit.transcript || ''),
+        duration: safeFiniteNonNeg(hit.duration ?? hit.videoDuration, 0),
+        plays,
+        likes,
+        comments,
+        shares: safeFiniteNonNeg(hit.shares, 0),
+        saves: safeFiniteNonNeg(hit.saves, 0),
+        creatorMedianPlays: safeFiniteNonNeg(hit.creatorMedianPlays, 0),
+        ratio: ratio > 0 ? ratio : null,
+        engRatePct: computeEngRatePct(hit),
+        ...cl,
+      };
+    }
+  }
+
+  // 2. Cached full index across data/*_posts.json + data/socials/*.json (60s TTL)
+  const now = Date.now();
+  if (_trackedIndexCache.dataDir !== dataDir || _trackedIndexCache.expiresAt < now) {
+    const map = new Map();
+    try {
+      const files = await fs.readdir(dataDir);
+      for (const name of files) {
+        if (!name.endsWith('_posts.json')) continue;
+        try {
+          const doc = JSON.parse(await fs.readFile(path.join(dataDir, name), 'utf8'));
+          const items = Array.isArray(doc?.items) ? doc.items : Array.isArray(doc) ? doc : [];
+          if (!items.length) continue;
+          const profName = name.replace(/_posts\.json$/, '');
+          const classes = classifyCreatorPosts(items);
+          const orgPlays = items
+            .map((it, i) => ({ plays: safeFiniteNonNeg(it?.videoPlayCount ?? it?.videoViewCount ?? it?.plays, 0), cl: classes[i] }))
+            .filter((x) => x.plays > 0 && !x.cl.isCommercial && x.cl.contentClass === 'organic')
+            .map((x) => x.plays);
+          const med = median(orgPlays) || 1;
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            const cl = classes[i];
+            const code = String(it?.shortCode || it?.id || '').trim();
+            if (!code) continue;
+            const plays = safeFiniteNonNeg(it?.videoPlayCount ?? it?.videoViewCount ?? it?.plays, 0);
+            const likes = safeFiniteNonNeg(it?.likesCount ?? it?.likes, 0);
+            const comments = safeFiniteNonNeg(it?.commentsCount ?? it?.comments, 0);
+            const shares = safeFiniteNonNeg(it?.shares, 0);
+            const saves = safeFiniteNonNeg(it?.saves, 0);
+            const tr = String(it?.transcript || '').trim();
+            const cap = String(it?.caption || '').trim();
+            const ratio = plays > 0 ? Math.round((plays / Math.max(1, med)) * 100) / 100 : null;
+            map.set(code, {
+              shortCode: code,
+              platform: String(it?.platform || 'instagram'),
+              creator_username: String(it?.ownerUsername || it?.creator_username || profName).replace(/^@+/, ''),
+              url: String(it?.url || ''),
+              title: String(it?.title || (cap ? cap.split('\n')[0].slice(0, 140) : '')),
+              caption: cap,
+              hook: String(it?.hook || (tr ? tr.split('\n')[0] : cap.split('\n')[0]) || '').slice(0, 220),
+              transcript: tr,
+              duration: safeFiniteNonNeg(it?.videoDuration ?? it?.duration, 0),
+              plays,
+              likes,
+              comments,
+              shares,
+              saves,
+              creatorMedianPlays: Math.round(med),
+              ratio,
+              engRatePct: computeEngRatePct({ plays, likes, comments, shares, saves }),
+              ...cl,
+            });
+          }
+        } catch {}
+      }
+    } catch {}
+
+    // Also index data/socials/*.json
+    try {
+      const socDir = path.join(dataDir, 'socials');
+      const sFiles = await fs.readdir(socDir);
+      for (const name of sFiles) {
+        if (!name.endsWith('.json') || name.startsWith('history_')) continue;
+        try {
+          const doc = JSON.parse(await fs.readFile(path.join(socDir, name), 'utf8'));
+          const items = Array.isArray(doc?.items) ? doc.items : [];
+          if (!items.length) continue;
+          const classes = classifyCreatorPosts(items);
+          const orgPlays = items
+            .map((it, i) => ({ plays: safeFiniteNonNeg(it?.plays ?? it?.views ?? it?.videoPlayCount, 0), cl: classes[i] }))
+            .filter((x) => x.plays > 0 && !x.cl.isCommercial)
+            .map((x) => x.plays);
+          const med = median(orgPlays) || 1;
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            const cl = classes[i];
+            const code = String(it?.shortCode || it?.id || '').trim();
+            if (!code || map.has(code)) continue;
+            const plays = safeFiniteNonNeg(it?.plays ?? it?.views ?? it?.videoPlayCount, 0);
+            const likes = safeFiniteNonNeg(it?.likes ?? it?.likesCount, 0);
+            const comments = safeFiniteNonNeg(it?.comments ?? it?.commentsCount, 0);
+            const shares = safeFiniteNonNeg(it?.shares, 0);
+            const saves = safeFiniteNonNeg(it?.saves, 0);
+            const tr = String(it?.transcript || '').trim();
+            const cap = String(it?.caption || it?.title || '').trim();
+            const ratio = plays > 0 ? Math.round((plays / Math.max(1, med)) * 100) / 100 : null;
+            map.set(code, {
+              shortCode: code,
+              platform: String(it?.platform || doc?.platform || 'instagram'),
+              creator_username: String(it?.creator_username || doc?.handle || workspaceId).replace(/^@+/, ''),
+              url: String(it?.url || ''),
+              title: String(it?.title || cap.split('\n')[0] || '').slice(0, 140),
+              caption: cap,
+              hook: String(it?.hook || cap.split('\n')[0] || '').slice(0, 220),
+              transcript: tr,
+              duration: safeFiniteNonNeg(it?.duration ?? it?.videoDuration, 0),
+              plays,
+              likes,
+              comments,
+              shares,
+              saves,
+              creatorMedianPlays: Math.round(med),
+              ratio,
+              engRatePct: computeEngRatePct({ plays, likes, comments, shares, saves }),
+              ...cl,
+            });
+          }
+        } catch {}
+      }
+    } catch {}
+
+    _trackedIndexCache = { dataDir, expiresAt: now + 60_000, byShortCode: map };
+  }
+
+  return _trackedIndexCache.byShortCode.get(sc) || null;
 }
