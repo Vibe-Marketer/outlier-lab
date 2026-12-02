@@ -472,6 +472,20 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     return parts.join(' · ');
   }
 
+  function extractErrMsg(err, fallback) {
+    if (typeof OL.extractMessage === 'function') {
+      return OL.extractMessage(err, fallback || 'Request failed');
+    }
+    if (!err) return fallback || 'Request failed';
+    if (typeof err === 'string') return err.trim() || (fallback || 'Request failed');
+    if (err instanceof Error) return err.message || (fallback || 'Request failed');
+    if (typeof err === 'object') {
+      if (typeof err.message === 'string' && err.message.trim()) return err.message.trim();
+      if (typeof err.error === 'string' && err.error.trim()) return err.error.trim();
+    }
+    return fallback || 'Request failed';
+  }
+
   async function pullRemoteBrainAndDocs(wsId) {
     const res = await safeApi('/api/mcp/sync-brain', {
       workspaceId: wsId,
@@ -480,17 +494,30 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     if (!res || !res.ok) {
       throw new Error((res && (res.message || res.error)) || 'Remote Brain MCP sync failed');
     }
+    const brainObj = res.brain && typeof res.brain === 'object' ? res.brain : {};
+    const derivedCounts = res.counts && typeof res.counts === 'object'
+      ? res.counts
+      : {
+          memories: Array.isArray(res.memories) ? res.memories.length : (Array.isArray(brainObj.memories) ? brainObj.memories.length : 0),
+          personas: Array.isArray(brainObj.personas) ? brainObj.personas.length : (brainObj.persona ? 1 : 0),
+          stories: Array.isArray(brainObj.personas) ? brainObj.personas.reduce((s, p) => s + (Array.isArray(p?.stories) ? p.stories.length : 0), 0) : 0,
+          hooks: Array.isArray(brainObj.personas) ? brainObj.personas.reduce((s, p) => s + (Array.isArray(p?.accountHooks) ? p.accountHooks.length : 0), 0) : 0,
+          avatars: Array.isArray(brainObj.avatars) ? brainObj.avatars.length : 0,
+          assets: Array.isArray(res.documents) ? res.documents.length : (Array.isArray(brainObj.assets) ? brainObj.assets.length : 0),
+          offers: Array.isArray(brainObj.offers) ? brainObj.offers.length : 0,
+        };
+    const syncedAt = res.lastSyncedAt || res.syncedAt || new Date().toISOString();
     _mcpSyncCache[wsId] = {
-      lastSyncedAt: res.lastSyncedAt || new Date().toISOString(),
-      counts: res.counts || {},
+      lastSyncedAt: syncedAt,
+      counts: derivedCounts,
       message: res.message || '',
     };
     if (typeof OL.loadBrain === 'function') {
       await OL.loadBrain(wsId);
     }
-    const summary = formatMcpCounts(res.counts);
-    OL.toast(summary ? `Imported Remote Brain: ${summary}` : (res.message || 'Remote Brain synced'), 'success');
-    return res;
+    const summary = formatMcpCounts(derivedCounts);
+    OL.toast(summary ? `Synced Brain: ${summary}` : (res.message || 'Remote Brain synced'), 'success');
+    return { ...res, lastSyncedAt: syncedAt, counts: derivedCounts };
   }
 
   // Normalize individual persona item so legacy `persona` and remote-synced `personas[]` hydrate cleanly
@@ -1347,8 +1374,20 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       btn.disabled = true;
       btn.textContent = 'Syncing…';
       try {
-        const res = await safeApi('/api/zerodrive/sync', { workspaceId: nb.ws.id, brain: buildAiBrainPayload() });
-        OL.toast(res.syncedToCloud ? `Synced to ZeroDrive cloud (${res.vaultPath})` : `Saved local mirror (${res.files ? res.files.length : 0} files)`, 'success');
+        const brainPayload = buildAiBrainPayload();
+        const saveRes = await safeApi('/api/zerodrive/save', {
+          workspaceId: nb.ws.id,
+          category: 'brain',
+          filename: 'brand-brain.json',
+          content: JSON.stringify(brainPayload, null, 2),
+        });
+        await safeApi('/api/zerodrive/sync', { workspaceId: nb.ws.id }).catch(() => null);
+        OL.toast(
+          saveRes && saveRes.syncedToCloud
+            ? `Synced Brand Brain to ZeroDrive (${saveRes.vaultPath || saveRes.path || '_APPS/OutlierLab'})`
+            : `Saved Brand Brain to ZeroDrive mirror (${(saveRes && saveRes.path) || 'brain/brand-brain.json'})`,
+          'success'
+        );
       } catch (err) {
         OL.toast(`Sync failed: ${err.message}`, 'error');
       } finally {
@@ -1358,7 +1397,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     });
 
     // Hydrate live statuses asynchronously
-    safeApi('/api/mcp/servers').then((st) => {
+    safeApi(`/api/mcp/servers?workspace=${encodeURIComponent(nb.ws.id)}`).then((st) => {
       const pill = container.querySelector('#cos-hub-mcp-status');
       if (!pill) return;
       const connected = typeof st.connectedCount === 'number'
@@ -1372,13 +1411,18 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         pill.className = 'cos-pill cos-pill--warn';
       }
     }).catch(() => {});
-    safeApi('/api/zerodrive/status').then((st) => {
+    safeApi(`/api/zerodrive/status?workspace=${encodeURIComponent(nb.ws.id)}`).then((st) => {
       const pill = container.querySelector('#cos-hub-zd-status');
       const msg = container.querySelector('#cos-hub-zd-msg');
       if (!pill) return;
-      pill.textContent = st.connected ? 'Connected' : 'Local Mirror';
+      pill.textContent = st.connected ? 'Connected' : 'Ready to Connect';
       pill.className = `cos-pill ${st.connected ? 'cos-pill--ok' : 'cos-pill--warn'}`;
-      if (msg && st.message) msg.textContent = st.message;
+      if (msg) {
+        msg.textContent = st.message
+          || (st.connected
+            ? `Connected as ${st.accountEmail || 'ZeroDrive Account'} (${st.appFolder || st.rootFolder || '_APPS/OutlierLab'}).`
+            : 'Connect via 1-click OAuth 2.0 + PKCE to sync workspace Brain files and videos.');
+      }
     }).catch(() => {});
 
     Promise.all([
@@ -1392,7 +1436,11 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       if (st && st.configured) {
         pill.textContent = `${count} connected app${count === 1 ? '' : 's'}`;
         pill.className = 'cos-pill cos-pill--ok';
-        if (msg) msg.textContent = `Composio active for user "${st.userId || 'default'}". Connect or run tools anytime.`;
+        if (msg) msg.textContent = `Composio active${st.accountEmail ? ` (${st.accountEmail})` : ` for user "${st.userId || 'default'}"`}. Connect or run tools anytime.`;
+      } else if (st && st.transientError) {
+        pill.textContent = 'Storage Busy';
+        pill.className = 'cos-pill cos-pill--warn';
+        if (msg) msg.textContent = st.warning || 'Temporary cloud storage quota limit — retry in a moment.';
       } else {
         pill.textContent = 'Not Configured';
         pill.className = 'cos-pill';
@@ -1636,7 +1684,18 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       }
 
       const searchEl = container.querySelector('#cos-mem-search');
-      if (searchEl) searchEl.addEventListener('input', () => { state.search = searchEl.value; draw(); });
+      if (searchEl) {
+        searchEl.addEventListener('input', () => {
+          const pos = searchEl.selectionStart;
+          state.search = searchEl.value;
+          draw();
+          const nextEl = container.querySelector('#cos-mem-search');
+          if (nextEl) {
+            nextEl.focus();
+            if (typeof pos === 'number') nextEl.setSelectionRange(pos, pos);
+          }
+        });
+      }
 
       const filterEl = container.querySelector('#cos-mem-filter');
       if (filterEl) filterEl.addEventListener('change', () => { state.filterCategory = filterEl.value; draw(); });
@@ -2297,7 +2356,18 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         b.addEventListener('click', () => { state.storyView = b.getAttribute('data-sview'); draw(); });
       });
       const psSearch = container.querySelector('#ps-search');
-      if (psSearch) psSearch.addEventListener('input', () => { state.storySearch = psSearch.value; draw(); });
+      if (psSearch) {
+        psSearch.addEventListener('input', () => {
+          const pos = psSearch.selectionStart;
+          state.storySearch = psSearch.value;
+          draw();
+          const nextEl = container.querySelector('#ps-search');
+          if (nextEl) {
+            nextEl.focus();
+            if (typeof pos === 'number') nextEl.setSelectionRange(pos, pos);
+          }
+        });
+      }
 
       const tellBtn = container.querySelector('#ps-tell-story');
       if (tellBtn) tellBtn.addEventListener('click', () => openTellStoryModal(persona, updatePersona, draw));
@@ -4456,7 +4526,19 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         b.addEventListener('click', () => { state.origin = b.getAttribute('data-orig'); draw(); });
       });
       container.querySelector('#as-type').addEventListener('change', (e) => { state.type = e.target.value; draw(); });
-      container.querySelector('#as-search').addEventListener('input', (e) => { state.search = e.target.value; draw(); });
+      const asSearchEl = container.querySelector('#as-search');
+      if (asSearchEl) {
+        asSearchEl.addEventListener('input', (e) => {
+          const pos = asSearchEl.selectionStart;
+          state.search = e.target.value;
+          draw();
+          const nextEl = container.querySelector('#as-search');
+          if (nextEl) {
+            nextEl.focus();
+            if (typeof pos === 'number') nextEl.setSelectionRange(pos, pos);
+          }
+        });
+      }
 
       container.querySelectorAll('[data-as-view]').forEach((b) => {
         b.addEventListener('click', () => {
@@ -4573,12 +4655,13 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // ROUTE 8: settings — Integrations & System Health (5 Clean Tabs)
+  // ROUTE 8: settings — Integrations & System Health (6 Clean Tabs)
   // ═══════════════════════════════════════════════════════════════════════
   function renderSettings(container, params) {
     ensureStyles();
     OL.setBreadcrumb([{ label: 'Settings & System Health' }]);
 
+    const hasExplicitTab = Boolean(params && params.tab);
     const initialTab = (params && params.tab) || _lastSettingsTab || 'health';
     _lastSettingsTab = initialTab;
 
@@ -4592,11 +4675,36 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       zdFiles: [],
       zdPreview: null,
       zdAllWorkspaces: false,
+      zdSaving: false,
+      zdSyncing: false,
       compToolkits: [],
       compConns: [],
       compTools: [],
       compExecOut: null,
       compSearch: '',
+      compSaving: false,
+      compTesting: false,
+      compClearing: false,
+      compRefreshing: false,
+      compExecuting: false,
+      compKeyDraft: '',
+      compUserIdDraft: null,
+      compManualOpen: false,
+      compToolTk: '',
+      compToolQ: '',
+      compExecSlug: '',
+      compExecConn: '',
+      compExecArgs: '{}',
+      compOAuth: {
+        active: false,
+        starting: false,
+        code: '',
+        authorizeUrl: '',
+        sessionToken: '',
+        expiresAt: '',
+        timer: null,
+        error: '',
+      },
       serverState: null,
       mcpServers: [],
       mcpConnectedCount: 0,
@@ -4622,6 +4730,31 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       },
     };
 
+    const stopCompOAuthPoll = (reset = false) => {
+      if (state.compOAuth.timer) {
+        clearTimeout(state.compOAuth.timer);
+        state.compOAuth.timer = null;
+      }
+      if (reset) {
+        state.compOAuth = {
+          active: false,
+          starting: false,
+          code: '',
+          authorizeUrl: '',
+          sessionToken: '',
+          expiresAt: '',
+          timer: null,
+          error: '',
+        };
+      }
+    };
+
+    const broadcastComposioUpdated = (detail) => {
+      try {
+        window.dispatchEvent(new CustomEvent('ol:composio-updated', { detail: detail || {} }));
+      } catch (_) {}
+    };
+
     const loadTeamAccess = async () => {
       state.teamLoading = true;
       state.teamError = '';
@@ -4633,7 +4766,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           state.teamForm.workspaces = [nbCur.ws.id];
         }
       } catch (err) {
-        state.teamError = err && err.message ? err.message : 'Could not load team access list';
+        state.teamError = extractErrMsg(err, 'Could not load team access list');
       } finally {
         state.teamLoading = false;
       }
@@ -4642,7 +4775,8 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     const loadMcpServers = async () => {
       state.mcpLoading = true;
       try {
-        const res = await safeApi('/api/mcp/servers');
+        const nbCur = normalizeBrain();
+        const res = await safeApi(`/api/mcp/servers?workspace=${encodeURIComponent(nbCur.ws.id)}`);
         state.mcpServers = Array.isArray(res && res.servers) ? res.servers : [];
         state.mcpConnectedCount = typeof (res && res.connectedCount) === 'number'
           ? res.connectedCount
@@ -4655,16 +4789,94 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       }
     };
 
+    const loadZdStatus = async () => {
+      const nbCur = normalizeBrain();
+      const zdSt = await safeApi(`/api/zerodrive/status?workspace=${encodeURIComponent(nbCur.ws.id)}`).catch(() => ({
+        ok: false,
+        connected: false,
+        message: 'ZeroDrive status unavailable right now.',
+      }));
+      state.zdStatus = zdSt;
+      return zdSt;
+    };
+
+    const loadZdFiles = async () => {
+      const nb = normalizeBrain();
+      const q = state.zdAllWorkspaces ? '' : `?workspace=${encodeURIComponent(nb.ws.id)}`;
+      const res = await safeApi(`/api/zerodrive/files${q}`).catch(() => ({ items: [], files: [] }));
+      state.zdFiles = Array.isArray(res && res.items)
+        ? res.items
+        : (Array.isArray(res && res.files) ? res.files : []);
+    };
+
+    const loadComposioData = async () => {
+      const [compSt, tks, conns] = await Promise.all([
+        safeApi('/api/composio/status').catch((err) => ({
+          ok: false,
+          configured: false,
+          transientError: true,
+          warning: extractErrMsg(err, 'Could not load Composio status'),
+        })),
+        safeApi(`/api/composio/toolkits?q=${encodeURIComponent(state.compSearch)}`).catch(() => ({ toolkits: [] })),
+        safeApi('/api/composio/connections').catch(() => ({ connections: [] })),
+      ]);
+      state.compStatus = compSt;
+      if (state.compUserIdDraft === null && compSt && compSt.userId) {
+        state.compUserIdDraft = compSt.userId;
+      }
+      state.compToolkits = Array.isArray(tks && tks.toolkits) ? tks.toolkits : [];
+      state.compConns = Array.isArray(conns && conns.connections) ? conns.connections : [];
+    };
+
+    const loadHealthStatuses = async () => {
+      const nbCur = normalizeBrain();
+      const wsQ = encodeURIComponent(nbCur.ws.id);
+      const [aiSt, zdSt, compSt] = await Promise.all([
+        safeApi(`/api/ai/status?workspace=${wsQ}`).catch(() => null),
+        safeApi(`/api/zerodrive/status?workspace=${wsQ}`).catch(() => ({
+          ok: false,
+          connected: false,
+          message: 'ZeroDrive status unavailable right now.',
+        })),
+        safeApi('/api/composio/status').catch((err) => ({
+          ok: false,
+          configured: false,
+          transientError: true,
+          warning: extractErrMsg(err, 'Could not load Composio status'),
+        })),
+      ]);
+      state.aiStatus = aiSt;
+      state.zdStatus = zdSt;
+      state.compStatus = compSt;
+      if (state.compUserIdDraft === null && compSt && compSt.userId) {
+        state.compUserIdDraft = compSt.userId;
+      }
+    };
+
     const loadInitial = async () => {
+      const nbCur = normalizeBrain();
+      const wsQ = encodeURIComponent(nbCur.ws.id);
       const [aiSt, zdSt, compSt, srvSt] = await Promise.all([
-        safeApi('/api/ai/status').catch(() => null),
-        safeApi('/api/zerodrive/status').catch(() => null),
-        safeApi('/api/composio/status').catch(() => null),
+        safeApi(`/api/ai/status?workspace=${wsQ}`).catch(() => null),
+        safeApi(`/api/zerodrive/status?workspace=${wsQ}`).catch(() => ({
+          ok: false,
+          connected: false,
+          message: 'ZeroDrive status unavailable right now.',
+        })),
+        safeApi('/api/composio/status').catch((err) => ({
+          ok: false,
+          configured: false,
+          transientError: true,
+          warning: extractErrMsg(err, 'Could not load Composio status'),
+        })),
         safeApi('/api/state').catch(() => null),
       ]);
       state.aiStatus = aiSt;
       state.zdStatus = zdSt;
       state.compStatus = compSt;
+      if (state.compUserIdDraft === null && compSt && compSt.userId) {
+        state.compUserIdDraft = compSt.userId;
+      }
       state.serverState = srvSt;
       if (state.tab === 'team') await loadTeamAccess();
       if (state.tab === 'mcp') await loadMcpServers();
@@ -4673,21 +4885,71 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       draw();
     };
 
-    const loadZdFiles = async () => {
-      const nb = normalizeBrain();
-      const q = state.zdAllWorkspaces ? '' : `?workspace=${encodeURIComponent(nb.ws.id)}`;
-      const res = await safeApi(`/api/zerodrive/files${q}`).catch(() => ({ files: [] }));
-      state.zdFiles = res.files || [];
+    const scheduleCompOAuthPoll = (delayMs = 2500) => {
+      if (state.compOAuth.timer) clearTimeout(state.compOAuth.timer);
+      state.compOAuth.timer = setTimeout(async () => {
+        state.compOAuth.timer = null;
+        if (!document.body.contains(container)) {
+          stopCompOAuthPoll(false);
+          return;
+        }
+        if (!state.compOAuth.active || !state.compOAuth.sessionToken) return;
+        try {
+          const res = await safeApi('/api/composio/oauth/poll', {
+            sessionToken: state.compOAuth.sessionToken,
+          });
+          if (!document.body.contains(container) || !state.compOAuth.active) return;
+          if (res && res.status === 'linked') {
+            stopCompOAuthPoll(true);
+            OL.toast(res.message || 'Connected Composio!', 'success');
+            await loadComposioData();
+            broadcastComposioUpdated({ configured: true, source: 'saved' });
+            draw();
+            return;
+          }
+          if (res && res.status === 'pending') {
+            const nextMs = Number(res.retryAfterMs) >= 2500 ? Number(res.retryAfterMs) : 2500;
+            scheduleCompOAuthPoll(nextMs);
+            return;
+          }
+          if (res && res.status === 'consumed') {
+            stopCompOAuthPoll(true);
+            await loadComposioData();
+            broadcastComposioUpdated({ configured: Boolean(state.compStatus && state.compStatus.configured) });
+            draw();
+            return;
+          }
+          const msg = (res && res.message) || 'Composio browser sign-in did not complete.';
+          stopCompOAuthPoll(true);
+          state.compOAuth.error = msg;
+          if (res && res.status === 'forbidden') state.compManualOpen = true;
+          OL.toast(msg, 'error');
+          draw();
+        } catch (err) {
+          if (!document.body.contains(container) || !state.compOAuth.active) return;
+          const msg = extractErrMsg(err, 'Composio browser sign-in failed');
+          stopCompOAuthPoll(true);
+          state.compOAuth.error = msg;
+          OL.toast(msg, 'error');
+          draw();
+        }
+      }, delayMs);
     };
 
-    const loadComposioData = async () => {
-      const [tks, conns] = await Promise.all([
-        safeApi(`/api/composio/toolkits?q=${encodeURIComponent(state.compSearch)}`).catch(() => ({ toolkits: [] })),
-        safeApi('/api/composio/connections').catch(() => ({ connections: [] })),
-      ]);
-      state.compToolkits = tks.toolkits || [];
-      state.compConns = conns.connections || [];
+    const onExternalComposioUpdated = async () => {
+      if (!document.body.contains(container)) {
+        window.removeEventListener('ol:composio-updated', onExternalComposioUpdated);
+        stopCompOAuthPoll(false);
+        return;
+      }
+      if (state.tab === 'composio') {
+        await loadComposioData();
+      } else {
+        state.compStatus = await safeApi('/api/composio/status').catch(() => state.compStatus);
+      }
+      if (document.body.contains(container)) draw();
     };
+    window.addEventListener('ol:composio-updated', onExternalComposioUpdated);
 
     const draw = () => {
       const nb = normalizeBrain();
@@ -4698,22 +4960,87 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       let bodyHtml = '';
 
       if (state.tab === 'health') {
+        const bridgeCount = Number(ai.bridgeCount || 0);
+        const bridgeClis = [
+          ai.claude ? 'Claude CLI' : '',
+          ai.codex ? 'Codex CLI' : '',
+          ai.geminiCli ? 'Gemini CLI' : '',
+          ai.ollama ? 'Ollama' : '',
+        ].filter(Boolean);
+        const cloudApis = [
+          ai.openrouter ? 'OpenRouter' : '',
+          ai.gemini ? 'Gemini' : '',
+          ai.anthropic ? 'Anthropic' : '',
+          ai.openai ? 'OpenAI' : '',
+          ai.fal ? 'fal.ai' : '',
+        ].filter(Boolean);
+        const zdDetail = !state.zdStatus
+          ? 'Checking ZeroDrive status…'
+          : (zd.message || (zd.connected
+            ? `Connected (${zd.rootFolder || zd.vaultRoot || '_APPS/OutlierLab'})`
+            : 'Not connected yet — connect via OAuth in the ZeroDrive tab'));
+        const compDetail = !state.compStatus
+          ? 'Checking Composio status…'
+          : comp.configured
+            ? `Connected (${comp.source === 'env' ? 'Cloud Env' : 'UI Saved'}${comp.accountEmail ? ` · ${comp.accountEmail}` : ''}) · user "${comp.userId || 'outlier-lab-user'}"`
+            : comp.transientError
+              ? (comp.warning || 'Storage temporarily busy (Firestore 429) — retry shortly.')
+              : 'Not configured — use 1-click Sign in with Composio in the Composio tab.';
+
         const cards = [
-          { name: 'Outlier Lab Cloud API', ok: !!state.aiStatus, detail: state.aiStatus ? 'Online & responding' : 'Checking API status…' },
-          { name: 'Claude CLI (Sonnet)', ok: !!(ai.claude || ai.claudeCli || ai.anthropic_api), detail: (ai.claude || ai.claudeCli) ? 'Claude CLI detected & ready' : (ai.anthropic_api ? 'Anthropic API key detected' : 'Not detected — install claude CLI or set ANTHROPIC_API_KEY') },
-          { name: 'Codex CLI', ok: !!(ai.codex || ai.codexCli || ai.openai_api), detail: (ai.codex || ai.codexCli) ? 'Codex CLI detected & ready' : (ai.openai_api ? 'OpenAI API key detected' : 'Not detected — install codex CLI or set OPENAI_API_KEY') },
-          { name: 'Live Social Scraper (yt-dlp)', ok: !!ai.ytdlp, detail: ai.ytdlp ? 'yt-dlp binary available for live channel/video sync' : 'yt-dlp not found in PATH' },
-          { name: 'ZeroDrive', ok: !!zd.connected, warn: !zd.connected, detail: zd.message || 'Checking ZeroDrive…' },
-          { name: 'Composio', ok: !!comp.configured, warn: !comp.configured, detail: comp.configured ? `Configured for user "${comp.userId || 'default'}"` : 'Not configured — add COMPOSIO_API_KEY in Composio tab' },
+          {
+            name: 'Outlier Lab Cloud API',
+            ok: !!state.aiStatus,
+            detail: state.aiStatus
+              ? (ai.default ? `Online & responding · Active default: ${ai.default}` : 'Online & responding')
+              : 'Checking API status…',
+          },
+          {
+            name: '24/7 Local CLI Bridge',
+            ok: bridgeCount > 0,
+            warn: bridgeCount === 0,
+            detail: bridgeCount > 0
+              ? `${bridgeCount} bridge${bridgeCount === 1 ? '' : 's'} connected${bridgeClis.length ? ` (${bridgeClis.join(', ')})` : ''}`
+              : 'Standby — pair your Mac in AI Engine & Bridge for $0 local Claude/Codex/Gemini CLI runs.',
+          },
+          {
+            name: 'Aside Browser Watch+Listen',
+            ok: Boolean(ai.asideGemini),
+            warn: !ai.asideGemini,
+            detail: ai.asideGemini
+              ? 'Aside Gemini bridge ready for native browser watch & listen.'
+              : 'Standby — available when Local Bridge + Aside are running.',
+          },
+          {
+            name: 'Backup Cloud AI APIs',
+            ok: cloudApis.length > 0,
+            warn: cloudApis.length === 0,
+            detail: cloudApis.length > 0
+              ? `Ready: ${cloudApis.join(', ')}`
+              : 'No cloud backup API keys saved — add OpenRouter, Gemini, Anthropic, or OpenAI in AI Engine & Bridge.',
+          },
+          {
+            name: 'ZeroDrive Storage',
+            ok: Boolean(zd.connected),
+            warn: !zd.connected,
+            detail: zdDetail,
+          },
+          {
+            name: 'Composio Integrations',
+            ok: Boolean(comp.configured),
+            warn: !comp.configured,
+            statusText: comp.configured ? 'Ready' : (comp.transientError ? 'Busy (429)' : 'Standby'),
+            detail: compDetail,
+          },
         ];
 
         bodyHtml = `
           <div class="cos-grid-3" style="margin-bottom:22px;">
             ${cards.map((c) => `
               <div class="cos-card">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
                   <strong style="font-size:14px;">${esc(c.name)}</strong>
-                  <span class="cos-pill ${c.ok ? 'cos-pill--ok' : (c.warn ? 'cos-pill--warn' : 'cos-pill--err')}">${c.ok ? 'Ready' : (c.warn ? 'Standby' : 'Missing')}</span>
+                  <span class="cos-pill ${c.ok ? 'cos-pill--ok' : (c.warn ? 'cos-pill--warn' : 'cos-pill--err')}">${esc(c.statusText || (c.ok ? 'Ready' : (c.warn ? 'Standby' : 'Missing')))}</span>
                 </div>
                 <div style="font-size:12.5px;color:#686469;line-height:1.45;">${esc(c.detail)}</div>
               </div>
@@ -4724,7 +5051,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;">
               <div>
                 <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">End-to-End Live Verification</h3>
-                <div style="font-size:13px;color:#686469;margin-top:3px;">Sends a real live test prompt to your AI engine and verifies local storage, ZeroDrive, and Composio.</div>
+                <div style="font-size:13px;color:#686469;margin-top:3px;">Sends a real live test prompt to your AI engine and verifies durable storage, ZeroDrive, and Composio.</div>
               </div>
               <button type="button" class="cos-btn cos-btn--primary" id="set-run-live" ${state.testing ? 'disabled' : ''}>
                 ${state.testing ? 'Running Live Test…' : 'Run Live End-to-End Verification'}
@@ -4862,31 +5189,33 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             <div style="flex:1;min-width:240px;">
               <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;">
                 <span class="cos-pill cos-pill--dark">ZeroDrive Primary Storage</span>
-                <span class="cos-pill ${zd.connected ? 'cos-pill--ok' : 'cos-pill--warn'}">${zd.connected ? 'Connected' : 'Local / Ready to Connect'}</span>
+                <span class="cos-pill ${zd.connected ? 'cos-pill--ok' : 'cos-pill--warn'}">${zd.connected ? 'Connected' : 'Ready to Connect'}</span>
                 <span class="cos-pill cos-mono">${esc(zdRootDisplay)}</span>
               </div>
               <h3 style="font-family:'Sora',sans-serif;font-size:17px;margin:0 0 4px;">ZeroDrive App Folder (${esc(zdRootDisplay)}) &amp; Video Picker</h3>
               <p style="font-size:13px;color:var(--muted,#686469);margin:0;">Connect via OAuth 2.0 + PKCE for $0-egress team video storage (up to 20 teammates) and pick videos dropped directly into <code>${esc(zdRootDisplay)}</code> via Finder or ZeroDrive web without re-uploading.</p>
             </div>
             <div class="cos-actions">
-              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="zd-oauth-connect">Connect ZeroDrive (${esc(zdRootDisplay)})</button>
+              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="zd-oauth-connect">${zd.connected ? 'Reconnect ZeroDrive' : `Connect ZeroDrive (${esc(zdRootDisplay)})`}</button>
               <button type="button" class="cos-btn cos-btn--sm" id="zd-browse-picker">Browse / Pick Videos</button>
-              <button type="button" class="cos-btn cos-btn--sm" id="zd-drive-sync">↻ Sync Drive</button>
+              <button type="button" class="cos-btn cos-btn--sm" id="zd-drive-sync" ${state.zdSyncing ? 'disabled' : ''}>${state.zdSyncing ? 'Syncing…' : '↻ Sync Drive'}</button>
             </div>
           </div>
 
           <div class="cos-grid-2" style="margin-bottom:18px;">
             <div class="cos-card">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">ZeroDrive Connection</h3>
-                <span class="cos-pill ${zd.connected ? 'cos-pill--ok' : 'cos-pill--warn'}">${zd.connected ? 'Connected' : 'Local Mirror'}</span>
+                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">ZeroDrive OAuth Connection</h3>
+                <span class="cos-pill ${zd.connected ? 'cos-pill--ok' : 'cos-pill--warn'}">${zd.connected ? 'OAuth Connected' : 'Disconnected'}</span>
               </div>
-              <p style="font-size:13px;color:var(--muted,#686469);margin:0 0 12px;">${esc(zd.message || '')}</p>
-              <div class="cos-field"><label>Vault Root Folder</label><input id="zd-root" class="cos-input" value="${esc(zdRootDisplay)}" placeholder="_APPS/OutlierLab" /></div>
-              <div class="cos-field"><label>Hosted API URL (optional)</label><input id="zd-url" class="cos-input" value="${esc(zd.apiUrl || '')}" placeholder="https://…" /></div>
-              <div class="cos-field"><label>Hosted API Key (optional, saved to .env)</label><input id="zd-key" type="password" class="cos-input" placeholder="Leave blank to keep existing" /></div>
+              <p style="font-size:13px;color:var(--muted,#686469);margin:0 0 12px;">${esc(zd.message || (zd.connected ? 'Encrypted OAuth tokens are persisted in durable workspace storage.' : 'Sign in with ZeroDrive OAuth 2.0 + PKCE to sync videos and Brand Brain files.'))}</p>
+              <div class="cos-field"><label>App Folder Root</label><input id="zd-root" class="cos-input" value="${esc(zdRootDisplay)}" placeholder="_APPS/OutlierLab" /></div>
+              <div style="font-size:12px;color:#686469;margin-bottom:12px;">
+                Authentication uses OAuth 2.0 + PKCE stored in encrypted durable workspace storage (no manual API key required).
+              </div>
               <div class="cos-actions">
-                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="zd-connect">Save ZeroDrive Config</button>
+                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="zd-connect" ${state.zdSaving ? 'disabled' : ''}>${state.zdSaving ? 'Checking…' : (zd.connected ? 'Verify Connection' : 'Connect with ZeroDrive OAuth')}</button>
+                ${zd.connected ? '<button type="button" class="cos-btn cos-btn--danger cos-btn--sm" id="zd-disconnect">Disconnect</button>' : ''}
               </div>
             </div>
 
@@ -4894,12 +5223,12 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0 0 8px;">Sync &amp; Test Actions</h3>
               <p style="font-size:13px;color:#686469;margin:0 0 14px;">Active workspace: <strong>${esc(nb.ws.name)}</strong> (${esc(nb.ws.id)}). Last synced: ${esc(relDate(zd.lastSyncedAt) || 'Never')}.</p>
               <div class="cos-actions" style="margin-bottom:14px;">
-                <button type="button" class="cos-btn cos-btn--primary" id="zd-sync-now">Sync Active Workspace Brain Now</button>
+                <button type="button" class="cos-btn cos-btn--primary" id="zd-sync-now" ${state.zdSyncing ? 'disabled' : ''}>${state.zdSyncing ? 'Syncing…' : 'Sync Active Workspace Brain Now'}</button>
                 <button type="button" class="cos-btn" id="zd-test-save">Test Save Document</button>
               </div>
               <div class="cos-stat-box">
-                <div class="cos-stat-lbl">Mirror Path</div>
-                <div class="cos-mono" style="margin-top:4px;word-break:break-all;">${esc(zd.mirrorPath || 'data/zerodrive-mirror')}</div>
+                <div class="cos-stat-lbl">App Folder Path</div>
+                <div class="cos-mono" style="margin-top:4px;word-break:break-all;">${esc(zd.rootFolder || zd.vaultRoot || '_APPS/OutlierLab')}</div>
               </div>
             </div>
           </div>
@@ -4916,20 +5245,24 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             </div>
             <div class="cos-grid-2">
               <div class="cos-list" style="max-height:360px;overflow-y:auto;">
-                ${state.zdFiles.length ? state.zdFiles.map((f) => `
-                  <div class="cos-list-row" style="padding:10px 12px;cursor:pointer;" data-zd-read="${esc(f.path)}">
+                ${state.zdFiles.length ? state.zdFiles.map((f) => {
+                  const filePath = f.path || f.name || '';
+                  const fileDrive = f.driveId || f.drive_id || '';
+                  return `
+                  <div class="cos-list-row" style="padding:10px 12px;cursor:pointer;" data-zd-read="${esc(filePath)}" data-zd-drive="${esc(fileDrive)}">
                     <div>
-                      <div style="font-weight:700;font-size:13px;">${esc(f.name)}</div>
-                      <div class="cos-mono" style="font-size:11px;color:#686469;">${esc(f.path)}</div>
+                      <div style="font-weight:700;font-size:13px;">${esc(f.name || filePath)}</div>
+                      <div class="cos-mono" style="font-size:11px;color:#686469;">${esc(filePath)}</div>
                     </div>
-                    <span class="cos-pill ${f.syncedToCloud ? 'cos-pill--ok' : ''}">${f.syncedToCloud ? 'Cloud' : 'Mirror'}</span>
+                    <span class="cos-pill ${f.syncedToCloud || zd.connected ? 'cos-pill--ok' : ''}">${f.syncedToCloud || zd.connected ? 'Cloud' : 'Mirror'}</span>
                   </div>
-                `).join('') : '<div class="cos-empty"><p>No files synced yet. Click <strong>Sync Active Workspace Brain Now</strong> above.</p></div>'}
+                `;
+                }).join('') : '<div class="cos-empty"><p>No files synced yet. Click <strong>Sync Active Workspace Brain Now</strong> above.</p></div>'}
               </div>
               <div class="cos-card cos-card--soft" style="max-height:360px;overflow-y:auto;">
                 ${state.zdPreview ? `
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                    <strong class="cos-mono">${esc(state.zdPreview.path)}</strong>
+                    <strong class="cos-mono">${esc(state.zdPreview.path || '')}</strong>
                     <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="zd-copy-preview">Copy</button>
                   </div>
                   <pre class="cos-mono" style="white-space:pre-wrap;margin:0;font-size:12px;">${esc(state.zdPreview.content || '')}</pre>
@@ -4944,24 +5277,103 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           return s === 'ACTIVE' || s === 'CONNECTED';
         });
         const activeSlugs = new Set(activeConnsOnly.map((c) => String(c.toolkitSlug || c.appName || '').toLowerCase()));
+        const compBusy = Boolean(comp.transientError && !comp.configured);
+        const compStatusLabel = comp.configured
+          ? `Connected · ${comp.source === 'env' ? 'Cloud Env' : 'UI Saved'}`
+          : (compBusy ? 'Storage Busy (Quota 429)' : 'Not Configured');
+        const compStatusCls = comp.configured ? 'cos-pill--ok' : 'cos-pill--warn';
+        const effectiveUid = state.compUserIdDraft !== null ? state.compUserIdDraft : (comp.userId || 'outlier-lab-user');
+        const showManual = Boolean(state.compManualOpen || compBusy);
+
         bodyHtml = `
           <div class="cos-grid-2" style="margin-bottom:18px;">
             <div class="cos-card">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">Composio Credentials</h3>
-                <span class="cos-pill ${comp.configured ? 'cos-pill--ok' : 'cos-pill--warn'}">${comp.configured ? 'Configured' : 'Not Configured'}</span>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">Step 1 · Composio Account</h3>
+                <span class="cos-pill ${compStatusCls}">${esc(compStatusLabel)}</span>
               </div>
-              <div class="cos-field"><label>COMPOSIO_API_KEY (saved securely to .env)</label><input id="cp-key" type="password" class="cos-input" placeholder="${comp.configured ? '•••••••• (enter new key to update)' : 'Paste your Composio API key'}" /></div>
-              <div class="cos-field"><label>User ID</label><input id="cp-uid" class="cos-input" value="${esc(comp.userId || 'outlier-lab-user')}" /></div>
-              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="cp-save">Save &amp; Verify Composio</button>
+              <div style="font-size:12.5px;color:#686469;line-height:1.45;margin-bottom:12px;">
+                Sign in once via browser OAuth (no manual API key needed) to unlock Step 2 app connections below (Gmail, Slack, Notion, YouTube, Instagram, Google Drive, etc.).
+              </div>
+
+              ${(comp.masked || comp.accountEmail) ? `
+                <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">
+                  ${comp.masked ? `<span class="cos-pill cos-mono">Key: ${esc(comp.masked)}</span>` : ''}
+                  ${comp.accountEmail ? `<span class="cos-pill cos-pill--lav">${esc(comp.accountEmail)}</span>` : ''}
+                </div>
+              ` : ''}
+
+              ${comp.warning ? `
+                <div class="cos-banner" style="margin-bottom:12px;padding:10px 12px;font-size:12.5px;">
+                  <span>${esc(comp.warning)}</span>
+                  ${compBusy ? '<button type="button" class="cos-btn cos-btn--sm" id="cp-retry-status">↻ Retry</button>' : ''}
+                </div>
+              ` : ''}
+
+              ${state.compOAuth.active ? `
+                <div class="cos-card cos-card--soft" style="padding:12px 14px;margin-bottom:12px;border-color:var(--yellow,#ffc71d);">
+                  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+                    <strong style="font-size:13px;">Waiting for browser approval…</strong>
+                    ${state.compOAuth.code ? `<span class="cos-pill cos-pill--dark cos-mono">Verify code: ${esc(state.compOAuth.code)}</span>` : ''}
+                  </div>
+                  <div style="font-size:12px;color:#555;margin-bottom:10px;">
+                    Approve sign-in in the Composio tab that opened. Outlier Lab will save your encrypted key automatically once approved.
+                  </div>
+                  <div class="cos-actions">
+                    ${state.compOAuth.authorizeUrl ? `<a class="cos-btn cos-btn--primary cos-btn--sm" href="${esc(state.compOAuth.authorizeUrl)}" target="_blank" rel="noopener">Open Approval Window ↗</a>` : ''}
+                    <button type="button" class="cos-btn cos-btn--sm" id="cp-oauth-cancel">Cancel</button>
+                  </div>
+                </div>
+              ` : ''}
+
+              ${state.compOAuth.error && !state.compOAuth.active ? `
+                <div style="font-size:12px;color:#b42318;background:#fef3f2;border:1px solid rgba(180,35,24,0.22);border-radius:10px;padding:9px 12px;margin-bottom:12px;">
+                  ${esc(state.compOAuth.error)}
+                </div>
+              ` : ''}
+
+              <div class="cos-actions" style="margin-bottom:12px;">
+                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="cp-oauth-connect" ${state.compOAuth.starting || state.compOAuth.active ? 'disabled' : ''}>
+                  ${state.compOAuth.starting ? 'Opening Composio…' : (state.compOAuth.active ? 'Waiting for Approval…' : (comp.configured ? '⚡ Reconnect via Browser' : '⚡ Sign in with Composio (Browser)'))}
+                </button>
+                <button type="button" class="cos-btn cos-btn--sm" id="cp-test" ${state.compTesting ? 'disabled' : ''}>
+                  ${state.compTesting ? 'Testing…' : 'Test Connection'}
+                </button>
+                ${comp.configured ? `
+                  <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" id="cp-clear" ${state.compClearing ? 'disabled' : ''}>
+                    ${state.compClearing ? 'Clearing…' : 'Disconnect / Clear Key'}
+                  </button>
+                ` : ''}
+              </div>
+
+              <div style="border-top:1px solid rgba(31,31,31,0.08);padding-top:10px;">
+                <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="cp-manual-toggle" style="padding-left:0;">
+                  ${showManual ? '▾ Hide manual API key entry' : '▸ Or paste Project API Key manually'}
+                </button>
+                ${showManual ? `
+                  <div style="margin-top:10px;">
+                    <div class="cos-field" style="margin-bottom:10px;">
+                      <label for="cp-key">Composio Project API Key (encrypted durable storage — Firestore / local)</label>
+                      <input id="cp-key" type="password" class="cos-input" value="${esc(state.compKeyDraft)}" placeholder="${comp.configured ? '•••••••• (enter new key to replace)' : 'Paste your Composio API key (ak_... or uak_...)'}" />
+                    </div>
+                    <div class="cos-field" style="margin-bottom:10px;">
+                      <label for="cp-uid">User ID</label>
+                      <input id="cp-uid" class="cos-input" value="${esc(effectiveUid)}" placeholder="outlier-lab-user" />
+                    </div>
+                    <button type="button" class="cos-btn cos-btn--dark cos-btn--sm" id="cp-save" ${state.compSaving ? 'disabled' : ''}>
+                      ${state.compSaving ? 'Saving & Verifying…' : 'Save & Verify Composio Key'}
+                    </button>
+                  </div>
+                ` : ''}
+              </div>
             </div>
 
             <div class="cos-card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
-                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">Connected Accounts (${state.compConns.length})</h3>
-                <button type="button" class="cos-btn cos-btn--sm" id="cp-refresh-conns">↻ Refresh</button>
+                <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0;">Step 2 · Connected App Accounts (${state.compConns.length})</h3>
+                <button type="button" class="cos-btn cos-btn--sm" id="cp-refresh-conns" ${state.compRefreshing ? 'disabled' : ''}>${state.compRefreshing ? 'Refreshing…' : '↻ Refresh'}</button>
               </div>
-              <div class="cos-list" style="max-height:190px;overflow-y:auto;">
+              <div class="cos-list" style="max-height:220px;overflow-y:auto;">
                 ${state.compConns.length ? state.compConns.map((c) => `
                   <div class="cos-list-row" style="padding:9px 12px;">
                     <div>
@@ -4970,7 +5382,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
                     </div>
                     <span class="cos-pill cos-pill--ok">${esc(c.status || 'ACTIVE')}</span>
                   </div>
-                `).join('') : '<div style="font-size:13px;color:#787479;">No active OAuth connections yet. Connect any toolkit below, then click ↻ Refresh.</div>'}
+                `).join('') : '<div style="font-size:13px;color:#787479;">No active OAuth connections yet. Connect any app toolkit below, then click ↻ Refresh.</div>'}
               </div>
             </div>
           </div>
@@ -5010,8 +5422,8 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           <div class="cos-card">
             <h3 style="font-family:'Sora',sans-serif;font-size:16px;margin:0 0 12px;">Live Tool Search &amp; Execute Console</h3>
             <div class="cos-row" style="margin-bottom:12px;">
-              <input id="cp-tool-tk" class="cos-input" style="max-width:170px;" placeholder="Toolkit (e.g. gmail)" />
-              <input id="cp-tool-q" class="cos-input cos-grow" placeholder="Search action (e.g. list emails, create page)" />
+              <input id="cp-tool-tk" class="cos-input" style="max-width:170px;" value="${esc(state.compToolTk)}" placeholder="Toolkit (e.g. gmail)" />
+              <input id="cp-tool-q" class="cos-input cos-grow" value="${esc(state.compToolQ)}" placeholder="Search action (e.g. list emails, create page)" />
               <button type="button" class="cos-btn cos-btn--sm" id="cp-tool-search">Find Tools</button>
             </div>
             ${state.compTools.length ? `
@@ -5020,18 +5432,19 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               </div>
             ` : ''}
             <div class="cos-grid-2">
-              <div class="cos-field"><label>Tool Slug</label><input id="cp-exec-slug" class="cos-input cos-mono" placeholder="e.g. GMAIL_FETCH_EMAILS" /></div>
-              <div class="cos-field"><label>Connected Account ID (optional)</label><input id="cp-exec-conn" class="cos-input cos-mono" placeholder="Auto-resolve from active user" /></div>
+              <div class="cos-field"><label>Tool Slug</label><input id="cp-exec-slug" class="cos-input cos-mono" value="${esc(state.compExecSlug)}" placeholder="e.g. GMAIL_FETCH_EMAILS" /></div>
+              <div class="cos-field"><label>Connected Account ID (optional)</label><input id="cp-exec-conn" class="cos-input cos-mono" value="${esc(state.compExecConn)}" placeholder="Auto-resolve from active user" /></div>
             </div>
-            <div class="cos-field"><label>Arguments (JSON)</label><textarea id="cp-exec-args" class="cos-textarea cos-mono" style="min-height:80px;">{}</textarea></div>
-            <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="cp-exec-run">Execute Tool</button>
+            <div class="cos-field"><label>Arguments (JSON)</label><textarea id="cp-exec-args" class="cos-textarea cos-mono" style="min-height:80px;">${esc(state.compExecArgs)}</textarea></div>
+            <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="cp-exec-run" ${state.compExecuting ? 'disabled' : ''}>${state.compExecuting ? 'Executing…' : 'Execute Tool'}</button>
             ${state.compExecOut ? `<pre class="cos-mono" style="margin-top:12px;background:#1b1b1e;color:#f3f3ef;padding:12px;border-radius:10px;overflow-x:auto;">${esc(JSON.stringify(state.compExecOut, null, 2))}</pre>` : ''}
           </div>
         `;
       } else if (state.tab === 'team') {
         const ta = state.teamAccess || {};
         const members = Array.isArray(ta.members) ? ta.members : [];
-        const canManage = ta.canManage !== false;
+        const teamInitialLoading = state.teamLoading && !state.teamAccess;
+        const canManage = Boolean(state.teamAccess && state.teamAccess.canManage !== false);
         const clerkInvites = Boolean(ta.clerkInvitesAvailable);
         const wsList = Array.isArray(OL.workspaces) && OL.workspaces.length ? OL.workspaces : [nb.ws];
         const selectedWs = state.teamForm.workspaces.length ? state.teamForm.workspaces : [nb.ws.id];
@@ -5062,7 +5475,11 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               </div>
             ` : ''}
 
-            ${canManage ? `
+            ${teamInitialLoading ? `
+              <div class="cos-card cos-card--soft" style="margin-bottom:18px;padding:14px 16px;font-size:13px;color:var(--muted,#686469);">
+                Loading team access permissions…
+              </div>
+            ` : canManage ? `
               <div class="cos-card" style="margin-bottom:18px;">
                 <h3 style="font-family:'Sora',sans-serif;font-size:15.5px;margin:0 0 4px;">Invite or Add Teammate</h3>
                 <p style="font-size:12.5px;color:var(--muted,#686469);margin:0 0 14px;">Approves their email in live Clerk auth middleware immediately and assigns their workspace membership (up to 20 teammates per workspace).</p>
@@ -5166,7 +5583,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           <div class="cos-grid-2">
             ${workspaces.map((w) => {
               const isActive = w.id === nb.ws.id;
-              const isBuiltin = w.id === 'aisimple' || w.id === 'clickable';
+              const isBuiltin = w.id === 'aisimple' || w.id === 'clickable' || w.id === 'clickable-impact' || Boolean(w.builtin);
               let wb = null;
               if (isActive) wb = nb;
               else {
@@ -5175,8 +5592,14 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
                   if (cached) wb = JSON.parse(cached);
                 } catch (_) {}
               }
-              const creatorCount = allCreators.filter((c) => !w.scopes || !w.scopes.length || (c.scopes || []).some((s) => w.scopes.includes(s))).length;
-              const videoCount = allSingles.filter((v) => v.workspace === w.id).length;
+              const creatorCount = typeof OL.getWorkspaceCreators === 'function'
+                ? OL.getWorkspaceCreators(w).length
+                : allCreators.filter((c) => !w.scopes || !w.scopes.length || (c.scopes || []).some((s) => w.scopes.includes(s))).length;
+              const videoCount = typeof OL.getWorkspaceRows === 'function'
+                ? OL.getWorkspaceRows(w).length
+                : (typeof OL.getWorkspaceVideos === 'function'
+                  ? OL.getWorkspaceVideos(w).length
+                  : allSingles.filter((v) => v.workspace === w.id).length);
               const memCount = wb && Array.isArray(wb.memories) ? wb.memories.length : 0;
               const perCount = wb ? (Array.isArray(wb.personas) ? wb.personas.length : (wb.persona ? 1 : 0)) : 0;
               const avCount = wb && Array.isArray(wb.avatars) ? wb.avatars.length : 0;
@@ -5201,7 +5624,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
                   </div>
                   <div style="display:flex;justify-content:space-between;align-items:center;padding-top:10px;border-top:1px solid rgba(31,31,31,0.08);">
                     <span class="cos-mono" style="color:#787479;">id: ${esc(w.id)}</span>
-                    ${!isBuiltin && typeof OL.deleteWorkspace === 'function' ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" style="color:#b42318;" data-ws-del="${esc(w.id)}">Delete</button>` : '<span style="font-size:11.5px;color:#827e83;">Built-in</span>'}
+                    ${!isBuiltin && typeof OL.deleteWorkspace === 'function' ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" style="color:#b42318;" data-ws-del="${esc(w.id)}" data-ws-name="${esc(w.name || w.id)}">Delete</button>` : '<span style="font-size:11.5px;color:#827e83;">Built-in</span>'}
                   </div>
                 </div>
               `;
@@ -5218,7 +5641,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               <p class="cos-subtitle">Live diagnostics, MCP Servers &amp; Remote Brain Sync, ZeroDrive cloud vault, Composio OAuth toolkits, and Workspace isolation.</p>
             </div>
           </div>
-          <div class="cos-tabs">
+          <div class="cos-tabs"${hasExplicitTab ? ` data-explicit-tab="${esc(state.tab)}"` : ''}>
             <button type="button" class="cos-tab ${state.tab === 'team' ? 'is-active' : ''}" data-stab="team">Team &amp; Access</button>
             <button type="button" class="cos-tab ${state.tab === 'health' ? 'is-active' : ''}" data-stab="health">System Health &amp; Live Tests</button>
             <button type="button" class="cos-tab ${state.tab === 'mcp' ? 'is-active' : ''}" data-stab="mcp">MCP Servers</button>
@@ -5234,18 +5657,29 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
         b.addEventListener('click', async () => {
           const targetTab = b.getAttribute('data-stab');
           if (targetTab === 'ai-bridge') return;
+          if (state.tab === 'composio' && targetTab !== 'composio') {
+            stopCompOAuthPoll(false);
+          }
           state.tab = targetTab;
           _lastSettingsTab = state.tab;
-          if (state.tab === 'team') {
+          if (state.tab === 'health') {
+            draw();
+            await loadHealthStatuses();
+          } else if (state.tab === 'team') {
+            state.teamLoading = true;
             draw();
             await loadTeamAccess();
-          }
-          if (state.tab === 'mcp') {
+          } else if (state.tab === 'mcp') {
+            state.mcpLoading = true;
             draw();
             await loadMcpServers();
+          } else if (state.tab === 'zerodrive') {
+            draw();
+            await Promise.all([loadZdStatus(), loadZdFiles()]);
+          } else if (state.tab === 'composio') {
+            draw();
+            await loadComposioData();
           }
-          if (state.tab === 'zerodrive') await loadZdFiles();
-          if (state.tab === 'composio') await loadComposioData();
           draw();
         });
       });
@@ -5254,6 +5688,8 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       const teamRefreshBtn = container.querySelector('#team-refresh-btn');
       if (teamRefreshBtn) {
         teamRefreshBtn.addEventListener('click', async () => {
+          state.teamLoading = true;
+          draw();
           await loadTeamAccess();
           draw();
         });
@@ -5292,7 +5728,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             OL.toast(sentInvite ? `Invited ${email} & sent Clerk sign-in email` : `Access granted to ${email}`, 'success');
             await loadTeamAccess();
           } catch (err) {
-            state.teamError = err && err.message ? err.message : 'Could not add teammate';
+            state.teamError = extractErrMsg(err, 'Could not add teammate');
             OL.toast(state.teamError, 'error');
           } finally {
             state.teamBusy = false;
@@ -5314,12 +5750,12 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             });
             const data = await resp.json().catch(() => ({}));
             if (!resp.ok || data.ok === false) {
-              throw new Error(OL.extractMessage(data.message || data.error, `HTTP ${resp.status}`));
+              throw new Error(extractErrMsg(data.message || data.error, `HTTP ${resp.status}`));
             }
             OL.toast(`Updated ${email} role to ${nextRole}`, 'success');
             await loadTeamAccess();
           } catch (err) {
-            OL.toast(`Role update failed: ${OL.extractMessage(err, 'Request failed')}`, 'error');
+            OL.toast(`Role update failed: ${extractErrMsg(err, 'Request failed')}`, 'error');
           } finally {
             state.teamBusy = false;
             draw();
@@ -5338,12 +5774,12 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             });
             const data = await resp.json().catch(() => ({}));
             if (!resp.ok || data.ok === false) {
-              throw new Error(OL.extractMessage(data.message || data.error, `HTTP ${resp.status}`));
+              throw new Error(extractErrMsg(data.message || data.error, `HTTP ${resp.status}`));
             }
             OL.toast(`Revoked access for ${email}`, 'info');
             await loadTeamAccess();
           } catch (err) {
-            OL.toast(`Revoke failed: ${OL.extractMessage(err, 'Request failed')}`, 'error');
+            OL.toast(`Revoke failed: ${extractErrMsg(err, 'Request failed')}`, 'error');
           } finally {
             state.teamBusy = false;
             draw();
@@ -5362,7 +5798,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             const res = await pullRemoteBrainAndDocs(nb.ws.id);
             state.mcpSyncResult = res;
           } catch (err) {
-            OL.toast(`Remote Brain sync failed: ${err.message}`, 'error');
+            OL.toast(`Remote Brain sync failed: ${extractErrMsg(err, 'Sync failed')}`, 'error');
           } finally {
             state.mcpSyncing = false;
             draw();
@@ -5403,7 +5839,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           state.mcpConnecting = true;
           draw();
           try {
-            const res = await safeApi('/api/mcp/connect', { name, url, apiKey, authType });
+            const res = await safeApi('/api/mcp/connect', { name, url, apiKey, authType, workspaceId: nb.ws.id });
             if (res && res.ok) {
               OL.toast(res.message || `Connected MCP server "${name}"`, 'success');
               state.mcpForm = { name: '', url: '', authType: 'oauth', apiKey: '' };
@@ -5412,7 +5848,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               OL.toast((res && (res.message || res.error)) || 'MCP connect failed', 'error');
             }
           } catch (err) {
-            OL.toast(`MCP connect error: ${err.message}`, 'error');
+            OL.toast(`MCP connect error: ${extractErrMsg(err, 'Connect failed')}`, 'error');
           } finally {
             state.mcpConnecting = false;
             draw();
@@ -5422,6 +5858,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       const mcpRefBtn = container.querySelector('#mcp-refresh-servers');
       if (mcpRefBtn) {
         mcpRefBtn.addEventListener('click', async () => {
+          state.mcpLoading = true;
           draw();
           await loadMcpServers();
           OL.toast(`Refreshed MCP servers (${state.mcpServers.length} found)`, 'success');
@@ -5461,8 +5898,8 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               state.liveTest = {
                 ok: false,
                 latencyMs: Math.round(performance.now() - t0),
-                error: e2.message,
-                hint: 'Ensure `python3 serve.py` is running and either `claude` CLI, `codex` CLI, or API keys in `.env` are configured.',
+                error: extractErrMsg(e2, 'Live AI test failed'),
+                hint: 'Check AI Engine & Bridge settings: verify a Backup Cloud AI key (OpenRouter, Gemini, Anthropic, or OpenAI) or a connected 24/7 Local CLI Bridge is active.',
               };
             }
           } finally {
@@ -5484,7 +5921,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               if (res && res.authorizeUrl) window.location.assign(res.authorizeUrl);
             }
           } catch (err) {
-            OL.toast(`ZeroDrive connect error: ${err.message}`, 'error');
+            OL.toast(`ZeroDrive connect error: ${extractErrMsg(err, 'Authorization failed')}`, 'error');
           }
         });
       }
@@ -5504,7 +5941,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
                   OL.toast(`Imported "${title}" from ZeroDrive (zero re-upload)`, 'success');
                   OL.navigate('analyzer');
                 } catch (err) {
-                  OL.toast(`Import failed: ${err.message}`, 'error');
+                  OL.toast(`Import failed: ${extractErrMsg(err, 'Import failed')}`, 'error');
                 }
               },
             });
@@ -5516,8 +5953,8 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       const zdDriveSyncBtn = container.querySelector('#zd-drive-sync');
       if (zdDriveSyncBtn) {
         zdDriveSyncBtn.addEventListener('click', async () => {
-          zdDriveSyncBtn.disabled = true;
-          zdDriveSyncBtn.textContent = 'Syncing…';
+          state.zdSyncing = true;
+          draw();
           try {
             if (window.OL_ZERODRIVE_CONNECT && typeof window.OL_ZERODRIVE_CONNECT.sync === 'function') {
               await window.OL_ZERODRIVE_CONNECT.sync(nb.ws.id);
@@ -5525,11 +5962,11 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               await safeApi('/api/zerodrive/sync', { workspaceId: nb.ws.id });
             }
             OL.toast('ZeroDrive changes synced', 'success');
-            await loadZdFiles();
-            state.zdStatus = await safeApi(`/api/zerodrive/status?workspace=${encodeURIComponent(nb.ws.id)}`).catch(() => state.zdStatus);
+            await Promise.all([loadZdStatus(), loadZdFiles()]);
           } catch (err) {
-            OL.toast(`Sync failed: ${err.message}`, 'error');
+            OL.toast(`Sync failed: ${extractErrMsg(err, 'Sync failed')}`, 'error');
           } finally {
+            state.zdSyncing = false;
             draw();
           }
         });
@@ -5537,33 +5974,70 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       const zdConnBtn = container.querySelector('#zd-connect');
       if (zdConnBtn) {
         zdConnBtn.addEventListener('click', async () => {
+          state.zdSaving = true;
+          draw();
           try {
-            state.zdStatus = await safeApi('/api/zerodrive/connect', {
-              vaultRoot: container.querySelector('#zd-root').value.trim() || '_APPS/OutlierLab',
-              apiUrl: container.querySelector('#zd-url').value.trim(),
-              apiKey: container.querySelector('#zd-key').value.trim(),
+            const rootInput = container.querySelector('#zd-root');
+            const vaultRoot = (rootInput ? rootInput.value.trim() : '') || '_APPS/OutlierLab';
+            const res = await safeApi('/api/zerodrive/connect', {
+              workspaceId: nb.ws.id,
+              vaultRoot,
+              returnTo: '/#/settings',
             });
-            OL.toast('ZeroDrive settings saved', 'success');
+            state.zdStatus = res;
+            if (!res.connected && res.authorizeUrl) {
+              OL.toast('Opening ZeroDrive OAuth authorization…', 'info');
+              window.location.assign(res.authorizeUrl);
+              return;
+            }
+            OL.toast(res.connected ? 'ZeroDrive OAuth connection verified' : 'ZeroDrive settings updated', 'success');
             await loadZdFiles();
+          } catch (err) {
+            OL.toast(`ZeroDrive connect failed: ${extractErrMsg(err, 'Connect failed')}`, 'error');
+          } finally {
+            state.zdSaving = false;
+            draw();
+          }
+        });
+      }
+      const zdDisconnBtn = container.querySelector('#zd-disconnect');
+      if (zdDisconnBtn) {
+        zdDisconnBtn.addEventListener('click', async () => {
+          if (!window.confirm('Disconnect ZeroDrive for this workspace?')) return;
+          try {
+            await safeApi('/api/zerodrive/disconnect', { workspaceId: nb.ws.id });
+            OL.toast('ZeroDrive disconnected', 'info');
+            await Promise.all([loadZdStatus(), loadZdFiles()]);
             draw();
           } catch (err) {
-            OL.toast(`Save failed: ${err.message}`, 'error');
+            OL.toast(`Disconnect failed: ${extractErrMsg(err, 'Disconnect failed')}`, 'error');
           }
         });
       }
       const zdSyncBtn = container.querySelector('#zd-sync-now');
       if (zdSyncBtn) {
         zdSyncBtn.addEventListener('click', async () => {
-          zdSyncBtn.disabled = true;
-          zdSyncBtn.textContent = 'Syncing…';
+          state.zdSyncing = true;
+          draw();
           try {
-            const res = await safeApi('/api/zerodrive/sync', { workspaceId: nb.ws.id, brain: buildAiBrainPayload() });
-            OL.toast(res.syncedToCloud ? `Synced to cloud (${res.vaultPath})` : `Saved local mirror (${(res.files || []).length} files)`, 'success');
-            await loadZdFiles();
-            state.zdStatus = await safeApi('/api/zerodrive/status').catch(() => state.zdStatus);
+            const saveRes = await safeApi('/api/zerodrive/save', {
+              workspaceId: nb.ws.id,
+              category: 'brain',
+              filename: 'brand-brain.json',
+              content: JSON.stringify(buildAiBrainPayload(), null, 2),
+            });
+            await safeApi('/api/zerodrive/sync', { workspaceId: nb.ws.id }).catch(() => null);
+            OL.toast(
+              saveRes && saveRes.path
+                ? `Synced Brand Brain to ZeroDrive (${saveRes.path})`
+                : 'Synced active workspace Brand Brain to ZeroDrive',
+              'success'
+            );
+            await Promise.all([loadZdStatus(), loadZdFiles()]);
           } catch (err) {
-            OL.toast(`Sync failed: ${err.message}`, 'error');
+            OL.toast(`Sync failed: ${extractErrMsg(err, 'Sync failed')}`, 'error');
           } finally {
+            state.zdSyncing = false;
             draw();
           }
         });
@@ -5579,15 +6053,17 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       const zdAllCb = container.querySelector('#zd-all-ws');
       if (zdAllCb) zdAllCb.addEventListener('change', async () => { state.zdAllWorkspaces = zdAllCb.checked; await loadZdFiles(); draw(); });
       const zdRef = container.querySelector('#zd-refresh');
-      if (zdRef) zdRef.addEventListener('click', async () => { await loadZdFiles(); draw(); });
+      if (zdRef) zdRef.addEventListener('click', async () => { await Promise.all([loadZdStatus(), loadZdFiles()]); draw(); });
       container.querySelectorAll('[data-zd-read]').forEach((row) => {
         row.addEventListener('click', async () => {
           const p = row.getAttribute('data-zd-read');
+          const dId = row.getAttribute('data-zd-drive') || '';
           try {
-            state.zdPreview = await safeApi(`/api/zerodrive/read?path=${encodeURIComponent(p)}`);
+            const q = `path=${encodeURIComponent(p)}&workspace=${encodeURIComponent(nb.ws.id)}${dId ? `&driveId=${encodeURIComponent(dId)}` : ''}`;
+            state.zdPreview = await safeApi(`/api/zerodrive/read?${q}`);
             draw();
           } catch (err) {
-            OL.toast(`Read failed: ${err.message}`, 'error');
+            OL.toast(`Read failed: ${extractErrMsg(err, 'Read failed')}`, 'error');
           }
         });
       });
@@ -5595,42 +6071,165 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       if (zdCp && state.zdPreview) zdCp.addEventListener('click', () => OL.copyText(state.zdPreview.content || '', 'Copied'));
 
       // Composio handlers
-      const cpSave = container.querySelector('#cp-save');
-      if (cpSave) {
-        cpSave.addEventListener('click', async () => {
+      const cpRetryStatus = container.querySelector('#cp-retry-status');
+      if (cpRetryStatus) {
+        cpRetryStatus.addEventListener('click', async () => {
+          await loadComposioData();
+          draw();
+        });
+      }
+
+      const cpOAuthBtn = container.querySelector('#cp-oauth-connect');
+      if (cpOAuthBtn) {
+        cpOAuthBtn.addEventListener('click', async () => {
+          if (state.compOAuth.starting || state.compOAuth.active) return;
+          stopCompOAuthPoll(true);
+          state.compOAuth.starting = true;
+          draw();
           try {
-            const res = await safeApi('/api/composio/configure', {
-              apiKey: container.querySelector('#cp-key').value.trim(),
-              userId: container.querySelector('#cp-uid').value.trim(),
-            });
-            OL.toast(res.message || 'Composio configured', res.ok ? 'success' : 'error');
-            state.compStatus = await safeApi('/api/composio/status').catch(() => state.compStatus);
-            await loadComposioData();
+            const res = await safeApi('/api/composio/oauth/start', { scope: 'project' });
+            if (!res || !res.ok || !res.authorizeUrl || !res.sessionToken) {
+              throw new Error((res && res.message) || 'Could not start Composio browser sign-in.');
+            }
+            state.compOAuth = {
+              active: true,
+              starting: false,
+              code: res.code || '',
+              authorizeUrl: res.authorizeUrl,
+              sessionToken: res.sessionToken,
+              expiresAt: res.expiresAt || '',
+              timer: null,
+              error: '',
+            };
+            const popup = window.open(res.authorizeUrl, '_blank', 'noopener');
+            OL.toast(
+              popup
+                ? `Opened Composio sign-in (code ${res.code || 'ready'}). Approve in browser to finish.`
+                : `Popup blocked — click "Open Approval Window" (code ${res.code || 'ready'}).`,
+              'info'
+            );
             draw();
+            scheduleCompOAuthPoll(2500);
           } catch (err) {
-            OL.toast(`Composio error: ${err.message}`, 'error');
+            const msg = extractErrMsg(err, 'Could not start Composio browser sign-in');
+            stopCompOAuthPoll(true);
+            state.compOAuth.error = msg;
+            OL.toast(msg, 'error');
+            draw();
           }
         });
       }
-      const cpTkGo = container.querySelector('#cp-tk-go');
-      if (cpTkGo) {
-        cpTkGo.addEventListener('click', async () => {
-          state.compSearch = container.querySelector('#cp-tk-search').value.trim();
-          await loadComposioData();
+
+      const cpOAuthCancel = container.querySelector('#cp-oauth-cancel');
+      if (cpOAuthCancel) {
+        cpOAuthCancel.addEventListener('click', () => {
+          stopCompOAuthPoll(true);
+          OL.toast('Cancelled Composio browser sign-in', 'info');
           draw();
         });
       }
-      const cpRefresh = container.querySelector('#cp-refresh-conns');
-      if (cpRefresh) {
-        cpRefresh.addEventListener('click', async () => {
-          cpRefresh.disabled = true;
-          await loadComposioData();
+
+      const cpTestBtn = container.querySelector('#cp-test');
+      if (cpTestBtn) {
+        cpTestBtn.addEventListener('click', async () => {
+          state.compTesting = true;
           draw();
-          OL.toast('Refreshed Composio connections', 'success');
+          try {
+            const res = await safeApi('/api/video-providers', {
+              provider: 'composio',
+              action: 'test',
+              workspaceId: 'aisimple',
+            });
+            OL.toast(res.message || (res.ok ? 'Composio connection verified!' : 'Composio test failed'), res.ok ? 'success' : 'error');
+            await loadComposioData();
+          } catch (err) {
+            OL.toast(`Composio test failed: ${extractErrMsg(err, 'Test failed')}`, 'error');
+          } finally {
+            state.compTesting = false;
+            draw();
+          }
         });
       }
+
+      const cpClearBtn = container.querySelector('#cp-clear');
+      if (cpClearBtn) {
+        cpClearBtn.addEventListener('click', async () => {
+          if (!window.confirm('Clear your saved Composio API key?')) return;
+          state.compClearing = true;
+          draw();
+          try {
+            const res = await safeApi('/api/composio/configure', { action: 'clear' });
+            OL.toast(res.message || 'Disconnected Composio credentials', 'info');
+            state.compKeyDraft = '';
+            await loadComposioData();
+            broadcastComposioUpdated({ configured: Boolean(res && res.configured) });
+          } catch (err) {
+            OL.toast(`Clear failed: ${extractErrMsg(err, 'Could not clear key')}`, 'error');
+          } finally {
+            state.compClearing = false;
+            draw();
+          }
+        });
+      }
+
+      const cpManualToggle = container.querySelector('#cp-manual-toggle');
+      if (cpManualToggle) {
+        cpManualToggle.addEventListener('click', () => {
+          state.compManualOpen = !state.compManualOpen;
+          draw();
+        });
+      }
+
+      const cpKeyInp = container.querySelector('#cp-key');
+      if (cpKeyInp) {
+        cpKeyInp.addEventListener('input', () => { state.compKeyDraft = cpKeyInp.value; });
+        cpKeyInp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            container.querySelector('#cp-save')?.click();
+          }
+        });
+      }
+      const cpUidInp = container.querySelector('#cp-uid');
+      if (cpUidInp) {
+        cpUidInp.addEventListener('input', () => { state.compUserIdDraft = cpUidInp.value; });
+        cpUidInp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            container.querySelector('#cp-save')?.click();
+          }
+        });
+      }
+
+      const cpSave = container.querySelector('#cp-save');
+      if (cpSave) {
+        cpSave.addEventListener('click', async () => {
+          if (state.compSaving) return;
+          const apiKey = String(state.compKeyDraft || '').trim();
+          const userId = String(state.compUserIdDraft !== null ? state.compUserIdDraft : (comp.userId || 'outlier-lab-user')).trim();
+          state.compSaving = true;
+          draw();
+          try {
+            const res = await safeApi('/api/composio/configure', { apiKey, userId });
+            OL.toast(res.message || 'Composio configured & verified', res.ok !== false ? 'success' : 'error');
+            if (res && res.ok !== false) {
+              state.compKeyDraft = '';
+              state.compOAuth.error = '';
+            }
+            await loadComposioData();
+            broadcastComposioUpdated({ configured: Boolean(state.compStatus && state.compStatus.configured) });
+          } catch (err) {
+            OL.toast(`Composio error: ${extractErrMsg(err, 'Save failed')}`, 'error');
+          } finally {
+            state.compSaving = false;
+            draw();
+          }
+        });
+      }
+
       const cpTkSearchInp = container.querySelector('#cp-tk-search');
       if (cpTkSearchInp) {
+        cpTkSearchInp.addEventListener('input', () => { state.compSearch = cpTkSearchInp.value; });
         cpTkSearchInp.addEventListener('keydown', (e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
@@ -5638,18 +6237,42 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           }
         });
       }
+      const cpTkGo = container.querySelector('#cp-tk-go');
+      if (cpTkGo) {
+        cpTkGo.addEventListener('click', async () => {
+          const inp = container.querySelector('#cp-tk-search');
+          state.compSearch = inp ? inp.value.trim() : state.compSearch.trim();
+          await loadComposioData();
+          draw();
+        });
+      }
+      const cpRefresh = container.querySelector('#cp-refresh-conns');
+      if (cpRefresh) {
+        cpRefresh.addEventListener('click', async () => {
+          state.compRefreshing = true;
+          draw();
+          try {
+            await loadComposioData();
+            OL.toast('Refreshed Composio status & connections', 'success');
+          } catch (err) {
+            OL.toast(`Refresh failed: ${extractErrMsg(err, 'Refresh failed')}`, 'error');
+          } finally {
+            state.compRefreshing = false;
+            draw();
+          }
+        });
+      }
       container.querySelectorAll('[data-cp-browse-tools]').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          const slug = btn.getAttribute('data-cp-browse-tools');
-          const inp = container.querySelector('#cp-tool-tk');
-          if (inp) inp.value = slug;
+          const slug = btn.getAttribute('data-cp-browse-tools') || '';
+          state.compToolTk = slug;
           try {
             const res = await safeApi(`/api/composio/tools?toolkit=${encodeURIComponent(slug)}`);
             state.compTools = res.tools || [];
             OL.toast(`Loaded ${state.compTools.length} built-in tools for ${slug} (no OAuth required)`, 'success');
             draw();
           } catch (err) {
-            OL.toast(`Tool lookup failed: ${err.message}`, 'error');
+            OL.toast(`Tool lookup failed: ${extractErrMsg(err, 'Lookup failed')}`, 'error');
           }
         });
       });
@@ -5704,7 +6327,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
                   if (r2.ok) OL.closeModal();
                 }
               } catch (err) {
-                OL.toast(`Connect failed: ${err.message}`, 'error');
+                OL.toast(`Connect failed: ${extractErrMsg(err, 'Connect failed')}`, 'error');
                 sub.disabled = false;
                 sub.textContent = 'Save & Connect →';
               }
@@ -5729,50 +6352,79 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
               OL.toast(res.message || `Connection initiated for ${slug}`, res.ok ? 'success' : 'error');
             }
           } catch (err) {
-            OL.toast(`Connect failed: ${err.message}`, 'error');
+            OL.toast(`Connect failed: ${extractErrMsg(err, 'Connect failed')}`, 'error');
           } finally {
             btn.disabled = false;
           }
         });
       });
+
+      const cpToolTkInp = container.querySelector('#cp-tool-tk');
+      if (cpToolTkInp) cpToolTkInp.addEventListener('input', () => { state.compToolTk = cpToolTkInp.value; });
+      const cpToolQInp = container.querySelector('#cp-tool-q');
+      if (cpToolQInp) {
+        cpToolQInp.addEventListener('input', () => { state.compToolQ = cpToolQInp.value; });
+        cpToolQInp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            container.querySelector('#cp-tool-search')?.click();
+          }
+        });
+      }
+      const cpExecSlugInp = container.querySelector('#cp-exec-slug');
+      if (cpExecSlugInp) cpExecSlugInp.addEventListener('input', () => { state.compExecSlug = cpExecSlugInp.value; });
+      const cpExecConnInp = container.querySelector('#cp-exec-conn');
+      if (cpExecConnInp) cpExecConnInp.addEventListener('input', () => { state.compExecConn = cpExecConnInp.value; });
+      const cpExecArgsInp = container.querySelector('#cp-exec-args');
+      if (cpExecArgsInp) cpExecArgsInp.addEventListener('input', () => { state.compExecArgs = cpExecArgsInp.value; });
+
       const cpToolSearch = container.querySelector('#cp-tool-search');
       if (cpToolSearch) {
         cpToolSearch.addEventListener('click', async () => {
-          const tk = container.querySelector('#cp-tool-tk').value.trim();
-          const q = container.querySelector('#cp-tool-q').value.trim();
+          const tk = state.compToolTk.trim();
+          const q = state.compToolQ.trim();
           try {
             const res = await safeApi(`/api/composio/tools?toolkit=${encodeURIComponent(tk)}&q=${encodeURIComponent(q)}`);
             state.compTools = res.tools || [];
             if (!state.compTools.length && res.message) OL.toast(res.message, 'info');
             draw();
           } catch (err) {
-            OL.toast(`Tool search failed: ${err.message}`, 'error');
+            OL.toast(`Tool search failed: ${extractErrMsg(err, 'Search failed')}`, 'error');
           }
         });
       }
       container.querySelectorAll('[data-pick-tool]').forEach((b) => {
         b.addEventListener('click', () => {
+          const slug = b.getAttribute('data-pick-tool') || '';
+          state.compExecSlug = slug;
           const inp = container.querySelector('#cp-exec-slug');
-          if (inp) inp.value = b.getAttribute('data-pick-tool');
+          if (inp) inp.value = slug;
         });
       });
       const cpExecRun = container.querySelector('#cp-exec-run');
       if (cpExecRun) {
         cpExecRun.addEventListener('click', async () => {
-          const toolSlug = container.querySelector('#cp-exec-slug').value.trim();
-          const connectedAccountId = container.querySelector('#cp-exec-conn').value.trim();
+          const toolSlug = state.compExecSlug.trim();
+          if (!toolSlug) {
+            OL.toast('Enter or pick a Tool Slug before executing', 'error');
+            return;
+          }
+          const connectedAccountId = state.compExecConn.trim();
           let args = {};
           try {
-            args = JSON.parse(container.querySelector('#cp-exec-args').value || '{}');
+            args = JSON.parse(state.compExecArgs || '{}');
           } catch (_) {
             OL.toast('Arguments must be valid JSON', 'error');
             return;
           }
+          state.compExecuting = true;
+          draw();
           try {
             state.compExecOut = await safeApi('/api/composio/execute', { toolSlug, arguments: args, connectedAccountId });
-            draw();
           } catch (err) {
-            state.compExecOut = { ok: false, error: err.message };
+            state.compExecOut = { ok: false, error: extractErrMsg(err, 'Execution failed') };
+          } finally {
+            state.compExecuting = false;
             draw();
           }
         });
@@ -5819,8 +6471,11 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       });
       container.querySelectorAll('[data-ws-del]').forEach((b) => {
         b.addEventListener('click', () => {
-          if (typeof OL.deleteWorkspace === 'function') OL.deleteWorkspace(b.getAttribute('data-ws-del'));
-          OL.toast('Workspace deleted', 'info');
+          const wsId = b.getAttribute('data-ws-del');
+          const wsName = b.getAttribute('data-ws-name') || wsId;
+          if (!window.confirm(`Delete workspace "${wsName}"? This removes its local workspace entry.`)) return;
+          if (typeof OL.deleteWorkspace === 'function') OL.deleteWorkspace(wsId);
+          OL.toast(`Workspace "${wsName}" deleted`, 'info');
           draw();
         });
       });
