@@ -20,6 +20,12 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
+import {
+  ZERO_DRIVE_ELEMENT_TAGS,
+  handleZeroDriveStorageError,
+  parseZeroDriveStorageError,
+  registerZeroDriveElements,
+} from '@7xsystems/zerodrive-widget';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const HAS_CONFIG = Boolean(
@@ -474,6 +480,21 @@ if (auth) {
     }
   });
 }
+
+// ───────────────────────── Official @7xsystems/zerodrive-widget Registration ─────────────────────────
+
+try {
+  registerZeroDriveElements();
+} catch (_) {}
+
+window.OL_ZERODRIVE_WIDGET = {
+  package: '@7xsystems/zerodrive-widget',
+  defaultAppFolder: '_APPS/OutlierLab',
+  tags: ZERO_DRIVE_ELEMENT_TAGS,
+  registerZeroDriveElements,
+  parseZeroDriveStorageError,
+  handleZeroDriveStorageError,
+};
 
 window.OL_FIREBASE = {
   getState,

@@ -141,3 +141,20 @@ export function createAuthGate({ getClient, proceed, env = process.env, now = Da
     }
   };
 }
+
+// The video-provider API verifies its own identity rather than trusting headers
+// forwarded by middleware or unrelated Firebase/bridge principals.
+export async function isApprovedVideoTeamRequest(client, request) {
+  try {
+    const state = await client.authenticateRequest(request, {
+      authorizedParties: [CANONICAL_ORIGIN, 'https://life.aisimple.co'],
+      issuer: CLERK_FRONTEND,
+      acceptsToken: 'session_token',
+    });
+    const uid = state.isAuthenticated && state.toAuth()?.userId;
+    if (!uid) return false;
+    const user = await client.users.getUser(uid);
+    const primary = user.emailAddresses.find(email => email.id === user.primaryEmailAddressId);
+    return primary?.verification?.status === 'verified' && ALLOWED_EMAILS.has(String(primary.emailAddress).toLowerCase());
+  } catch { return false; }
+}

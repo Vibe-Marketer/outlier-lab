@@ -53,6 +53,9 @@ CONFIG_FILE = ROOT / "config.json"
 ADMIN_HTML = ROOT / "admin.html"
 BRIDGE_STATE_FILE = ROOT / ".cache" / "bridge-state.json"
 AI_CONFIG_FILE = ROOT / ".cache" / "ai-config.json"
+USER_AI_CONFIG_FILE = ROOT / ".cache" / "user-ai-configs.json"
+WORKSPACE_AI_CONFIG_FILE = ROOT / ".cache" / "workspace-ai-configs.json"
+VIDEO_KEYS_FILE = ROOT / ".cache" / "video-provider-keys.json"
 
 PORT = 4747
 HOST = "127.0.0.1"
@@ -429,10 +432,10 @@ def _normalize_ai_routing(raw):
     return {"mode": mode, "fallbackOrder": order, "providers": providers, "modalityDefaults": mod_defaults}
 
 
-def _load_ai_config_doc():
-    if AI_CONFIG_FILE.exists():
+def _read_json_map(file_path):
+    if file_path.exists():
         try:
-            doc = json.loads(AI_CONFIG_FILE.read_text(encoding="utf-8"))
+            doc = json.loads(file_path.read_text(encoding="utf-8"))
             if isinstance(doc, dict):
                 return doc
         except (OSError, json.JSONDecodeError):
@@ -440,25 +443,126 @@ def _load_ai_config_doc():
     return {}
 
 
-def _build_ai_keys_summary(doc):
+def _load_ai_config_doc(scope="user", ws_id="aisimple", user_id="local_owner"):
+    norm_scope = "workspace" if str(scope or "user").strip().lower() == "workspace" else "user"
+    target_file = WORKSPACE_AI_CONFIG_FILE if norm_scope == "workspace" else USER_AI_CONFIG_FILE
+    scope_id = _safe_workspace_id(ws_id) if norm_scope == "workspace" else str(user_id or "local_owner").strip() or "local_owner"
+    store = _read_json_map(target_file)
+    entry = store.get(scope_id)
+    if isinstance(entry, dict):
+        return entry
+    # Legacy fallback for routing only (never cross-leaks saved keys between scopes)
+    legacy = _read_json_map(AI_CONFIG_FILE)
+    if isinstance(legacy.get("routing"), dict):
+        return {"routing": legacy["routing"], "savedKeys": {}}
+    return {}
+
+
+def _build_key_storage_status():
+    fs_configured = bool(_env_get("FIREBASE_SERVICE_ACCOUNT_JSON") or (_env_get("FIREBASE_CLIENT_EMAIL") and _env_get("FIREBASE_PRIVATE_KEY")))
+    enc_configured = bool(_env_get("CONFIG_ENCRYPTION_KEY"))
+    return {
+        "durable": True,
+        "persistence": "firestore" if fs_configured else "local_file",
+        "isServerless": False,
+        "firestoreConfigured": fs_configured,
+        "encryptionKeyConfigured": enc_configured,
+        "missingEnv": [],
+        "reason": "",
+    }
+
+
+def _extract_saved_key_entry(doc, cid):
+    if not isinstance(doc, dict):
+        return None
+    saved = doc.get("savedKeys") if isinstance(doc.get("savedKeys"), dict) else {}
+    entry = saved.get(cid)
+    if isinstance(entry, dict) and str(entry.get("value") or "").strip():
+        val = str(entry["value"]).strip()
+        return {"value": val, "masked": str(entry.get("masked") or _mask_secret(val))}
     enc = doc.get("encryptedKeys") if isinstance(doc.get("encryptedKeys"), dict) else {}
+    enc_entry = enc.get(cid)
+    if isinstance(enc_entry, dict) and enc_entry.get("masked"):
+        return {"value": "", "masked": str(enc_entry["masked"])}
+    return None
+
+
+def _resolve_cloud_api_key_local(cid, ws_id="aisimple", user_id="local_owner", scope="user"):
+    norm_scope = "workspace" if str(scope or "user").strip().lower() == "workspace" else "user"
+    ws_doc = _load_ai_config_doc("workspace", ws_id=ws_id, user_id=user_id)
+    if norm_scope == "user":
+        u_doc = _load_ai_config_doc("user", ws_id=ws_id, user_id=user_id)
+        u_entry = _extract_saved_key_entry(u_doc, cid)
+        if u_entry and u_entry["value"]:
+            return u_entry["value"]
+    ws_entry = _extract_saved_key_entry(ws_doc, cid)
+    if ws_entry and ws_entry["value"]:
+        return ws_entry["value"]
+    env_var = _CLOUD_ENV_VARS.get(cid, "")
+    return _env_get(env_var) if env_var else ""
+
+
+def _build_ai_keys_summary(doc=None, scope="user", ws_id="aisimple", user_id="local_owner"):
+    norm_scope = "workspace" if str(scope or "user").strip().lower() == "workspace" else "user"
+    user_doc = doc if (norm_scope == "user" and isinstance(doc, dict)) else _load_ai_config_doc("user", ws_id=ws_id, user_id=user_id)
+    ws_doc = doc if (norm_scope == "workspace" and isinstance(doc, dict)) else _load_ai_config_doc("workspace", ws_id=ws_id, user_id=user_id)
     keys = {}
     for cid, env_var in _CLOUD_ENV_VARS.items():
+        user_entry = _extract_saved_key_entry(user_doc, cid) if norm_scope == "user" else None
+        ws_entry = _extract_saved_key_entry(ws_doc, cid)
         env_val = _env_get(env_var)
-        enc_entry = enc.get(cid) if isinstance(enc.get(cid), dict) else None
-        if enc_entry and enc_entry.get("masked"):
-            keys[cid] = {"configured": True, "masked": str(enc_entry["masked"]), "source": "saved"}
+        if norm_scope == "user" and user_entry:
+            masked = user_entry["masked"]
+            keys[cid] = {
+                "configured": True,
+                "masked": masked,
+                "source": "user_saved",
+                "scope": "user",
+                "ownConfigured": True,
+                "ownMasked": masked,
+            }
+        elif ws_entry:
+            masked = ws_entry["masked"]
+            keys[cid] = {
+                "configured": True,
+                "masked": masked,
+                "source": "workspace_saved",
+                "scope": "workspace",
+                "ownConfigured": norm_scope == "workspace",
+                "ownMasked": masked if norm_scope == "workspace" else "",
+            }
         elif env_val:
-            keys[cid] = {"configured": True, "masked": _mask_secret(env_val), "source": "env"}
+            masked = _mask_secret(env_val)
+            keys[cid] = {
+                "configured": True,
+                "masked": masked,
+                "source": "env",
+                "scope": "env",
+                "ownConfigured": False,
+                "ownMasked": "",
+            }
         else:
-            keys[cid] = {"configured": False, "masked": "", "source": "none"}
+            keys[cid] = {
+                "configured": False,
+                "masked": "",
+                "source": "none",
+                "scope": "none",
+                "ownConfigured": False,
+                "ownMasked": "",
+            }
     return keys
 
 
-def _save_ai_config_payload(body):
+def _save_ai_config_payload(body, scope=None, ws_id=None, user_id="local_owner"):
+    norm_scope = "workspace" if str(scope or body.get("scope") or "user").strip().lower() == "workspace" else "user"
+    safe_ws = _safe_workspace_id(ws_id or body.get("workspaceId") or body.get("workspace") or "aisimple")
+    scope_id = safe_ws if norm_scope == "workspace" else (str(user_id or "local_owner").strip() or "local_owner")
+    target_file = WORKSPACE_AI_CONFIG_FILE if norm_scope == "workspace" else USER_AI_CONFIG_FILE
+
     with BRIDGE_LOCK:
-        doc = _load_ai_config_doc()
-        base_routing = _normalize_ai_routing(doc.get("routing"))
+        store = _read_json_map(target_file)
+        doc = store.get(scope_id) if isinstance(store.get(scope_id), dict) else {}
+        base_routing = _normalize_ai_routing(doc.get("routing") or _load_ai_config_doc(norm_scope, ws_id=safe_ws, user_id=user_id).get("routing"))
         has_routing = any(k in body for k in ("mode", "fallbackOrder", "providers", "modalityDefaults"))
         if has_routing:
             merged_providers = dict(base_routing["providers"])
@@ -476,13 +580,14 @@ def _save_ai_config_payload(body):
         else:
             routing = base_routing
 
+        saved_keys = dict(doc.get("savedKeys") if isinstance(doc.get("savedKeys"), dict) else {})
         enc = dict(doc.get("encryptedKeys") if isinstance(doc.get("encryptedKeys"), dict) else {})
         clear_keys = body.get("clearKeys") if isinstance(body.get("clearKeys"), list) else []
         for raw_id in clear_keys:
             cid = _canon_provider(raw_id)
             if cid in _CLOUD_ENV_VARS:
+                saved_keys.pop(cid, None)
                 enc.pop(cid, None)
-                update_env(ENV_FILE, _CLOUD_ENV_VARS[cid], "")
 
         api_keys = body.get("apiKeys") if isinstance(body.get("apiKeys"), dict) else {}
         for raw_id, raw_val in api_keys.items():
@@ -492,16 +597,60 @@ def _save_ai_config_payload(body):
             val = str(raw_val or "").strip()
             if not val or "••••" in val:
                 continue
-            update_env(ENV_FILE, _CLOUD_ENV_VARS[cid], val)
+            saved_keys[cid] = {
+                "value": val,
+                "masked": _mask_secret(val),
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
             enc.pop(cid, None)
 
         new_doc = {
+            "scope": norm_scope,
+            "scopeId": scope_id,
             "routing": routing,
+            "savedKeys": saved_keys,
             "encryptedKeys": enc,
             "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-        _atomic_write_private_json(AI_CONFIG_FILE, new_doc)
-        return routing, _build_ai_keys_summary(new_doc)
+        store[scope_id] = new_doc
+        _atomic_write_private_json(target_file, store)
+        return routing, _build_ai_keys_summary(new_doc, scope=norm_scope, ws_id=safe_ws, user_id=user_id)
+
+
+_VIDEO_KEY_SPECS = {"tokscript": "TOKSCRIPT_API_KEY", "apify": "APIFY_TOKEN"}
+
+
+def _video_key_storage_status():
+    fs_configured = bool(_env_get("FIREBASE_SERVICE_ACCOUNT_JSON") or (_env_get("FIREBASE_CLIENT_EMAIL") and _env_get("FIREBASE_PRIVATE_KEY")))
+    return {
+        "durable": True,
+        "persistence": "local_file",
+        "isServerless": False,
+        "firestoreConfigured": fs_configured,
+        "encryptionKeyConfigured": True,
+        "reason": "",
+    }
+
+
+def _video_provider_info(provider):
+    env_var = _VIDEO_KEY_SPECS[provider]
+    store = _read_json_map(VIDEO_KEYS_FILE)
+    entry = store.get(provider) if isinstance(store.get(provider), dict) else None
+    if entry and str(entry.get("value") or "").strip():
+        return {"masked": "••••••••", "source": "saved", "configured": True}
+    env_val = _env_get(env_var)
+    return {"masked": "••••••••" if env_val else "", "source": "env" if env_val else "none", "configured": bool(env_val)}
+
+
+def _update_video_provider(provider, action, value=""):
+    with BRIDGE_LOCK:
+        store = _read_json_map(VIDEO_KEYS_FILE)
+        if action == "save":
+            store[provider] = {"value": value.strip(), "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        else:
+            store.pop(provider, None)
+        _atomic_write_private_json(VIDEO_KEYS_FILE, store)
+    return _video_provider_info(provider)
 
 
 def _read_bridge_state():
@@ -639,11 +788,11 @@ def _build_storage_status():
     }
 
 
-def _build_enriched_ai_status():
+def _build_enriched_ai_status(ws_id="aisimple"):
     local_det = ai_engine.detect_providers()
-    doc = _load_ai_config_doc()
+    doc = _load_ai_config_doc("user", ws_id=ws_id)
     routing = _normalize_ai_routing(doc.get("routing"))
-    keys = _build_ai_keys_summary(doc)
+    keys = _build_ai_keys_summary(scope="user", ws_id=ws_id)
     bridges = _bridge_list_devices()
     storage = _build_storage_status()
 
@@ -728,6 +877,8 @@ def _build_enriched_ai_status():
         "providers": providers_list,
         "storage": storage,
         "persistence": storage["persistence"],
+        "durable": True,
+        "keyStorage": _build_key_storage_status(),
     }
 
 
@@ -883,14 +1034,14 @@ def _bridge_disconnect(bridge_id):
         return removed
 
 
-def _test_ai_provider_local(provider="auto", modality=""):
+def _test_ai_provider_local(provider="auto", modality="", ws_id="aisimple"):
     t0 = time.time()
     cid = _canon_provider(provider)
     if cid == "fal":
-        key = _env_get("FAL_KEY")
+        key = _resolve_cloud_api_key_local("fal", ws_id=ws_id)
         if not key:
             return 503, {"ok": False, "latencyMs": 0, "message": "Fal.ai API key (FAL_KEY) is not configured yet.", "attempts": [{"provider": "fal", "status": "skipped", "reason": "FAL_KEY not configured"}]}
-        doc = _load_ai_config_doc()
+        doc = _load_ai_config_doc("user", ws_id=ws_id)
         routing = _normalize_ai_routing(doc.get("routing"))
         model = (routing.get("modalityDefaults") or {}).get("image", {}).get("model") or "fal-ai/flux-pro/v1.1"
         req = urllib.request.Request(
@@ -1150,18 +1301,40 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ai/status":
-            self._json(200, _build_enriched_ai_status())
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            self._json(200, _build_enriched_ai_status(ws_id=ws_id))
             return
 
         if path == "/api/ai/config":
-            doc = _load_ai_config_doc()
-            st = _build_storage_status()
+            scope = "workspace" if str((query.get("scope") or ["user"])[0]).strip().lower() == "workspace" else "user"
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            doc = _load_ai_config_doc(scope, ws_id=ws_id)
+            ks = _build_key_storage_status()
             self._json(200, {
                 "ok": True,
+                "scope": scope,
+                "scopeId": ws_id if scope == "workspace" else "local_owner",
+                "workspaceId": ws_id,
+                "canEditScope": True,
                 "routing": _normalize_ai_routing(doc.get("routing")),
-                "keys": _build_ai_keys_summary(doc),
+                "keys": _build_ai_keys_summary(doc, scope=scope, ws_id=ws_id),
                 "modalities": _MODALITY_LANES,
-                "persistence": st["persistence"],
+                "persistence": ks["persistence"],
+                "durable": ks["durable"],
+                "keyStorage": ks,
+            })
+            return
+
+        if path == "/api/video-providers":
+            raw_ws = (query.get("workspace") or query.get("workspaceId") or [""])[0]
+            if raw_ws and raw_ws != "aisimple":
+                self._json(403, {"ok": False, "message": "Video credentials are available only to the aisimple team."})
+                return
+            self._json(200, {
+                "ok": True,
+                "scope": "aisimple",
+                "storage": _video_key_storage_status(),
+                "providers": {pid: _video_provider_info(pid) for pid in ("tokscript", "apify")},
             })
             return
 
@@ -1513,23 +1686,52 @@ class AdminHandler(BaseHTTPRequestHandler):
 
         if path == "/api/ai/config":
             data = self._body()
-            routing, keys = _save_ai_config_payload(data)
-            status = _build_enriched_ai_status()
+            scope = "workspace" if str(data.get("scope") or "user").strip().lower() == "workspace" else "user"
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            routing, keys = _save_ai_config_payload(data, scope=scope, ws_id=ws_id)
+            status = _build_enriched_ai_status(ws_id=ws_id)
+            ks = _build_key_storage_status()
             self._json(200, {
                 "ok": True,
+                "scope": scope,
+                "scopeId": ws_id if scope == "workspace" else "local_owner",
+                "workspaceId": ws_id,
+                "canEditScope": True,
                 "routing": routing,
                 "keys": keys,
                 "modalities": _MODALITY_LANES,
-                "persistence": status["persistence"],
+                "persistence": ks["persistence"],
+                "durable": ks["durable"],
+                "keyStorage": ks,
                 "status": status,
             })
             return
 
+        if path == "/api/video-providers":
+            data = self._body()
+            raw_ws = data.get("workspaceId") or data.get("workspace") or ""
+            if raw_ws and raw_ws != "aisimple":
+                self._json(403, {"ok": False, "message": "Video credentials are available only to the aisimple team."})
+                return
+            provider = str(data.get("provider") or "").strip().lower()
+            action = str(data.get("action") or "").strip().lower()
+            value = data.get("value")
+            if provider not in _VIDEO_KEY_SPECS or action not in {"save", "clear"} or (
+                action == "save" and (not isinstance(value, str) or not value.strip() or len(value) > 4096 or "\r" in value or "\n" in value)
+            ):
+                self._json(400, {"ok": False, "message": "Invalid provider, action, or credential."})
+                return
+            info = _update_video_provider(provider, action, value or "")
+            self._json(200, {"ok": True, "provider": provider, "info": info})
+            return
+
         if path == "/api/ai/test":
             data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
             code, payload = _test_ai_provider_local(
                 provider=str(data.get("provider") or "auto").strip().lower(),
                 modality=str(data.get("modality") or "").strip().lower(),
+                ws_id=ws_id,
             )
             self._json(code, payload)
             return

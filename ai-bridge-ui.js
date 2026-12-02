@@ -695,21 +695,27 @@
   }
 
   // ───────── Reusable ZeroDrive Quota / Read-Only Upgrade Modal ─────────
-  // Drop-in interface compatible with @zerodrive/widget <ZeroDriveUpgradeModal />
+  // Powered by official @7xsystems/zerodrive-widget <zero-drive-upgrade-modal> with graceful fallback
 
   function closeUpgradeModal() {
     const existing = document.getElementById('ol-zd-upgrade-modal');
-    if (existing) existing.remove();
+    if (existing) {
+      if (typeof existing.closeModal === 'function') {
+        try { existing.closeModal(); } catch (_) {}
+      }
+      existing.remove();
+    }
   }
 
   function showUpgradeModal(payload = {}) {
     ensureStyles();
     closeUpgradeModal();
-    const code = String(payload.code || payload.storageState || (Number(payload.status) === 507 ? 'quota_exceeded' : 'read_only')).toLowerCase();
+    const code = String(payload.kind || payload.code || payload.storageState || (Number(payload.status) === 507 ? 'quota_exceeded' : 'read_only')).toLowerCase();
     const isQuota = code === 'quota_exceeded' || Number(payload.status) === 507;
+    const kind = isQuota ? 'quota_exceeded' : 'read_only';
     const billingUrl = payload.billingUrl || DEFAULT_ZD_BILLING_URL;
     const actionLabel = payload.actionLabel || (isQuota ? 'Upgrade / Manage Storage' : 'Manage Billing');
-    const title = isQuota ? 'ZeroDrive Storage Full (507)' : 'ZeroDrive Workspace Read-Only (403)';
+    const title = payload.heading || (isQuota ? 'ZeroDrive Storage Full (507)' : 'ZeroDrive Workspace Read-Only (403)');
     const message = extractMsg(
       payload.message,
       isQuota
@@ -717,11 +723,33 @@
         : 'Your ZeroDrive workspace is currently read-only because billing lapsed. Renew your subscription to restore uploads and SQL writes.'
     );
 
+    if (window.customElements && typeof window.customElements.get === 'function' && window.customElements.get('zero-drive-upgrade-modal')) {
+      const widgetEl = document.createElement('zero-drive-upgrade-modal');
+      widgetEl.id = 'ol-zd-upgrade-modal';
+      widgetEl.setAttribute('data-kind', kind);
+      widgetEl.setAttribute('data-billing-url', billingUrl);
+      widgetEl.addEventListener('zd-close', () => closeUpgradeModal());
+      document.body.appendChild(widgetEl);
+      if (typeof widgetEl.openModal === 'function') {
+        widgetEl.openModal({
+          kind,
+          billingUrl,
+          heading: title,
+          message,
+          usedBytes: typeof payload.usedBytes === 'number' ? payload.usedBytes : undefined,
+          quotaBytes: typeof payload.quotaBytes === 'number' ? payload.quotaBytes : undefined,
+        });
+      }
+      return;
+    }
+
     const wrap = document.createElement('div');
     wrap.id = 'ol-zd-upgrade-modal';
     wrap.className = 'olb-modal-backdrop';
     wrap.setAttribute('role', 'dialog');
     wrap.setAttribute('aria-modal', 'true');
+    wrap.setAttribute('data-kind', kind);
+    wrap.setAttribute('data-billing-url', billingUrl);
     wrap.innerHTML = `
       <div class="olb-modal olb-modal--sm">
         <div class="olb-modal-head">
@@ -755,6 +783,17 @@
   }
 
   function maybeHandleZeroDriveError(errOrPayload, httpStatus) {
+    const parser = window.OL_ZERODRIVE_WIDGET && typeof window.OL_ZERODRIVE_WIDGET.parseZeroDriveStorageError === 'function'
+      ? window.OL_ZERODRIVE_WIDGET.parseZeroDriveStorageError
+      : null;
+    if (parser) {
+      const parsed = parser(errOrPayload, DEFAULT_ZD_BILLING_URL) ||
+        (errOrPayload && errOrPayload.payload ? parser(errOrPayload.payload, DEFAULT_ZD_BILLING_URL) : null);
+      if (parsed) {
+        showUpgradeModal(parsed);
+        return true;
+      }
+    }
     const p = (errOrPayload && errOrPayload.payload) || errOrPayload;
     const st = (errOrPayload && errOrPayload.status) || httpStatus || (p && p.status);
     if (isZeroDriveBillingError(p, st)) {
@@ -768,6 +807,7 @@
     show: showUpgradeModal,
     close: closeUpgradeModal,
     maybeHandleError: maybeHandleZeroDriveError,
+    usesOfficialWidget: () => Boolean(window.customElements && window.customElements.get && window.customElements.get('zero-drive-upgrade-modal')),
   };
 
   async function apiJson(url, body, methodOverride) {
@@ -822,6 +862,7 @@
 
   let latestAiStatus = null;
   let latestAiConfig = null;
+  let latestVideoProviders = null;
   let latestStorageStatus = null;
   let latestZeroDriveStatus = null;
   let serverReachable = true;
@@ -1240,11 +1281,16 @@
     listFiles: listZeroDriveFiles,
     getStreamUrl: getZeroDriveStreamUrl,
     uploadFile: uploadFileToZeroDrive,
+    defaultRootFolder: DEFAULT_ZD_ROOT,
+    widgetPackage: '@7xsystems/zerodrive-widget',
+    isWidgetRegistered: () => Boolean(window.customElements && window.customElements.get && window.customElements.get('zero-drive-picker')),
   };
 
   const uiState = {
     activeInSettings: false,
     shellTab: 'unix', // 'unix' | 'win'
+    keyScope: 'user', // 'user' | 'workspace'
+    switchingScope: false,
     deviceLabel: '',
     pairing: null, // { code, expiresAt, commandMac, commandWin }
     pairingBusy: false,
@@ -1279,6 +1325,8 @@
         modelsByModality,
         priority: p.priority != null ? p.priority : idx + 1,
         configured: keyInfo ? Boolean(keyInfo.configured) : Boolean(p.configured),
+        ownConfigured: keyInfo && typeof keyInfo.ownConfigured === 'boolean' ? keyInfo.ownConfigured : null,
+        ownMasked: (keyInfo && keyInfo.ownMasked) || '',
         keySource: (keyInfo && keyInfo.source) || p.keySource || (p.configured ? 'env' : 'none'),
         maskedKey: (keyInfo && keyInfo.masked) || p.maskedKey || '',
       };
@@ -1316,12 +1364,14 @@
 
   async function refreshAllStatus() {
     const wsId = getActiveWorkspaceId();
+    const scope = uiState.keyScope === 'workspace' ? 'workspace' : 'user';
     try {
-      const [st, cfg, storage, zdSt] = await Promise.all([
-        apiJson('/api/ai/status').catch(() => null),
-        apiJson('/api/ai/config').catch(() => null),
+      const [st, cfg, storage, zdSt, videoProviders] = await Promise.all([
+        apiJson(`/api/ai/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+        apiJson(`/api/ai/config?scope=${encodeURIComponent(scope)}&workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/storage/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/zerodrive/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+        apiJson(`/api/video-providers?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
       ]);
       if (st) {
         serverReachable = true;
@@ -1333,6 +1383,7 @@
       if (cfg && cfg.ok !== false) latestAiConfig = cfg;
       if (storage && typeof storage === 'object') latestStorageStatus = storage;
       if (zdSt && typeof zdSt === 'object') latestZeroDriveStatus = zdSt;
+      latestVideoProviders = videoProviders && videoProviders.ok ? videoProviders : null;
       if (latestAiStatus) updateSidebarBadge(latestAiStatus);
       else syncChatEngineControls();
       return latestAiStatus;
@@ -1471,7 +1522,20 @@
     const cloudProviders = orderedProviders.filter((p) => p.tier === 'cloud');
     const bridges = Array.isArray(st.bridges) ? st.bridges : [];
     const storage = latestStorageStatus || st.storage || null;
-    const persistence = (latestAiConfig && latestAiConfig.persistence) || (storage && storage.persistence) || 'local_file';
+    const keyStorage = (latestAiConfig && latestAiConfig.keyStorage) || (st && st.keyStorage) || null;
+    const persistence = (keyStorage && keyStorage.persistence) || (latestAiConfig && latestAiConfig.persistence) || (storage && storage.persistence) || 'local_file';
+    const isServerlessHost = Boolean((keyStorage && keyStorage.isServerless) || (storage && storage.isServerless));
+    const isCloudNonDurable = Boolean(keyStorage ? (keyStorage.isServerless && !keyStorage.durable) : (isServerlessHost && persistence !== 'firestore'));
+    const isCloudDurableFirestore = Boolean((keyStorage && keyStorage.durable && keyStorage.persistence === 'firestore') || (!keyStorage && persistence === 'firestore'));
+    const missingEnvList = Array.isArray(keyStorage && keyStorage.missingEnv) ? keyStorage.missingEnv : [];
+    const activeScope = uiState.keyScope === 'workspace' ? 'workspace' : 'user';
+    const canEditScope = latestAiConfig && typeof latestAiConfig.canEditScope === 'boolean' ? latestAiConfig.canEditScope : true;
+    const canWriteKeys = !isCloudNonDurable && canEditScope;
+    const writeDisabledReason = isCloudNonDurable
+      ? `Configure missing Vercel env vars (${missingEnvList.length ? missingEnvList.join(', ') : 'FIREBASE_SERVICE_ACCOUNT_JSON, CONFIG_ENCRYPTION_KEY'}) to enable durable cloud key saving.`
+      : (!canEditScope ? 'Workspace owner required to edit shared keys.' : '');
+    const activeWsObj = window.OL && typeof window.OL.activeWorkspace === 'function' ? window.OL.activeWorkspace() : null;
+    const activeWsName = (activeWsObj && activeWsObj.name) || getActiveWorkspaceId();
 
     const activeProviderObj = providers.find((p) => p.id === st.default);
     const activeLabel = activeProviderObj
@@ -1525,12 +1589,25 @@
         statusPill = p.ready
           ? '<span class="olb-pill olb-pill--ok">Bridge Online</span>'
           : '<span class="olb-pill olb-pill--warn">Awaiting Local Bridge</span>';
-      } else if (p.configured || p.ready) {
-        const srcText = p.keySource === 'saved' ? 'Key Saved (UI)' : 'Server Env Ready';
-        statusPill = `<span class="olb-pill olb-pill--ok">${esc(srcText)}</span>`;
+      } else if (p.keySource === 'user_saved') {
+        statusPill = '<span class="olb-pill olb-pill--ok">Personal Saved</span>';
+      } else if (p.keySource === 'workspace_saved') {
+        statusPill = '<span class="olb-pill olb-pill--blue">Workspace Shared</span>';
+      } else if (p.keySource === 'saved') {
+        statusPill = `<span class="olb-pill ${activeScope === 'workspace' ? 'olb-pill--blue' : 'olb-pill--ok'}">${activeScope === 'workspace' ? 'Workspace Shared' : 'Personal Saved'}</span>`;
+      } else if (p.keySource === 'env' || p.configured || p.ready) {
+        statusPill = '<span class="olb-pill olb-pill--ok">Server Env</span>';
       } else {
-        statusPill = '<span class="olb-pill">Not Configured</span>';
+        statusPill = '<span class="olb-pill">Not Set</span>';
       }
+
+      const canClearThisKey = typeof p.ownConfigured === 'boolean'
+        ? p.ownConfigured
+        : (
+            (activeScope === 'user' && (p.keySource === 'user_saved' || p.keySource === 'saved')) ||
+            (activeScope === 'workspace' && (p.keySource === 'workspace_saved' || p.keySource === 'saved'))
+          );
+      const keyInputDisabled = keyBusy || !canWriteKeys;
 
       return `
         <div class="olb-provider-card ${p.enabled === false ? 'is-paused' : ''}" data-provider-card="${esc(p.id)}">
@@ -1576,15 +1653,16 @@
                 class="olb-input"
                 data-api-key-input="${esc(keyField)}"
                 value="${esc(draftVal)}"
-                placeholder="${p.configured ? `Replace ${p.label} key (${p.maskedKey || 'saved'})` : `Enter ${p.label} key (${keyPlaceholder(keyField)})`}"
+                placeholder="${!canWriteKeys ? esc(writeDisabledReason) : (p.configured ? `Replace ${p.label} key (${p.maskedKey || 'saved'})` : `Enter ${p.label} key for ${activeScope === 'workspace' ? activeWsName : 'your personal account'} (${keyPlaceholder(keyField)})`)}"
                 aria-label="${esc(p.label)} API Key"
+                ${keyInputDisabled ? `disabled title="${esc(writeDisabledReason)}"` : ''}
                 style="flex:1;min-width:220px;"
               />
-              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-save-api-key="${esc(keyField)}" ${keyBusy ? 'disabled' : ''}>
-                ${keyBusy ? 'Saving…' : (p.configured ? 'Update Key' : 'Save Key')}
+              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-save-api-key="${esc(keyField)}" ${keyInputDisabled ? `disabled title="${esc(writeDisabledReason)}"` : ''}>
+                ${keyBusy ? 'Saving…' : (canClearThisKey ? 'Update Key' : 'Save Key')}
               </button>
-              ${p.keySource === 'saved' ? `
-                <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-clear-api-key="${esc(keyField)}" ${keyBusy ? 'disabled' : ''}>Clear</button>
+              ${canClearThisKey ? `
+                <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-clear-api-key="${esc(keyField)}" ${keyInputDisabled ? `disabled title="${esc(writeDisabledReason)}"` : ''}>Clear</button>
               ` : ''}
             </div>
           ` : ''}
@@ -1882,18 +1960,76 @@
         </div>
 
         <!-- 3. Backup Cloud API Keys (Optional Fallback — All 5 Providers in UI/UX) -->
-        <div class="olb-card">
-          <div class="olb-row" style="margin-bottom:12px;">
-            <div>
-              <div class="olb-row-start" style="margin-bottom:4px;">
+        <div class="olb-card" id="ol-backup-keys-card">
+          <div class="olb-row" style="margin-bottom:12px;align-items:flex-start;">
+            <div style="flex:1;min-width:240px;">
+              <div class="olb-row-start" style="margin-bottom:5px;">
                 <h4 class="olb-title" style="margin:0;">3. Backup Cloud API Keys (Optional Fallback)</h4>
-                <span class="olb-pill">5 Providers Supported</span>
+                ${isCloudDurableFirestore
+                  ? '<span class="olb-pill olb-pill--ok" id="ol-key-durability-badge">✓ Firestore AES-256-GCM Encrypted (Isolated)</span>'
+                  : isCloudNonDurable
+                    ? '<span class="olb-pill olb-pill--warn" id="ol-key-durability-badge">Cloud Key Saving Disabled (Fail-Closed)</span>'
+                    : '<span class="olb-pill olb-pill--ok" id="ol-key-durability-badge">Local AES-256-GCM Encrypted (Isolated)</span>'}
               </div>
-              <p class="olb-sub">${persistence === 'firestore' ? 'Keys are encrypted in Firestore; only masked previews are returned to the browser.' : (storage && storage.isServerless ? 'Cloud key saving is unavailable until durable Firebase server credentials are configured. Existing environment keys still work.' : 'Keys are encrypted in a local config file; only masked previews are returned to the browser.')}</p>
+              <p class="olb-sub">
+                ${activeScope === 'workspace'
+                  ? `Managing shared fallback keys for <strong>${esc(activeWsName)}</strong> (used when a teammate has no personal key set). Resolution order: <strong>Personal Saved → Workspace Shared → Server Env</strong>.`
+                  : 'Managing your <strong>Personal Keys</strong> (strictly isolated to your account; never visible to other users). Resolution order: <strong>Personal Saved → Workspace Shared → Server Env</strong>.'}
+              </p>
+            </div>
+            <div class="olb-row-start" id="ol-key-scope-toggle" role="tablist" aria-label="API Key Scope">
+              <button type="button" role="tab" aria-selected="${activeScope === 'user' ? 'true' : 'false'}" class="cos-btn cos-btn--sm ${activeScope === 'user' ? 'cos-btn--primary' : ''}" data-key-scope="user" ${uiState.switchingScope ? 'disabled' : ''}>
+                Personal Keys (Only You)
+              </button>
+              <button type="button" role="tab" aria-selected="${activeScope === 'workspace' ? 'true' : 'false'}" class="cos-btn cos-btn--sm ${activeScope === 'workspace' ? 'cos-btn--primary' : ''}" data-key-scope="workspace" ${uiState.switchingScope ? 'disabled' : ''}>
+                Workspace Shared (${esc(activeWsName)})
+              </button>
             </div>
           </div>
 
+          ${!canEditScope && activeScope === 'workspace' ? `
+            <div class="olb-card olb-card--soft" id="ol-scope-owner-banner" style="padding:11px 14px;margin-bottom:12px;border-color:var(--amber,#b45309);">
+              <div class="olb-row-start">
+                <span class="olb-pill olb-pill--warn" id="ol-scope-owner-badge">Workspace owner required to edit shared keys</span>
+                <span class="olb-muted">You can view masked status here or switch to <strong>Personal Keys (Only You)</strong> to save your own private API keys.</span>
+              </div>
+            </div>
+          ` : ''}
+
+          ${isCloudNonDurable ? `
+            <div class="olb-card olb-card--soft" id="ol-cloud-durability-banner" style="padding:12px 14px;margin-bottom:12px;background:var(--amber-soft,rgba(180,83,9,0.1));border-color:var(--amber,#b45309);">
+              <div class="olb-row-start" style="margin-bottom:6px;">
+                <span class="olb-pill olb-pill--warn">Fail-Closed Cloud Protection</span>
+                <strong style="font-size:13px;">Durable cloud key storage is not configured on Vercel yet</strong>
+              </div>
+              <div class="olb-muted" style="margin-bottom:8px;">
+                ${esc((keyStorage && keyStorage.reason) || 'Saving BYOK API keys on Vercel requires both Firestore server credentials and a dedicated encryption key so secrets are never stored ephemerally.')}
+                Existing <strong>Server Env</strong> keys and your <strong>Local CLI Subscription Bridge</strong> continue working normally.
+              </div>
+              ${missingEnvList.length ? `
+                <div class="olb-row-start">
+                  <span class="olb-muted" style="font-weight:700;">Missing Vercel Env Vars:</span>
+                  ${missingEnvList.map((v) => `<span class="olb-pill cos-mono" style="font-size:11px;">${esc(v)}</span>`).join('')}
+                </div>
+              ` : ''}
+            </div>
+          ` : ''}
+
           ${cloudProviders.map(renderProviderCard).join('')}
+        </div>
+
+        <div class="olb-card" id="ol-video-providers" style="margin-bottom:16px;">
+          <h4 class="olb-title">Video extraction credentials</h4>
+          <p class="olb-sub">Shared only by the aisimple team, not personal AI keys. Approved team members can manage them. In managed mode, saved keys take precedence over server environment keys; clearing a saved key reveals any environment fallback. Other workspaces use the existing server environment credentials only.</p>
+          ${!latestVideoProviders ? '<p class="olb-muted">Unavailable for this workspace or account.</p>' : `
+            <p class="olb-muted">${esc(latestVideoProviders.storage.durable ? 'Encrypted durable storage ready.' : latestVideoProviders.storage.reason)}</p>
+            ${['tokscript', 'apify'].map(id => { const info = latestVideoProviders.providers[id]; return `
+              <div style="margin:12px 0;"><strong>${id === 'tokscript' ? 'TokScript API key' : 'Apify token'}</strong>
+                <span class="olb-muted">${esc(info.source === 'error' ? info.error : (info.configured ? info.masked + ' (' + info.source + ')' : 'Not configured'))}</span>
+                <div class="olb-row-start"><input type="password" autocomplete="off" data-video-key="${id}" placeholder="Enter replacement credential" ${latestVideoProviders.storage.durable ? '' : 'disabled'}>
+                <button type="button" class="cos-btn cos-btn--sm" data-video-action="save" data-video-provider="${id}" ${latestVideoProviders.storage.durable ? '' : 'disabled'}>Save</button>
+                <button type="button" class="cos-btn cos-btn--sm" data-video-action="clear" data-video-provider="${id}" ${latestVideoProviders.storage.durable && (info.source === 'saved' || info.source === 'error') ? '' : 'disabled'}>Clear saved</button></div>
+              </div>`; }).join('')}`}
         </div>
 
         <!-- 4. ZeroDrive Primary App Storage & Firebase Realtime Sync -->
@@ -2034,17 +2170,45 @@
 
     // ───────────────────────── Event Wiring ─────────────────────────
 
+    panelEl.querySelectorAll('[data-video-action]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const provider = btn.dataset.videoProvider, action = btn.dataset.videoAction;
+        const input = panelEl.querySelector('[data-video-key="' + provider + '"]');
+        const value = input ? input.value.trim() : '';
+        if (action === 'save' && !value) { toast('Enter a credential first.', 'error'); return; }
+        btn.disabled = true;
+        try {
+          const result = await apiJson('/api/video-providers', { workspaceId: getActiveWorkspaceId(), provider, action, ...(action === 'save' ? { value } : {}) });
+          if (!result.ok) throw new Error(result.message || 'Could not update credential.');
+          if (input) input.value = '';
+          await refreshAllStatus();
+          renderBridgePanel(panelEl, latestAiStatus);
+          toast(action === 'save' ? 'Video credential saved.' : 'Saved video credential cleared.', 'success');
+        } catch (err) { btn.disabled = false; toast(err.message || 'Could not update credential.', 'error'); }
+      });
+    });
+
+
+
     const saveConfigPatch = async (patch, successMsg) => {
       uiState.savingConfig = true;
       renderBridgePanel(panelEl, latestAiStatus);
+      const wsId = getActiveWorkspaceId();
       try {
-        const res = await apiJson('/api/ai/config', patch);
+        const res = await apiJson('/api/ai/config', {
+          scope: activeScope,
+          workspaceId: wsId,
+          ...patch,
+        });
         if (res && res.ok !== false) {
           latestAiConfig = {
+            ...(latestAiConfig || {}),
+            ...res,
             ok: true,
             routing: res.routing || (latestAiConfig && latestAiConfig.routing),
             keys: res.keys || (latestAiConfig && latestAiConfig.keys),
             persistence: res.persistence || (latestAiConfig && latestAiConfig.persistence),
+            keyStorage: res.keyStorage || (latestAiConfig && latestAiConfig.keyStorage),
           };
           if (res.status) {
             latestAiStatus = res.status;
@@ -2065,7 +2229,10 @@
       uiState.testingId = providerId;
       renderBridgePanel(panelEl, latestAiStatus);
       try {
-        const res = await apiJson('/api/ai/test', { provider: providerId });
+        const res = await apiJson('/api/ai/test', {
+          provider: providerId,
+          workspaceId: getActiveWorkspaceId(),
+        });
         uiState.testResult = res;
         toast(
           res.ok
@@ -2158,6 +2325,7 @@
       try {
         const res = await apiJson('/api/bridge/pair', {
           deviceLabel: uiState.deviceLabel.trim() || undefined,
+          workspaceId: getActiveWorkspaceId(),
         });
         uiState.pairing = {
           code: res.code,
@@ -2335,8 +2503,28 @@
       });
     });
 
+    panelEl.querySelectorAll('[data-key-scope]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const nextScope = btn.getAttribute('data-key-scope') === 'workspace' ? 'workspace' : 'user';
+        if (nextScope === uiState.keyScope) return;
+        uiState.keyScope = nextScope;
+        uiState.switchingScope = true;
+        renderBridgePanel(panelEl, latestAiStatus);
+        try {
+          await refreshAllStatus();
+        } finally {
+          uiState.switchingScope = false;
+          renderBridgePanel(panelEl, latestAiStatus);
+        }
+      });
+    });
+
     panelEl.querySelectorAll('[data-save-api-key]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        if (!canWriteKeys) {
+          toast(writeDisabledReason || 'Editing keys is currently disabled', 'error');
+          return;
+        }
         const kf = btn.getAttribute('data-save-api-key');
         const inp = panelEl.querySelector(`[data-api-key-input="${CSS.escape(kf)}"]`);
         const rawKey = (inp ? inp.value : uiState.keyDrafts[kf] || '').trim();
@@ -2347,14 +2535,21 @@
         uiState.savingKeyField = kf;
         renderBridgePanel(panelEl, latestAiStatus);
         try {
-          const res = await apiJson('/api/ai/config', { apiKeys: { [kf]: rawKey } });
+          const res = await apiJson('/api/ai/config', {
+            scope: activeScope,
+            workspaceId: getActiveWorkspaceId(),
+            apiKeys: { [kf]: rawKey },
+          });
           uiState.keyDrafts[kf] = '';
           if (res && res.ok !== false) {
             latestAiConfig = {
+              ...(latestAiConfig || {}),
+              ...res,
               ok: true,
               routing: res.routing || (latestAiConfig && latestAiConfig.routing),
               keys: res.keys || (latestAiConfig && latestAiConfig.keys),
               persistence: res.persistence || (latestAiConfig && latestAiConfig.persistence),
+              keyStorage: res.keyStorage || (latestAiConfig && latestAiConfig.keyStorage),
             };
             if (res.status) {
               latestAiStatus = res.status;
@@ -2362,7 +2557,7 @@
             }
           }
           await refreshAllStatus();
-          toast(`${kf.toUpperCase()} API key saved securely`, 'success');
+          toast(`${kf.toUpperCase()} ${activeScope === 'workspace' ? 'workspace' : 'personal'} API key saved securely`, 'success');
         } catch (err) {
           toast(`Failed to save API key: ${extractMsg(err)}`, 'error');
         } finally {
@@ -2374,14 +2569,22 @@
 
     panelEl.querySelectorAll('[data-clear-api-key]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        if (!canWriteKeys) {
+          toast(writeDisabledReason || 'Editing keys is currently disabled', 'error');
+          return;
+        }
         const kf = btn.getAttribute('data-clear-api-key');
         uiState.savingKeyField = kf;
         renderBridgePanel(panelEl, latestAiStatus);
         try {
-          await apiJson('/api/ai/config', { clearKeys: [kf] });
+          await apiJson('/api/ai/config', {
+            scope: activeScope,
+            workspaceId: getActiveWorkspaceId(),
+            clearKeys: [kf],
+          });
           uiState.keyDrafts[kf] = '';
           await refreshAllStatus();
-          toast(`${kf.toUpperCase()} saved key cleared`, 'info');
+          toast(`${kf.toUpperCase()} ${activeScope === 'workspace' ? 'workspace' : 'personal'} saved key cleared`, 'info');
         } catch (err) {
           toast(`Failed to clear key: ${extractMsg(err)}`, 'error');
         } finally {

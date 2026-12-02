@@ -1,9 +1,10 @@
 /**
  * Outlier Lab — ZeroDrive Primary App Storage & Small-Team SQL Adapter
  *
- * Implements the StorageAdapter interface behind ZeroDriveStorageAdapter using
- * ZeroDrive's live OAuth 2.0 + PKCE (S256) endpoints and REST contracts so that
- * installing `@zerodrive/sdk` once published on npm is a clean 1-file drop-in.
+ * Wraps the official `@7xsystems/zerodrive-sdk` client behind
+ * ZeroDriveStorageAdapter using ZeroDrive's OAuth 2.0 + PKCE (S256) flow,
+ * `_APPS/OutlierLab` app-folder isolation, automatic silent token refresh with
+ * AES-256-GCM encrypted persistence, and exact live `api.zerodrive.dev` contracts.
  *
  * Hybrid Small-Team Architecture (<= 20 teammates per workspace):
  *  - Clerk / Firebase / Firestore owns user auth, workspace membership (<= 20),
@@ -17,6 +18,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  ZeroDrive,
+  ZeroDriveError,
+  DEFAULT_BASE_URL,
+  DEFAULT_OAUTH_SCOPE,
+  DEFAULT_UPLOAD_CHUNK_SIZE,
+  SDK_VERSION as ZERODRIVE_SDK_VERSION,
+} from '@7xsystems/zerodrive-sdk';
 import { ALLOWED_EMAILS } from './auth.js';
 import {
   IS_VERCEL,
@@ -37,13 +46,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MIRROR_ROOT = path.join(__dirname, 'data', 'zerodrive_mirror');
 
-export const ZERODRIVE_API_BASE = (getEnvValue('ZERODRIVE_API_URL') || 'https://api.zerodrive.dev').replace(/\/+$/, '');
+export { ZERODRIVE_SDK_VERSION };
+export const ZERODRIVE_API_BASE = (getEnvValue('ZERODRIVE_API_URL') || DEFAULT_BASE_URL).replace(/\/+$/, '');
 export const ZERODRIVE_BILLING_URL = 'https://app.zerodrive.dev/#billing';
-export const DEFAULT_OAUTH_SCOPES =
-  getEnvValue('ZERODRIVE_OAUTH_SCOPES') ||
-  'app_folder vault:read vault:write sql:read sql:write offline_access';
+export const DEFAULT_OAUTH_SCOPES = getEnvValue('ZERODRIVE_OAUTH_SCOPES') || DEFAULT_OAUTH_SCOPE;
 export const DEFAULT_ROOT_FOLDER = '_APPS/OutlierLab';
-export const SINGLE_PUT_THRESHOLD_BYTES = 45 * 1024 * 1024; // 45 MB -> single PUT; >45 MB -> multipart (no 100 MB cap)
+export const SINGLE_PUT_THRESHOLD_BYTES = DEFAULT_UPLOAD_CHUNK_SIZE; // 45 MB -> single PUT; >45 MB -> multipart
 export const MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024; // 16 MB per part (supports multi-GB videos)
 export const MAX_WORKSPACE_MEMBERS = 20;
 export const OAUTH_STATE_TTL_MS = 10 * 60_000;
@@ -109,7 +117,11 @@ function classifyZeroDriveHttpError(status, body) {
   }
   if (
     status === 403 &&
-    (code === 'read_only' || code === 'subscription_lapsed' || code === 'billing_required' || /read.?only|lapsed|billing/i.test(msg))
+    (code === 'read_only' ||
+      code === 'linked_account_read_only' ||
+      code === 'subscription_lapsed' ||
+      code === 'billing_required' ||
+      /read.?only|lapsed|billing/i.test(msg))
   ) {
     return new ZeroDriveStorageError(403, buildReadOnlyPayload(msg));
   }
@@ -126,6 +138,21 @@ function classifyZeroDriveHttpError(status, body) {
   });
 }
 
+function classifyZeroDriveError(err) {
+  if (err instanceof ZeroDriveStorageError) return err;
+  if (err instanceof ZeroDriveError) {
+    return classifyZeroDriveHttpError(err.status || 502, {
+      code: err.code,
+      message: err.message,
+      detail: typeof err.details === 'string' ? err.details : '',
+    });
+  }
+  return new ZeroDriveStorageError(502, {
+    code: 'zerodrive_error',
+    message: String(err?.message || 'ZeroDrive API request failed'),
+  });
+}
+
 // ───────────────────────── Path & Reference Normalization ─────────────────────────
 
 export function safeWorkspaceId(raw) {
@@ -138,9 +165,10 @@ export function safeWorkspaceId(raw) {
 }
 
 export function sanitizeZeroDrivePath(rawPath, rootFolder = DEFAULT_ROOT_FOLDER) {
-  const cleanRoot = String(rootFolder || DEFAULT_ROOT_FOLDER)
-    .replace(/\\/g, '/')
-    .replace(/^\/+|\/+$/g, '') || DEFAULT_ROOT_FOLDER;
+  const cleanRoot =
+    String(rootFolder || DEFAULT_ROOT_FOLDER)
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '') || DEFAULT_ROOT_FOLDER;
 
   let text = String(rawPath || '').trim().replace(/\\/g, '/');
   if (!text || text.includes('\0')) {
@@ -181,28 +209,41 @@ export function normalizeMediaRef(raw = {}, fallbackPath = '') {
   return {
     storage: 'zerodrive',
     path: p,
-    item_id: String(raw.item_id || raw.itemId || raw.id || `zd_${crypto.createHash('sha1').update(p || String(Date.now())).digest('hex').slice(0, 12)}`),
+    item_id: String(
+      raw.item_id ||
+        raw.itemId ||
+        raw.id ||
+        `zd_${crypto.createHash('sha1').update(p || String(Date.now())).digest('hex').slice(0, 12)}`
+    ),
     revision: String(raw.revision || raw.etag || raw.rev || '1'),
-    size: Number(raw.size || raw.fileSize || 0) || 0,
+    size: Number(raw.size || raw.fileSize || raw.size_bytes || 0) || 0,
   };
 }
 
 function normalizeListedItem(raw, rootFolder = DEFAULT_ROOT_FOLDER) {
-  const rawPath = String(raw.path || raw.key || raw.name || '').trim();
-  const fullPath = rawPath.startsWith(`${rootFolder}/`) || rawPath === rootFolder
-    ? rawPath
-    : `${rootFolder}/${rawPath.replace(/^\/+/, '')}`;
+  const rawPath = String(raw.path || raw.key || raw.name || '').trim().replace(/^\/+/, '');
+  const fullPath =
+    rawPath.startsWith(`${rootFolder}/`) || rawPath === rootFolder
+      ? rawPath
+      : `${rootFolder}/${rawPath}`;
   const name = String(raw.name || path.basename(fullPath) || '').trim();
   const isVideo = isVideoFilename(name || fullPath);
   return {
     storage: 'zerodrive',
     path: fullPath,
     name,
-    item_id: String(raw.item_id || raw.itemId || raw.id || `zd_${crypto.createHash('sha1').update(fullPath).digest('hex').slice(0, 12)}`),
+    item_id: String(
+      raw.item_id ||
+        raw.itemId ||
+        raw.id ||
+        `zd_${crypto.createHash('sha1').update(fullPath).digest('hex').slice(0, 12)}`
+    ),
     revision: String(raw.revision || raw.etag || raw.rev || '1'),
-    size: Number(raw.size || 0) || 0,
+    size: Number(raw.size || raw.size_bytes || 0) || 0,
     mimeType: String(raw.mimeType || raw.mime_type || raw.contentType || guessMimeType(name)),
-    modifiedAt: String(raw.modifiedAt || raw.modified_at || raw.updatedAt || raw.updated_at || new Date().toISOString()),
+    modifiedAt: String(
+      raw.modifiedAt || raw.modified_at || raw.modified || raw.updatedAt || raw.updated_at || new Date().toISOString()
+    ),
     isVideo,
   };
 }
@@ -218,7 +259,10 @@ function buildDefaultMembers(caller) {
     if (!seen.has(lower)) {
       seen.add(lower);
       members.push({
-        uid: lower === 'andrew@aisimple.co' ? 'owner_primary' : `allow_${crypto.createHash('sha1').update(lower).digest('hex').slice(0, 8)}`,
+        uid:
+          lower === 'andrew@aisimple.co'
+            ? 'owner_primary'
+            : `allow_${crypto.createHash('sha1').update(lower).digest('hex').slice(0, 8)}`,
         email: lower,
         role: members.length === 0 ? 'owner' : 'editor',
         addedAt: nowIso,
@@ -376,14 +420,10 @@ export async function removeWorkspaceMember(workspaceId, caller, target) {
   return { ok: true, workspaceId: membership.workspaceId, memberCount: remaining.length, maxMembers: MAX_WORKSPACE_MEMBERS, members: remaining };
 }
 
-// ───────────────────────── OAuth 2.0 + PKCE (S256) Flow ─────────────────────────
+// ───────────────────────── OAuth 2.0 + PKCE (S256) via @7xsystems/zerodrive-sdk ─────────────────────────
 
 export function isZeroDriveOAuthConfigured() {
   return Boolean(getEnvValue('ZERODRIVE_CLIENT_ID'));
-}
-
-function base64Url(buf) {
-  return Buffer.from(buf).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
 function sanitizeReturnTo(raw) {
@@ -408,11 +448,17 @@ export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin,
 
   const safeOrigin = String(origin || 'https://outlier.aisimple.co').replace(/\/+$/, '');
   const redirectUri = getEnvValue('ZERODRIVE_REDIRECT_URI') || `${safeOrigin}/api/zerodrive/callback`;
-  const codeVerifier = base64Url(crypto.randomBytes(48));
-  const codeChallenge = base64Url(crypto.createHash('sha256').update(codeVerifier).digest());
-  const state = crypto.randomBytes(24).toString('hex');
-  const now = Date.now();
 
+  const { url, state, codeVerifier } = await ZeroDrive.buildAuthorizationUrl({
+    clientId,
+    redirectUri,
+    scope: DEFAULT_OAUTH_SCOPES,
+    appFolder: DEFAULT_ROOT_FOLDER,
+    appName: 'OutlierLab',
+    baseUrl: ZERODRIVE_API_BASE,
+  });
+
+  const now = Date.now();
   await putZeroDriveOAuthState({
     state,
     workspaceId: membership.workspaceId,
@@ -425,24 +471,15 @@ export async function createZeroDriveAuthorizeUrl({ workspaceId, caller, origin,
     expiresAt: now + OAUTH_STATE_TTL_MS,
   });
 
-  const url = new URL(`${ZERODRIVE_API_BASE}/oauth/authorize`);
-  url.searchParams.set('response_type', 'code');
-  url.searchParams.set('client_id', clientId);
-  url.searchParams.set('redirect_uri', redirectUri);
-  url.searchParams.set('scope', DEFAULT_OAUTH_SCOPES);
-  url.searchParams.set('state', state);
-  url.searchParams.set('code_challenge', codeChallenge);
-  url.searchParams.set('code_challenge_method', 'S256');
-  url.searchParams.set('app_name', 'OutlierLab');
-  url.searchParams.set('ai_access_default', 'true');
-
   return {
     ok: true,
     workspaceId: membership.workspaceId,
-    authorizeUrl: url.toString(),
+    authorizeUrl: url,
     state,
     redirectUri,
     scope: DEFAULT_OAUTH_SCOPES,
+    rootFolder: DEFAULT_ROOT_FOLDER,
+    sdkVersion: ZERODRIVE_SDK_VERSION,
   };
 }
 
@@ -462,36 +499,41 @@ export async function completeZeroDriveOAuthCallback({ code, state }) {
   }
 
   const clientId = getEnvValue('ZERODRIVE_CLIENT_ID');
-  const clientSecret = getEnvValue('ZERODRIVE_CLIENT_SECRET');
-  const form = new URLSearchParams({
-    grant_type: 'authorization_code',
-    code: cleanCode,
-    redirect_uri: saved.redirectUri,
-    client_id: clientId,
-    code_verifier: saved.codeVerifier,
-  });
-  if (clientSecret) form.set('client_secret', clientSecret);
+  const clientSecret = getEnvValue('ZERODRIVE_CLIENT_SECRET') || undefined;
 
-  const tokenRes = await fetch(`${ZERODRIVE_API_BASE}/oauth/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body: form,
-  });
-  const tokenData = await tokenRes.json().catch(() => ({}));
-  if (!tokenRes.ok || !tokenData.access_token) {
-    throw classifyZeroDriveHttpError(tokenRes.status, tokenData);
+  let zdClient;
+  try {
+    zdClient = await ZeroDrive.handleOAuthCallback({
+      code: cleanCode,
+      state: cleanState,
+      clientId,
+      clientSecret,
+      redirectUri: saved.redirectUri,
+      codeVerifier: saved.codeVerifier,
+      baseUrl: ZERODRIVE_API_BASE,
+    });
+  } catch (err) {
+    throw classifyZeroDriveError(err);
   }
 
-  const accessToken = String(tokenData.access_token).trim();
-  const refreshToken = String(tokenData.refresh_token || '').trim();
-  const expiresInSec = Number(tokenData.expires_in) || 3600;
-  const expiresAt = Date.now() + expiresInSec * 1000;
+  const tokens = zdClient.tokens || {};
+  const accessToken = String(tokens.accessToken || '').trim();
+  if (!accessToken) {
+    throw new ZeroDriveStorageError(502, {
+      code: 'invalid_token_response',
+      message: 'ZeroDrive OAuth callback did not return an access token.',
+    });
+  }
+  const refreshToken = String(tokens.refreshToken || '').trim();
+  const expiresAt = Number(tokens.expiresAt) || Date.now() + 3600_000;
 
-  // Fetch account info & granted root folder / ai_access_enabled (best-effort)
   let accountEmail = saved.email || '';
-  let rootFolder = String(tokenData.root_folder || tokenData.app_folder || DEFAULT_ROOT_FOLDER).replace(/^\/+|\/+$/g, '') || DEFAULT_ROOT_FOLDER;
-  let aiAccessEnabled = tokenData.ai_access_enabled !== undefined ? Boolean(tokenData.ai_access_enabled) : true;
+  let rootFolder =
+    String(tokens.rootFolder || DEFAULT_ROOT_FOLDER).replace(/^\/+|\/+$/g, '') || DEFAULT_ROOT_FOLDER;
+  let aiAccessEnabled =
+    tokens.aiAccessEnabled !== null && tokens.aiAccessEnabled !== undefined ? Boolean(tokens.aiAccessEnabled) : true;
 
+  // Fetch /oauth/userinfo best-effort for email / root_folder / ai_access_enabled
   try {
     const uiRes = await fetch(`${ZERODRIVE_API_BASE}/oauth/userinfo`, {
       headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
@@ -559,79 +601,53 @@ export async function disconnectZeroDriveWorkspace(workspaceId, caller) {
   return { ok: true, workspaceId: membership.workspaceId, connected: false, status: 'disconnected' };
 }
 
-async function refreshWorkspaceAccessToken(workspaceId, conn) {
-  const wsId = safeWorkspaceId(workspaceId);
-  if (refreshInFlight.has(wsId)) {
-    return refreshInFlight.get(wsId);
-  }
-  const run = (async () => {
-    const refreshToken = decryptSecret(conn?.encryptedTokens?.refreshToken);
-    if (!refreshToken) {
-      await putZeroDriveConnection(wsId, { ...conn, status: 'needs_reauth' }).catch(() => {});
-      throw new ZeroDriveStorageError(401, {
-        code: 'needs_reauth',
-        storageState: 'needs_reauth',
-        message: 'ZeroDrive token expired and no refresh token is available. Reconnect ZeroDrive in Settings.',
-      });
-    }
-    const clientId = getEnvValue('ZERODRIVE_CLIENT_ID');
-    const clientSecret = getEnvValue('ZERODRIVE_CLIENT_SECRET');
-    const form = new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-      ...(clientId ? { client_id: clientId } : {}),
-      ...(clientSecret ? { client_secret: clientSecret } : {}),
-    });
-    const res = await fetch(`${ZERODRIVE_API_BASE}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: form,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.access_token) {
-      await putZeroDriveConnection(wsId, { ...conn, status: 'needs_reauth' }).catch(() => {});
-      throw classifyZeroDriveHttpError(res.status, data);
-    }
-    const newAccess = String(data.access_token).trim();
-    const newRefresh = String(data.refresh_token || refreshToken).trim();
-    const newExpiresAt = Date.now() + (Number(data.expires_in) || 3600) * 1000;
-    const updated = {
-      ...conn,
-      encryptedTokens: {
-        accessToken: encryptSecret(newAccess),
-        refreshToken: encryptSecret(newRefresh),
-      },
-      expiresAt: newExpiresAt,
-      status: 'connected',
-    };
-    await putZeroDriveConnection(wsId, updated);
-    return { accessToken: newAccess, conn: updated };
-  })();
-
-  refreshInFlight.set(wsId, run);
-  try {
-    return await run;
-  } finally {
-    refreshInFlight.delete(wsId);
-  }
-}
-
 // ───────────────────────── Webhook Signature Verification ─────────────────────────
+// Supports both official ZeroDrive format:
+//   X-ZeroDrive-Signature: t=<timestamp>,v1=<HMAC_SHA256(secret, "${ts}.${rawBody}")>
+// and legacy `sha256=<HMAC_SHA256(secret, rawBody)>` fallback.
 
-export function verifyWebhookSignature(rawBody, signatureHeader, secret) {
-  const sig = String(signatureHeader || '').trim();
-  const sec = String(secret || '').trim();
-  if (!sig || !sec) return false;
-  const cleaned = sig.replace(/^sha256=/i, '').trim();
-  const expected = crypto.createHmac('sha256', sec).update(rawBody || '').digest('hex');
+function timingSafeHexEqual(candidateHex, expectedHex) {
   try {
-    const a = Buffer.from(cleaned, 'hex');
-    const b = Buffer.from(expected, 'hex');
+    const a = Buffer.from(String(candidateHex || '').trim(), 'hex');
+    const b = Buffer.from(String(expectedHex || '').trim(), 'hex');
     if (a.length !== b.length || a.length === 0) return false;
     return crypto.timingSafeEqual(a, b);
   } catch {
     return false;
   }
+}
+
+export function verifyWebhookSignature(rawBody, signatureHeader, secret) {
+  const sig = String(signatureHeader || '').trim();
+  const sec = String(secret || '').trim();
+  if (!sig || !sec) return false;
+  const payload = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody || '');
+
+  // Official ZeroDrive webhook format: `t=<timestamp>,v1=<hex>`
+  if (sig.includes('t=') && sig.includes('v1=')) {
+    let ts = '';
+    const v1Sigs = [];
+    for (const part of sig.split(',')) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k === 't' && !ts) ts = v;
+      if (k === 'v1' && v) v1Sigs.push(v);
+    }
+    if (ts && v1Sigs.length) {
+      const expected = crypto.createHmac('sha256', sec).update(`${ts}.${payload}`).digest('hex');
+      for (const cand of v1Sigs) {
+        if (timingSafeHexEqual(cand, expected)) return true;
+      }
+      return false;
+    }
+  }
+
+  // Legacy fallback: `sha256=<hex>` or raw `<hex>` over rawBody
+  const cleaned = sig.replace(/^sha256=/i, '').trim();
+  const expected = crypto.createHmac('sha256', sec).update(payload).digest('hex');
+  return timingSafeHexEqual(cleaned, expected);
 }
 
 export async function handleZeroDriveWebhook({ rawBody, signatureHeader, body }) {
@@ -664,10 +680,11 @@ export async function handleZeroDriveWebhook({ rawBody, signatureHeader, body })
     });
   }
 
-  if (matchedConn && body?.cursor) {
+  const nextCursor = body?.cursor || body?.next_cursor || '';
+  if (matchedConn && nextCursor) {
     await putZeroDriveConnection(matchedConn.workspaceId, {
       ...matchedConn,
-      changesCursor: String(body.cursor),
+      changesCursor: String(nextCursor),
       lastWebhookAt: new Date().toISOString(),
     }).catch(() => {});
   }
@@ -676,12 +693,12 @@ export async function handleZeroDriveWebhook({ rawBody, signatureHeader, body })
     ok: true,
     verified: true,
     workspaceId: matchedConn?.workspaceId || targetWs || '',
-    cursor: body?.cursor || matchedConn?.changesCursor || '',
+    cursor: String(nextCursor || matchedConn?.changesCursor || ''),
     event: String(body?.event || body?.type || 'changes'),
   };
 }
 
-// ───────────────────────── ZeroDriveStorageAdapter (StorageAdapter) ─────────────────────────
+// ───────────────────────── ZeroDriveStorageAdapter (backed by @7xsystems/zerodrive-sdk) ─────────────────────────
 
 export class ZeroDriveStorageAdapter {
   constructor({ workspaceId = 'aisimple', caller = null } = {}) {
@@ -705,14 +722,9 @@ export class ZeroDriveStorageAdapter {
     return conn;
   }
 
-  async _getAccessToken() {
-    let conn = await this._requireConnection();
-    const needsRefresh = conn.expiresAt && Date.now() >= Number(conn.expiresAt) - 60_000;
-    if (needsRefresh && conn.encryptedTokens?.refreshToken) {
-      const refreshed = await refreshWorkspaceAccessToken(this.workspaceId, conn);
-      return { accessToken: refreshed.accessToken, conn: refreshed.conn };
-    }
+  async _createSdkClient(conn) {
     const accessToken = decryptSecret(conn.encryptedTokens.accessToken);
+    const refreshToken = decryptSecret(conn.encryptedTokens.refreshToken);
     if (!accessToken) {
       throw new ZeroDriveStorageError(401, {
         code: 'needs_reauth',
@@ -720,51 +732,92 @@ export class ZeroDriveStorageAdapter {
         message: 'Stored ZeroDrive token could not be decrypted. Reconnect ZeroDrive in Settings.',
       });
     }
-    return { accessToken, conn };
+
+    const wsId = this.workspaceId;
+    const client = new ZeroDrive({
+      accessToken,
+      refreshToken: refreshToken || undefined,
+      expiresAt: conn.expiresAt || undefined,
+      clientId: getEnvValue('ZERODRIVE_CLIENT_ID') || undefined,
+      clientSecret: getEnvValue('ZERODRIVE_CLIENT_SECRET') || undefined,
+      rootFolder: conn.rootFolder || DEFAULT_ROOT_FOLDER,
+      baseUrl: ZERODRIVE_API_BASE,
+      useEdgeReadTokens: true,
+      onTokenRefresh: async (nextTokens) => {
+        if (!nextTokens?.accessToken) return;
+        const latest = (await getZeroDriveConnection(wsId)) || conn;
+        const updated = {
+          ...latest,
+          encryptedTokens: {
+            accessToken: encryptSecret(nextTokens.accessToken),
+            refreshToken: nextTokens.refreshToken
+              ? encryptSecret(nextTokens.refreshToken)
+              : latest.encryptedTokens?.refreshToken || null,
+          },
+          expiresAt: nextTokens.expiresAt || Date.now() + 3600_000,
+          rootFolder: nextTokens.rootFolder || latest.rootFolder || DEFAULT_ROOT_FOLDER,
+          aiAccessEnabled:
+            nextTokens.aiAccessEnabled !== null && nextTokens.aiAccessEnabled !== undefined
+              ? Boolean(nextTokens.aiAccessEnabled)
+              : latest.aiAccessEnabled,
+          status: 'connected',
+        };
+        await putZeroDriveConnection(wsId, updated);
+      },
+    });
+
+    // Coalesce concurrent silent refreshes across parallel requests for the same workspace
+    const rawRefresh = client.refreshAccessToken.bind(client);
+    client.refreshAccessToken = async () => {
+      if (refreshInFlight.has(wsId)) {
+        const shared = await refreshInFlight.get(wsId);
+        if (shared?.accessToken) {
+          client._accessToken = shared.accessToken;
+          if (shared.refreshToken) client._refreshToken = shared.refreshToken;
+          if (shared.expiresAt) client._expiresAt = shared.expiresAt;
+        }
+        return shared;
+      }
+      const p = rawRefresh().catch(async (err) => {
+        const latest = (await getZeroDriveConnection(wsId)) || conn;
+        await putZeroDriveConnection(wsId, { ...latest, status: 'needs_reauth' }).catch(() => {});
+        throw err;
+      });
+      refreshInFlight.set(wsId, p);
+      try {
+        return await p;
+      } finally {
+        refreshInFlight.delete(wsId);
+      }
+    };
+
+    return client;
   }
 
-  async _zdFetch(endpointPath, { method = 'GET', body = null, query = null, headers = {} } = {}, retried = false) {
-    const { accessToken, conn } = await this._getAccessToken();
-    const url = new URL(`${ZERODRIVE_API_BASE}${endpointPath}`);
-    if (query && typeof query === 'object') {
-      for (const [k, v] of Object.entries(query)) {
-        if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+  async _withSdk(fn) {
+    const conn = await this._requireConnection();
+    const client = await this._createSdkClient(conn);
+    try {
+      const data = await fn(client, conn);
+      if (conn.status && conn.status !== 'connected') {
+        const latest = (await getZeroDriveConnection(this.workspaceId)) || conn;
+        await putZeroDriveConnection(this.workspaceId, { ...latest, status: 'connected' }).catch(() => {});
       }
-    }
-
-    const reqHeaders = {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: 'application/json',
-      ...headers,
-    };
-    let reqBody;
-    if (body !== null && body !== undefined) {
-      reqHeaders['Content-Type'] = 'application/json';
-      reqBody = JSON.stringify(body);
-    }
-
-    const res = await fetch(url.toString(), { method, headers: reqHeaders, body: reqBody });
-
-    // Transparent silent refresh on 401 once
-    if (res.status === 401 && !retried && conn.encryptedTokens?.refreshToken) {
-      await refreshWorkspaceAccessToken(this.workspaceId, conn);
-      return this._zdFetch(endpointPath, { method, body, query, headers }, true);
-    }
-
-    const parsed = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = classifyZeroDriveHttpError(res.status, parsed);
-      if (err.payload?.storageState && ['quota_exceeded', 'read_only', 'needs_reauth'].includes(err.payload.storageState)) {
-        await putZeroDriveConnection(this.workspaceId, { ...conn, status: err.payload.storageState }).catch(() => {});
+      return { data, conn };
+    } catch (err) {
+      const classified = classifyZeroDriveError(err);
+      if (
+        classified.payload?.storageState &&
+        ['quota_exceeded', 'read_only', 'needs_reauth'].includes(classified.payload.storageState)
+      ) {
+        const latest = (await getZeroDriveConnection(this.workspaceId)) || conn;
+        await putZeroDriveConnection(this.workspaceId, {
+          ...latest,
+          status: classified.payload.storageState,
+        }).catch(() => {});
       }
-      throw err;
+      throw classified;
     }
-
-    // Clear degraded status after a successful write/read call
-    if (conn.status && conn.status !== 'connected') {
-      await putZeroDriveConnection(this.workspaceId, { ...conn, status: 'connected' }).catch(() => {});
-    }
-    return { data: parsed, conn };
   }
 
   async getStatus() {
@@ -786,6 +839,7 @@ export class ZeroDriveStorageAdapter {
       connectedByUid: conn?.connectedByUid || '',
       connectedAt: conn?.connectedAt || '',
       oauthConfigured,
+      sdkVersion: ZERODRIVE_SDK_VERSION,
       memberCount: membership.memberCount,
       maxMembers: MAX_WORKSPACE_MEMBERS,
       singlePutThresholdBytes: SINGLE_PUT_THRESHOLD_BYTES,
@@ -794,51 +848,73 @@ export class ZeroDriveStorageAdapter {
     };
   }
 
-  // ── Upload lifecycle (<= 45 MB single PUT, > 45 MB multipart — zero 100 MB ceiling) ──
+  // ── Upload lifecycle (<= 45 MB single PUT via /v1/files/upload-urls, > 45 MB multipart) ──
 
   async initUpload({ filename = 'draft.mp4', size = 0, contentType = '', folder = 'drafts' }) {
     await this._requireMember();
     const conn = await this._requireConnection();
     const rootFolder = conn.rootFolder || DEFAULT_ROOT_FOLDER;
-    const cleanFolder = String(folder || 'drafts')
-      .replace(/\\/g, '/')
-      .replace(/^\/+|\/+$/g, '')
-      .replace(/\.\./g, '') || 'drafts';
-    const cleanName = path
-      .basename(String(filename || 'draft.mp4'))
-      .replace(/[^a-zA-Z0-9._-]+/g, '_')
-      .slice(0, 140) || 'draft.mp4';
+    const cleanFolder =
+      String(folder || 'drafts')
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\.\./g, '') || 'drafts';
+    const cleanName =
+      path
+        .basename(String(filename || 'draft.mp4'))
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .slice(0, 140) || 'draft.mp4';
     const targetPath = sanitizeZeroDrivePath(`${cleanFolder}/${Date.now()}_${cleanName}`, rootFolder);
     const mime = contentType || guessMimeType(cleanName);
     const fileSize = Number(size) || 0;
 
     if (fileSize <= SINGLE_PUT_THRESHOLD_BYTES) {
-      const { data } = await this._zdFetch('/v1/files/upload-url', {
-        method: 'POST',
-        body: { path: targetPath, contentType: mime, size: fileSize },
-      });
+      const { data } = await this._withSdk((client) =>
+        client._request('POST', '/v1/files/upload-urls', {
+          body: {
+            path: targetPath,
+            paths: [targetPath],
+            content_type: mime,
+            size_bytes: fileSize,
+          },
+        })
+      );
+      const urlsMap = data?.upload_urls && typeof data.upload_urls === 'object' ? data.upload_urls : {};
+      const entry = urlsMap[targetPath] || Object.values(urlsMap)[0] || null;
+      const uploadUrl = entry?.url || data?.uploadUrl || data?.url || '';
+      if (!uploadUrl) {
+        throw new ZeroDriveStorageError(502, {
+          code: 'invalid_upload_url',
+          message: 'ZeroDrive /v1/files/upload-urls did not return a PUT URL.',
+        });
+      }
       return {
         ok: true,
         mode: 'single',
         path: targetPath,
         partSize: SINGLE_PUT_THRESHOLD_BYTES,
-        uploadUrl: data.uploadUrl || data.url,
-        method: 'PUT',
-        headers: { 'Content-Type': mime, ...(data.headers || {}) },
-        item_id: data.item_id || data.itemId || '',
+        uploadUrl,
+        method: entry?.method || 'PUT',
+        headers: { 'Content-Type': mime, ...(entry?.headers || data?.headers || {}) },
+        item_id: data?.item_id || data?.itemId || '',
       };
     }
 
-    const { data } = await this._zdFetch('/v1/files/multipart/init', {
-      method: 'POST',
-      body: { path: targetPath, contentType: mime, size: fileSize, partSize: MULTIPART_PART_SIZE_BYTES },
-    });
+    const { data } = await this._withSdk((client) =>
+      client._request('POST', '/v1/files/multipart/init', {
+        body: {
+          path: targetPath,
+          content_type: mime,
+          size_bytes: fileSize,
+        },
+      })
+    );
     return {
       ok: true,
       mode: 'multipart',
       path: targetPath,
-      uploadId: data.uploadId || data.upload_id,
-      partSize: Number(data.partSize || data.part_size) || MULTIPART_PART_SIZE_BYTES,
+      uploadId: data.upload_id || data.uploadId,
+      partSize: Number(data.part_size || data.partSize) || MULTIPART_PART_SIZE_BYTES,
     };
   }
 
@@ -850,15 +926,68 @@ export class ZeroDriveStorageAdapter {
     if (!uploadId || !Number.isInteger(pn) || pn < 1) {
       throw new ZeroDriveStorageError(400, { code: 'invalid_part', message: 'Provide valid uploadId and partNumber >= 1.' });
     }
-    const { data } = await this._zdFetch('/v1/files/multipart/part-url', {
-      method: 'POST',
-      body: { uploadId, path: safePath, partNumber: pn },
+
+    // Try presigned part URL if supported; otherwise route through same-origin authenticated proxy
+    // (keeps workspace OAuth Bearer tokens strictly server-side).
+    try {
+      const { data } = await this._withSdk((client) =>
+        client._request('POST', '/v1/files/multipart/part-url', {
+          body: { upload_id: uploadId, uploadId, path: safePath, part_number: pn, partNumber: pn },
+        })
+      );
+      if (data?.uploadUrl || data?.url) {
+        return {
+          ok: true,
+          partNumber: pn,
+          uploadUrl: data.uploadUrl || data.url,
+          headers: data.headers || { 'Content-Type': 'application/octet-stream' },
+        };
+      }
+    } catch (err) {
+      if (!(err instanceof ZeroDriveStorageError) || ![404, 405, 501].includes(err.status)) {
+        throw err;
+      }
+    }
+
+    const qs = new URLSearchParams({
+      workspace: this.workspaceId,
+      uploadId: String(uploadId),
+      path: safePath,
+      partNumber: String(pn),
     });
     return {
       ok: true,
       partNumber: pn,
-      uploadUrl: data.uploadUrl || data.url,
+      uploadUrl: `/api/zerodrive/upload/part?${qs.toString()}`,
+      headers: { 'Content-Type': 'application/octet-stream' },
+      proxied: true,
     };
+  }
+
+  async uploadPart({ uploadId, path: filePath, partNumber, body }) {
+    await this._requireMember();
+    const conn = await this._requireConnection();
+    const safePath = sanitizeZeroDrivePath(filePath, conn.rootFolder || DEFAULT_ROOT_FOLDER);
+    const pn = Number(partNumber);
+    if (!uploadId || !Number.isInteger(pn) || pn < 1) {
+      throw new ZeroDriveStorageError(400, { code: 'invalid_part', message: 'Provide valid uploadId and partNumber >= 1.' });
+    }
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(body || '');
+    const { data: partRes } = await this._withSdk((client) =>
+      client._request('PUT', '/v1/files/multipart/part', {
+        query: {
+          path: safePath,
+          upload_id: String(uploadId),
+          part_number: pn,
+        },
+        rawBody: buf,
+        headers: { 'Content-Type': 'application/octet-stream' },
+        _returnResponseHeaders: true,
+      })
+    );
+    const rawEtag = partRes?.data?.etag ?? partRes?.headers?.get?.('etag') ?? '';
+    const etag = String(rawEtag).replace(/^"+|"+$/g, '');
+    return { ok: true, partNumber: pn, etag };
   }
 
   async completeUpload({ uploadId = '', path: filePath, parts = [], size = 0 }) {
@@ -867,21 +996,26 @@ export class ZeroDriveStorageAdapter {
     const safePath = sanitizeZeroDrivePath(filePath, conn.rootFolder || DEFAULT_ROOT_FOLDER);
 
     if (uploadId) {
-      const { data } = await this._zdFetch('/v1/files/multipart/complete', {
-        method: 'POST',
-        body: { uploadId, path: safePath, parts },
-      });
+      const normalizedParts = (Array.isArray(parts) ? parts : []).map((p) => ({
+        part_number: Number(p.part_number ?? p.partNumber),
+        etag: String(p.etag || '').replace(/^"+|"+$/g, ''),
+      }));
+      const { data } = await this._withSdk((client) =>
+        client._request('POST', '/v1/files/multipart/complete', {
+          body: { upload_id: uploadId, path: safePath, parts: normalizedParts },
+        })
+      );
       return {
         ok: true,
         ref: normalizeMediaRef({ ...data, size: data.size || size }, safePath),
       };
     }
 
-    // Single-PUT completion: fetch item metadata/revision from ZeroDrive if available
+    // Single-PUT completion: fetch item metadata/revision from ZeroDrive via SDK files.stat
     let statData = {};
     try {
-      const res = await this._zdFetch('/v1/files/stat', { method: 'GET', query: { path: safePath } });
-      statData = res.data || {};
+      const { data } = await this._withSdk((client) => client.files.stat(safePath));
+      statData = data || {};
     } catch {}
     return {
       ok: true,
@@ -894,66 +1028,41 @@ export class ZeroDriveStorageAdapter {
     const conn = await this._requireConnection();
     const safePath = sanitizeZeroDrivePath(filePath, conn.rootFolder || DEFAULT_ROOT_FOLDER);
     if (!uploadId) return { ok: true, aborted: false };
-    await this._zdFetch('/v1/files/multipart/abort', {
-      method: 'POST',
-      body: { uploadId, path: safePath },
-    }).catch(() => {});
+    await this._withSdk((client) =>
+      client._request('POST', '/v1/files/multipart/abort', {
+        body: { upload_id: uploadId, path: safePath },
+      })
+    ).catch(() => {});
     return { ok: true, aborted: true, path: safePath };
   }
 
   async uploadFile(relPath, fileBuffer, { contentType = '', onProgress = null } = {}) {
     await this._requireMember();
+    const conn = await this._requireConnection();
     const buf = Buffer.isBuffer(fileBuffer) ? fileBuffer : Buffer.from(fileBuffer);
-    const folder = path.dirname(relPath) === '.' ? 'drafts' : path.dirname(relPath);
-    const filename = path.basename(relPath);
-    const init = await this.initUpload({ filename, size: buf.length, contentType, folder });
+    const targetPath = sanitizeZeroDrivePath(relPath, conn.rootFolder || DEFAULT_ROOT_FOLDER);
+    const mime = contentType || guessMimeType(targetPath);
 
-    if (init.mode === 'single') {
-      const putRes = await fetch(init.uploadUrl, {
-        method: 'PUT',
-        headers: init.headers || { 'Content-Type': contentType || guessMimeType(filename) },
-        body: buf,
-      });
-      if (!putRes.ok) {
-        const errBody = await putRes.json().catch(() => ({}));
-        throw classifyZeroDriveHttpError(putRes.status, errBody);
-      }
-      if (typeof onProgress === 'function') onProgress({ loaded: buf.length, total: buf.length, pct: 100 });
-      const done = await this.completeUpload({ path: init.path, size: buf.length });
-      return done.ref;
-    }
-
-    const partSize = init.partSize || MULTIPART_PART_SIZE_BYTES;
-    const totalParts = Math.ceil(buf.length / partSize);
-    const uploadedParts = [];
-    let loaded = 0;
-
-    try {
-      for (let i = 0; i < totalParts; i++) {
-        const partNumber = i + 1;
-        const slice = buf.subarray(i * partSize, Math.min(buf.length, (i + 1) * partSize));
-        const { uploadUrl } = await this.getUploadPartUrl({ uploadId: init.uploadId, path: init.path, partNumber });
-        const putRes = await fetch(uploadUrl, { method: 'PUT', body: slice });
-        if (!putRes.ok) {
-          const errBody = await putRes.json().catch(() => ({}));
-          throw classifyZeroDriveHttpError(putRes.status, errBody);
-        }
-        const etag = (putRes.headers.get('etag') || '').replace(/^"+|"+$/g, '');
-        uploadedParts.push({ partNumber, etag });
-        loaded += slice.length;
-        if (typeof onProgress === 'function') {
-          onProgress({ loaded, total: buf.length, pct: Math.round((loaded / Math.max(1, buf.length)) * 100) });
-        }
-      }
-      const done = await this.completeUpload({ uploadId: init.uploadId, path: init.path, parts: uploadedParts, size: buf.length });
-      return done.ref;
-    } catch (err) {
-      await this.abortUpload({ uploadId: init.uploadId, path: init.path }).catch(() => {});
-      throw err;
-    }
+    const { data } = await this._withSdk((client) =>
+      client.upload(targetPath, buf, {
+        contentType: mime,
+        onProgress:
+          typeof onProgress === 'function'
+            ? (info) =>
+                onProgress({
+                  loaded: info.loaded,
+                  total: info.total,
+                  pct: info.percent,
+                  part: info.part,
+                  totalParts: info.totalParts,
+                })
+            : undefined,
+      })
+    );
+    return normalizeMediaRef({ ...(data || {}), size: data?.size || buf.length }, targetPath);
   }
 
-  // ── Streaming, Listing, Changes Sync & Deletion ──
+  // ── Streaming, Listing, Changes Sync & Deletion via @7xsystems/zerodrive-sdk ──
 
   async getStreamUrl(relPath) {
     await this._requireMember();
@@ -961,32 +1070,24 @@ export class ZeroDriveStorageAdapter {
     const safePath = sanitizeZeroDrivePath(relPath, conn.rootFolder || DEFAULT_ROOT_FOLDER);
 
     try {
-      const { data } = await this._zdFetch('/v1/files/download-url', {
-        method: 'GET',
-        query: { path: safePath },
-      });
+      const { data } = await this._withSdk((client) => client.files.downloadUrl(safePath, { ttlSeconds: 900 }));
       return {
         ok: true,
         path: safePath,
-        url: data.url || data.downloadUrl,
-        expiresAt: data.expiresAt || Date.now() + 15 * 60_000,
+        url: data.url || data.download_url || data.downloadUrl,
+        expiresAt: data.expires_at || data.expiresAt || Date.now() + 15 * 60_000,
         supportsRange: true,
       };
     } catch (err) {
       // Fallback to edge read token fast path if download-url is unavailable
       if (err instanceof ZeroDriveStorageError && (err.status === 404 || err.status === 501)) {
-        const { data } = await this._zdFetch('/v1/auth/edge-read-token', {
-          method: 'POST',
-          body: { path: safePath },
-        });
-        const edgeUrl =
-          data.url ||
-          `${ZERODRIVE_API_BASE}/v1/files/content?path=${encodeURIComponent(safePath)}&token=${encodeURIComponent(data.token || '')}`;
+        const { data: token } = await this._withSdk((client) => client.getEdgeReadToken({ ttlSeconds: 180 }));
+        const edgeUrl = `${ZERODRIVE_API_BASE}/v1/files/content?path=${encodeURIComponent(safePath)}&token=${encodeURIComponent(String(token || ''))}`;
         return {
           ok: true,
           path: safePath,
           url: edgeUrl,
-          expiresAt: data.expiresAt || Date.now() + 15 * 60_000,
+          expiresAt: Date.now() + 180_000,
           supportsRange: true,
         };
       }
@@ -998,12 +1099,17 @@ export class ZeroDriveStorageAdapter {
     await this._requireMember();
     const conn = await this._requireConnection();
     const cursor = cursorOverride !== null ? String(cursorOverride) : String(conn.changesCursor || '');
-    const { data } = await this._zdFetch('/v1/changes', {
-      method: 'GET',
-      query: { cursor, prefix: conn.rootFolder || DEFAULT_ROOT_FOLDER },
-    });
-    const nextCursor = String(data.cursor || data.nextCursor || cursor);
-    const changes = Array.isArray(data.changes || data.items) ? data.changes || data.items : [];
+    const { data } = await this._withSdk((client) =>
+      client.changes(cursor || undefined, {
+        limit: 100,
+        prefix: conn.rootFolder || DEFAULT_ROOT_FOLDER,
+      })
+    );
+    const nextCursor = String(data.next_cursor || data.nextCursor || data.cursor || cursor);
+    const entries = Array.isArray(data.entries || data.changes || data.items)
+      ? data.entries || data.changes || data.items
+      : [];
+    const hasMore = Boolean(data.has_more ?? data.hasMore);
     await putZeroDriveConnection(this.workspaceId, {
       ...conn,
       changesCursor: nextCursor,
@@ -1012,8 +1118,11 @@ export class ZeroDriveStorageAdapter {
     return {
       ok: true,
       cursor: nextCursor,
-      hasMore: Boolean(data.hasMore || data.has_more),
-      changes,
+      next_cursor: nextCursor,
+      hasMore,
+      has_more: hasMore,
+      changes: entries,
+      entries,
     };
   }
 
@@ -1057,7 +1166,6 @@ export class ZeroDriveStorageAdapter {
     await this._requireMember();
     const conn = await getZeroDriveConnection(this.workspaceId);
     if (!conn || !conn.encryptedTokens?.accessToken) {
-      // Graceful disconnected/local-mirror response so Drive Picker can show empty/connect prompt cleanly
       const localItems = await this._listLocalMirrorFallback(kind);
       return {
         ok: true,
@@ -1076,23 +1184,17 @@ export class ZeroDriveStorageAdapter {
         const synced = await this.syncChanges(changesCursor);
         changesCursor = synced.cursor || changesCursor;
       } catch (err) {
-        // Re-throw quota/read_only/auth errors; ignore missing /v1/changes endpoint during staged rollout
         if (err instanceof ZeroDriveStorageError && err.status !== 404 && err.status !== 501) {
           throw err;
         }
       }
     }
 
-    const queryPrefix = prefix
-      ? sanitizeZeroDrivePath(prefix, rootFolder)
-      : rootFolder;
-    const { data } = await this._zdFetch('/v1/files/list', {
-      method: 'GET',
-      query: { prefix: queryPrefix, recursive: 'true' },
-    });
+    const queryPrefix = prefix ? sanitizeZeroDrivePath(prefix, rootFolder) : rootFolder;
+    const { data } = await this._withSdk((client) => client.files.list(queryPrefix, { recursive: true }));
 
-    const rawItems = Array.isArray(data.items || data.files || data.entries)
-      ? data.items || data.files || data.entries
+    const rawItems = Array.isArray(data.files || data.items || data.entries)
+      ? data.files || data.items || data.entries
       : [];
     let items = rawItems
       .filter((it) => it && !it.isDir && it.type !== 'folder' && it.type !== 'directory')
@@ -1116,32 +1218,28 @@ export class ZeroDriveStorageAdapter {
     await this._requireMember();
     const conn = await this._requireConnection();
     const safePath = sanitizeZeroDrivePath(relPath, conn.rootFolder || DEFAULT_ROOT_FOLDER);
-    await this._zdFetch('/v1/files', {
-      method: 'DELETE',
-      query: { path: safePath },
-    });
+    await this._withSdk((client) => client.files.delete(safePath));
     return { ok: true, deleted: true, path: safePath };
   }
 
-  async registerWebhook(callbackUrl, events = ['file.created', 'file.updated', 'file.deleted']) {
+  async registerWebhook(callbackUrl, events = ['write', 'move', 'copy', 'delete', 'mkdir']) {
     await this._requireMember();
     const conn = await this._requireConnection();
     const webhookSecret = crypto.randomBytes(24).toString('hex');
-    const { data } = await this._zdFetch('/v1/webhooks', {
-      method: 'POST',
-      body: {
+    const { data } = await this._withSdk((client) =>
+      client.webhooks.create({
         url: callbackUrl,
         events,
         secret: webhookSecret,
-        prefix: conn.rootFolder || DEFAULT_ROOT_FOLDER,
-      },
-    });
+        rootFolder: conn.rootFolder || DEFAULT_ROOT_FOLDER,
+      })
+    );
     await putZeroDriveConnection(this.workspaceId, {
       ...conn,
-      webhookId: String(data.id || data.webhookId || ''),
+      webhookId: String(data.id || data.webhook_id || data.webhookId || ''),
       webhookSecretEnc: encryptSecret(data.secret || webhookSecret),
     });
-    return { ok: true, webhookId: String(data.id || data.webhookId || '') };
+    return { ok: true, webhookId: String(data.id || data.webhook_id || data.webhookId || '') };
   }
 
   // ── Small-Team Workspace SQLite AppDatabase (`POST /v1/apps/outlier-lab/sql`) ──
@@ -1174,21 +1272,7 @@ export class ZeroDriveStorageAdapter {
       if (!boundParams.updated_by_uid) boundParams.updated_by_uid = actorUid;
     }
 
-    const { data } = await this._zdFetch('/v1/apps/outlier-lab/sql', {
-      method: 'POST',
-      body: {
-        sql: cleanSql,
-        params: boundParams,
-        audit: recordAudit
-          ? {
-              workspace_id: this.workspaceId,
-              created_by_uid: actorUid,
-              actor_email: this.caller?.email || '',
-              is_write: isWrite,
-            }
-          : undefined,
-      },
-    });
+    const { data } = await this._withSdk((client) => client.sql('outlier-lab', cleanSql, boundParams));
 
     return {
       ok: true,

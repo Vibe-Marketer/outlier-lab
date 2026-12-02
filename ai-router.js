@@ -3,7 +3,8 @@ import { EventEmitter } from 'node:events';
 import { GoogleGenAI } from '@google/genai';
 import {
   IS_VERCEL,
-  buildMaskedKeysSummary,
+  buildKeyAad,
+  buildScopedMaskedKeysSummary,
   canonicalCloudKeyId,
   claimNextQueuedJob,
   consumePairing,
@@ -11,19 +12,31 @@ import {
   deleteJob,
   encryptSecret,
   failJobsForBridge,
+  getCloudKeyPersistenceStatus,
   getDevice,
   getJob,
-  getPersistenceMode,
   getStorageStatus,
   listDevices,
-  loadAiConfigDoc,
+  loadUserAiConfigDoc,
+  loadWorkspaceAiConfigDoc,
   pruneExpiredRecords,
   putDevice,
   putJob,
   putPairing,
-  resolveStoredKeyInfo,
-  saveAiConfigDoc,
+  resolveScopedKeyInfo,
+  safeScopeId,
+  saveUserAiConfigDoc,
+  saveWorkspaceAiConfigDoc,
 } from './bridge-store.js';
+
+export class AiConfigError extends Error {
+  constructor(status, payload) {
+    super(payload?.message || `AI config error (${status})`);
+    this.name = 'AiConfigError';
+    this.status = status;
+    this.payload = { ok: false, status, ...payload };
+  }
+}
 
 // ───────────────────────── Modality Lanes & Provider Catalog ─────────────────────────
 
@@ -400,33 +413,118 @@ export function normalizeRoutingConfig(raw) {
   return { mode, fallbackOrder, providers, modalityDefaults };
 }
 
-// ───────────────────────── AI Config & BYOK Persistence ─────────────────────────
+// ───────────────────────── Scoped AI Config & BYOK Persistence ─────────────────────────
 
-export async function getAiConfig(fallbackRouting = null) {
-  const doc = await loadAiConfigDoc();
-  const routing = normalizeRoutingConfig(
-    doc.routing && Object.keys(doc.routing).length ? doc.routing : fallbackRouting
-  );
-  const keys = buildMaskedKeysSummary(doc);
+function resolveCallerUid(caller) {
+  if (caller?.userId) return safeScopeId(caller.userId, '');
+  if (!IS_VERCEL) return 'local_owner';
+  return '';
+}
+
+export async function getAiConfig(
+  fallbackRouting = null,
+  { scope = 'user', workspaceId = 'aisimple', caller = null, isWorkspaceOwner = false, isWorkspaceMember = true } = {}
+) {
+  const safeScope = scope === 'workspace' ? 'workspace' : 'user';
+  const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
+  const userId = resolveCallerUid(caller);
+
+  if (safeScope === 'workspace' && !isWorkspaceMember) {
+    throw new AiConfigError(403, {
+      code: 'not_workspace_member',
+      message: `You must be a member of workspace "${wsId}" to view shared workspace AI settings.`,
+    });
+  }
+
+  const [userDoc, workspaceDoc] = await Promise.all([
+    userId ? loadUserAiConfigDoc(userId) : Promise.resolve({}),
+    isWorkspaceMember ? loadWorkspaceAiConfigDoc(wsId) : Promise.resolve({}),
+  ]);
+
+  const routingSource =
+    safeScope === 'workspace'
+      ? workspaceDoc.routing && Object.keys(workspaceDoc.routing).length
+        ? workspaceDoc.routing
+        : fallbackRouting
+      : userDoc.routing && Object.keys(userDoc.routing).length
+        ? userDoc.routing
+        : workspaceDoc.routing && Object.keys(workspaceDoc.routing).length
+          ? workspaceDoc.routing
+          : fallbackRouting;
+
+  const routing = normalizeRoutingConfig(routingSource);
+  const keys = buildScopedMaskedKeysSummary({
+    userDoc,
+    userId,
+    workspaceDoc,
+    workspaceId: wsId,
+    viewScope: safeScope,
+  });
+  const keyStorage = getCloudKeyPersistenceStatus();
+  const scopeId = safeScope === 'workspace' ? wsId : userId || 'anonymous';
+  const canEditScope = safeScope === 'workspace' ? Boolean(isWorkspaceOwner) : Boolean(userId);
+
   return {
     ok: true,
+    scope: safeScope,
+    scopeId,
+    workspaceId: wsId,
+    canEditScope,
     routing,
     keys,
     modalities: MODALITY_LANES,
-    persistence: getPersistenceMode(),
-    _doc: doc,
+    persistence: keyStorage.persistence,
+    durable: keyStorage.durable,
+    keyStorage,
+    _userDoc: userDoc,
+    _workspaceDoc: workspaceDoc,
+    _userId: userId,
+    _workspaceId: wsId,
   };
 }
 
-export async function saveAiConfig(body = {}, existingFallbackRouting = null) {
-  // Vercel's local filesystem is ephemeral and is not shared between instances.
-  // Never report a key as saved when it can disappear on the next request.
-  const changesKeys = (body?.apiKeys && Object.values(body.apiKeys).some((v) => v != null && String(v).trim())) ||
+export async function saveAiConfig(
+  body = {},
+  existingFallbackRouting = null,
+  { caller = null, workspaceId = '', isWorkspaceOwner = false, isWorkspaceMember = true } = {}
+) {
+  const safeScope = body?.scope === 'workspace' ? 'workspace' : 'user';
+  const wsId = safeScopeId(workspaceId || body?.workspaceId || body?.workspace || 'aisimple', 'aisimple');
+  const userId = resolveCallerUid(caller);
+  const keyStorage = getCloudKeyPersistenceStatus();
+
+  // Fail closed on serverless when Firestore server creds OR CONFIG_ENCRYPTION_KEY are missing.
+  const changesKeys =
+    (body?.apiKeys &&
+      Object.values(body.apiKeys).some((v) => v != null && String(v).trim() && !String(v).includes('••••'))) ||
     (Array.isArray(body?.clearKeys) && body.clearKeys.length > 0);
-  if (IS_VERCEL && getPersistenceMode() !== 'firestore' && changesKeys) {
-    throw new Error('Cloud key storage is not configured. Connect durable Firebase server credentials before saving API keys here.');
+  if (IS_VERCEL && !keyStorage.durable && changesKeys) {
+    throw new AiConfigError(503, {
+      code: 'cloud_key_storage_not_configured',
+      keyStorage,
+      message:
+        keyStorage.reason ||
+        'Cloud key storage is not configured. Connect durable Firebase server credentials and CONFIG_ENCRYPTION_KEY before saving API keys here.',
+    });
   }
-  const currentDoc = await loadAiConfigDoc();
+
+  if (safeScope === 'workspace') {
+    if (!isWorkspaceMember || !isWorkspaceOwner) {
+      throw new AiConfigError(403, {
+        code: 'owner_role_required',
+        message: 'Workspace owner role is required to modify shared workspace API keys or routing.',
+      });
+    }
+  } else if (!userId) {
+    throw new AiConfigError(401, {
+      code: 'unauthenticated',
+      message: 'Sign in required to save personal API keys.',
+    });
+  }
+
+  const scopeId = safeScope === 'workspace' ? wsId : userId;
+  const currentDoc =
+    safeScope === 'workspace' ? await loadWorkspaceAiConfigDoc(wsId) : await loadUserAiConfigDoc(userId);
   const baseRouting = normalizeRoutingConfig(
     currentDoc.routing && Object.keys(currentDoc.routing).length ? currentDoc.routing : existingFallbackRouting
   );
@@ -471,21 +569,47 @@ export async function saveAiConfig(body = {}, existingFallbackRouting = null) {
       if (rawVal === null || rawVal === '') continue;
       const clean = String(rawVal).trim();
       if (!clean || clean.includes('••••')) continue;
-      const enc = encryptSecret(clean);
+      // Bind AES-256-GCM ciphertext strictly to (scope, scopeId, providerId) via AAD
+      const aad = buildKeyAad(safeScope, scopeId, keyId);
+      const enc = encryptSecret(clean, aad);
       if (enc) encryptedKeys[keyId] = enc;
     }
   }
 
-  const savedDoc = await saveAiConfigDoc({ routing, encryptedKeys });
-  const keys = buildMaskedKeysSummary(savedDoc);
+  const savedDoc =
+    safeScope === 'workspace'
+      ? await saveWorkspaceAiConfigDoc(wsId, { routing, encryptedKeys })
+      : await saveUserAiConfigDoc(userId, { routing, encryptedKeys });
+
+  const otherDoc =
+    safeScope === 'workspace'
+      ? {}
+      : isWorkspaceMember
+        ? await loadWorkspaceAiConfigDoc(wsId)
+        : {};
+
+  const keys = buildScopedMaskedKeysSummary({
+    userDoc: safeScope === 'user' ? savedDoc : {},
+    userId,
+    workspaceDoc: safeScope === 'workspace' ? savedDoc : otherDoc,
+    workspaceId: wsId,
+    viewScope: safeScope,
+  });
 
   return {
     ok: true,
+    scope: safeScope,
+    scopeId,
+    workspaceId: wsId,
+    canEditScope: true,
     routing,
     keys,
     modalities: MODALITY_LANES,
-    persistence: getPersistenceMode(),
-    _doc: savedDoc,
+    persistence: keyStorage.persistence,
+    durable: keyStorage.durable,
+    keyStorage,
+    _userDoc: safeScope === 'user' ? savedDoc : {},
+    _workspaceDoc: safeScope === 'workspace' ? savedDoc : otherDoc,
   };
 }
 
@@ -531,7 +655,7 @@ export function extractBridgeTokenFromHeaders(headers = {}) {
   return match ? match[1].toLowerCase() : null;
 }
 
-export async function createPairingCode(deviceLabel = '', origin = '') {
+export async function createPairingCode(deviceLabel = '', origin = '', { ownerUid = '', workspaceId = 'aisimple' } = {}) {
   await pruneExpiredRecords(BRIDGE_TTL_MS).catch(() => {});
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const bytes = crypto.randomBytes(8);
@@ -546,6 +670,8 @@ export async function createPairingCode(deviceLabel = '', origin = '') {
   const entry = {
     code,
     deviceLabel: String(deviceLabel || '').trim().slice(0, 60),
+    ownerUid: safeScopeId(ownerUid || (!IS_VERCEL ? 'local_owner' : ''), ''),
+    workspaceId: safeScopeId(workspaceId || 'aisimple', 'aisimple'),
     createdAt: now,
     expiresAt: now + PAIR_TTL_MS,
   };
@@ -583,6 +709,8 @@ export async function registerBridge({ pairCode, deviceName, capabilities }) {
     bridgeId,
     tokenHashHex: hashTokenHex(token),
     deviceName: String(deviceName || pairing.deviceLabel || 'Local Machine').trim().slice(0, 80),
+    ownerUid: pairing.ownerUid || '',
+    workspaceId: pairing.workspaceId || 'aisimple',
     capabilities: safeCaps,
     connectedAt: now,
     lastSeenAt: now,
@@ -744,15 +872,32 @@ export async function completeBridgeJob(bridge, payload) {
   return { ok: true };
 }
 
-export async function listConnectedBridges() {
+function isDeviceAccessibleToCaller(device, accessCtx = null) {
+  if (!device) return false;
+  if (!accessCtx) return true;
+  const uid = resolveCallerUid(accessCtx.caller);
+  const wsId = safeScopeId(accessCtx.workspaceId || 'aisimple', 'aisimple');
+  if (device.ownerUid && uid && device.ownerUid === uid) return true;
+  if (device.workspaceId && device.workspaceId === wsId && accessCtx.isWorkspaceMember) return true;
+  if (!device.ownerUid && !IS_VERCEL) return true;
+  return false;
+}
+
+export async function getBridgeDevice(bridgeId) {
+  return getDevice(bridgeId);
+}
+
+export async function listConnectedBridges(accessCtx = null) {
   await pruneExpiredRecords(BRIDGE_TTL_MS).catch(() => {});
   const devices = await listDevices();
   const now = Date.now();
   return devices
-    .filter((d) => !d.lastSeenAt || now - d.lastSeenAt <= BRIDGE_TTL_MS)
+    .filter((d) => (!d.lastSeenAt || now - d.lastSeenAt <= BRIDGE_TTL_MS) && isDeviceAccessibleToCaller(d, accessCtx))
     .map((b) => ({
       bridgeId: b.bridgeId,
       deviceName: b.deviceName,
+      ownerUid: b.ownerUid || '',
+      workspaceId: b.workspaceId || 'aisimple',
       capabilities: b.capabilities || {},
       connectedAt: new Date(b.connectedAt || now).toISOString(),
       lastSeenAt: new Date(b.lastSeenAt || now).toISOString(),
@@ -767,7 +912,7 @@ export async function disconnectBridge(bridgeId) {
   return removed;
 }
 
-async function findBridgeForProvider(providerId, cachedDevices = null) {
+async function findBridgeForProvider(providerId, cachedDevices = null, accessCtx = null) {
   const canon = canonicalProviderId(providerId);
   const meta = PROVIDER_BY_ID.get(canon);
   if (!meta || meta.tier !== 'bridge') return null;
@@ -775,6 +920,7 @@ async function findBridgeForProvider(providerId, cachedDevices = null) {
   const now = Date.now();
   for (const b of devices) {
     if (b.lastSeenAt && now - b.lastSeenAt > BRIDGE_TTL_MS) continue;
+    if (!isDeviceAccessibleToCaller(b, accessCtx)) continue;
     if (b.capabilities && b.capabilities[meta.capabilityKey]) {
       return b;
     }
@@ -782,9 +928,12 @@ async function findBridgeForProvider(providerId, cachedDevices = null) {
   return null;
 }
 
-export async function dispatchToBridge(providerId, { prompt = '', system = '', model = '', jobType = 'text', payload = null }) {
+export async function dispatchToBridge(
+  providerId,
+  { prompt = '', system = '', model = '', jobType = 'text', payload = null, accessCtx = null }
+) {
   const canon = canonicalProviderId(providerId);
-  const bridge = await findBridgeForProvider(canon);
+  const bridge = await findBridgeForProvider(canon, null, accessCtx);
   if (!bridge) {
     throw new Error(`No connected Local Bridge reporting "${canon || providerId}" online.`);
   }
@@ -983,14 +1132,18 @@ async function testFalConnectivity({ apiKey, model }) {
 
 // ───────────────────────── Status & Modality-Aware Routing Engine ─────────────────────────
 
-export async function buildAiStatus(fallbackRouting = null) {
+export async function buildAiStatus(
+  fallbackRouting = null,
+  { caller = null, workspaceId = 'aisimple', isWorkspaceMember = true, isWorkspaceOwner = false } = {}
+) {
+  const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
+  const accessCtx = { caller, workspaceId: wsId, isWorkspaceMember, isWorkspaceOwner };
   const [cfgState, connectedBridges, storage] = await Promise.all([
-    getAiConfig(fallbackRouting),
-    listConnectedBridges(),
-    getStorageStatus(),
+    getAiConfig(fallbackRouting, { scope: 'user', workspaceId: wsId, caller, isWorkspaceMember, isWorkspaceOwner }),
+    listConnectedBridges(accessCtx),
+    getStorageStatus(wsId),
   ]);
   const routing = cfgState.routing;
-  const configDoc = cfgState._doc;
 
   const hasBridgeCap = (capKey) => connectedBridges.some((b) => Boolean(b.capabilities?.[capKey]));
 
@@ -1010,11 +1163,19 @@ export async function buildAiStatus(fallbackRouting = null) {
         priority: routing.fallbackOrder.indexOf(meta.id) + 1,
       };
     }
-    const keyInfo = resolveStoredKeyInfo(configDoc, meta.id);
+    const keyInfo = resolveScopedKeyInfo({
+      userDoc: cfgState._userDoc,
+      userId: cfgState._userId,
+      workspaceDoc: cfgState._workspaceDoc,
+      workspaceId: wsId,
+      viewScope: 'user',
+      canonicalId: meta.id,
+    });
     return {
       ...meta,
       configured: keyInfo.configured,
       keySource: keyInfo.source,
+      keyScope: keyInfo.scope,
       maskedKey: keyInfo.masked,
       enabled: pref.enabled,
       model: pref.model,
@@ -1054,6 +1215,8 @@ export async function buildAiStatus(fallbackRouting = null) {
     default: activeDefault,
     activeByModality,
     // Rich Modality-Aware AI Engine & Bridge status
+    workspaceId: wsId,
+    scope: 'user',
     routing,
     modalities: MODALITY_LANES,
     bridgeCount: connectedBridges.length,
@@ -1061,6 +1224,8 @@ export async function buildAiStatus(fallbackRouting = null) {
     providers: providersStatus,
     storage,
     persistence: cfgState.persistence,
+    durable: cfgState.durable,
+    keyStorage: cfgState.keyStorage,
   };
 }
 
@@ -1135,11 +1300,20 @@ export async function runTextCompletion({
   modality = 'text',
   routingConfig = null,
   jsonMode = false,
+  caller = null,
+  workspaceId = 'aisimple',
+  isWorkspaceMember = true,
 }) {
   const safeModality = modality === 'vision' ? 'vision' : 'text';
-  const cfgState = await getAiConfig(routingConfig);
+  const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
+  const accessCtx = { caller, workspaceId: wsId, isWorkspaceMember };
+  const cfgState = await getAiConfig(routingConfig, {
+    scope: 'user',
+    workspaceId: wsId,
+    caller,
+    isWorkspaceMember,
+  });
   const routing = cfgState.routing;
-  const configDoc = cfgState._doc;
   const explicitTarget = canonicalProviderId(provider);
 
   if (explicitTarget && !providerSupportsModality(explicitTarget, safeModality)) {
@@ -1155,6 +1329,16 @@ export async function runTextCompletion({
   const devices = await listDevices();
   const attempts = [];
 
+  const keyFor = (id) =>
+    resolveScopedKeyInfo({
+      userDoc: cfgState._userDoc,
+      userId: cfgState._userId,
+      workspaceDoc: cfgState._workspaceDoc,
+      workspaceId: wsId,
+      viewScope: 'user',
+      canonicalId: id,
+    });
+
   for (const id of candidates) {
     const meta = PROVIDER_BY_ID.get(id);
     if (!meta || !providerSupportsModality(id, safeModality)) continue;
@@ -1162,13 +1346,13 @@ export async function runTextCompletion({
     const chosenModel = resolveModelForRun(routing, id, safeModality);
 
     if (isBridge) {
-      const bridge = await findBridgeForProvider(id, devices);
+      const bridge = await findBridgeForProvider(id, devices, accessCtx);
       if (!bridge) {
         attempts.push({ provider: id, status: 'skipped', reason: 'Local bridge offline' });
         continue;
       }
     } else {
-      const keyInfo = resolveStoredKeyInfo(configDoc, id);
+      const keyInfo = keyFor(id);
       if (!keyInfo.configured) {
         attempts.push({
           provider: id,
@@ -1183,9 +1367,9 @@ export async function runTextCompletion({
     try {
       let result;
       if (isBridge) {
-        result = await dispatchToBridge(id, { prompt, system, model: chosenModel });
+        result = await dispatchToBridge(id, { prompt, system, model: chosenModel, accessCtx });
       } else {
-        const { key: apiKey } = resolveStoredKeyInfo(configDoc, id);
+        const { key: apiKey } = keyFor(id);
         if (id === 'gemini') {
           result = await callGemini({ prompt, system, model: chosenModel, jsonMode, apiKey });
         } else if (id === 'anthropic') {
@@ -1235,16 +1419,35 @@ export async function runTextCompletion({
   throw err;
 }
 
-export async function testAiProvider({ provider = 'auto', modality = '', routingConfig = null } = {}) {
-  const cfgState = await getAiConfig(routingConfig);
+export async function testAiProvider({
+  provider = 'auto',
+  modality = '',
+  routingConfig = null,
+  caller = null,
+  workspaceId = 'aisimple',
+  isWorkspaceMember = true,
+} = {}) {
+  const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
+  const cfgState = await getAiConfig(routingConfig, {
+    scope: 'user',
+    workspaceId: wsId,
+    caller,
+    isWorkspaceMember,
+  });
   const routing = cfgState.routing;
-  const configDoc = cfgState._doc;
   const target = canonicalProviderId(provider);
 
   // Visual/video media provider test (Fal.ai): validate API key & model reachability without sending chat completions
   if (target === 'fal') {
     const t0 = Date.now();
-    const keyInfo = resolveStoredKeyInfo(configDoc, 'fal');
+    const keyInfo = resolveScopedKeyInfo({
+      userDoc: cfgState._userDoc,
+      userId: cfgState._userId,
+      workspaceDoc: cfgState._workspaceDoc,
+      workspaceId: wsId,
+      viewScope: 'user',
+      canonicalId: 'fal',
+    });
     const targetModality = modality && providerSupportsModality('fal', modality) ? modality : 'image';
     const chosenModel = resolveModelForRun(routing, 'fal', targetModality);
     if (!keyInfo.configured) {
@@ -1277,6 +1480,9 @@ export async function testAiProvider({ provider = 'auto', modality = '', routing
     provider,
     modality: safeModality,
     routingConfig: routing,
+    caller,
+    workspaceId: wsId,
+    isWorkspaceMember,
     system: 'You are a concise system verification assistant. Reply in one short sentence.',
     prompt: 'Confirm Outlier Lab AI routing is online in under 10 words.',
   });

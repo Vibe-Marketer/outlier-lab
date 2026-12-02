@@ -10,7 +10,7 @@
  */
 
 import crypto from 'node:crypto';
-import { getEnvValue, loadAiConfigDoc, resolveStoredKeyInfo } from './bridge-store.js';
+import { getEnvValue, loadAiConfigDoc, resolveStoredKeyInfo, videoProviderInfo, videoProviderEnvironmentKey } from './bridge-store.js';
 
 const TOKSCRIPT_ENDPOINT = 'https://api.tokscript.com/mcp';
 
@@ -176,7 +176,7 @@ async function tokscriptRpc(headers, seq, method, params = null, notify = false)
   return answer.result;
 }
 
-async function fetchTokScriptSingle(cleanUrl, plat) {
+async function fetchTokScriptSingle(cleanUrl, plat, useTeamCredentials) {
   const toolMap = {
     instagram: 'get_instagram_transcript',
     tiktok: 'get_tiktok_transcript',
@@ -184,7 +184,9 @@ async function fetchTokScriptSingle(cleanUrl, plat) {
   };
   const toolName = toolMap[plat];
   if (!toolName) return { data: null, err: '' };
-  const key = getEnvValue('TOKSCRIPT_API_KEY');
+  let key;
+  try { key = useTeamCredentials ? (await videoProviderInfo('tokscript')).key : videoProviderEnvironmentKey('tokscript'); }
+  catch { return { data: null, err: 'TokScript credential unavailable' }; }
   if (!key) return { data: null, err: 'TokScript key not configured' };
 
   try {
@@ -206,8 +208,7 @@ async function fetchTokScriptSingle(cleanUrl, plat) {
       arguments: { video_url: cleanUrl, format: 'text' },
     });
     if (res?.isError) {
-      const msg = (res.content || []).map((c) => c.text || '').join(' ').trim();
-      return { data: null, err: `TokScript: ${msg.slice(0, 140)}` };
+      return { data: null, err: 'TokScript provider returned an error' };
     }
     let parsed = res?.structuredContent || null;
     if (!parsed && Array.isArray(res?.content)) {
@@ -252,14 +253,16 @@ async function fetchTokScriptSingle(cleanUrl, plat) {
       err: '',
     };
   } catch (err) {
-    return { data: null, err: `TokScript: ${String(err?.message || err).slice(0, 140)}` };
+    return { data: null, err: 'TokScript request failed' };
   }
 }
 
 // ───────────────────────── Apify Instagram Scraper ─────────────────────────
 
-async function fetchApifyInstagramSingle(cleanUrl) {
-  const token = getEnvValue('APIFY_TOKEN');
+async function fetchApifyInstagramSingle(cleanUrl, useTeamCredentials) {
+  let token;
+  try { token = useTeamCredentials ? (await videoProviderInfo('apify')).key : videoProviderEnvironmentKey('apify'); }
+  catch { return { data: null, err: 'Apify credential unavailable' }; }
   if (!token) return { data: null, err: 'Apify token not configured' };
   try {
     const res = await fetch(
@@ -284,7 +287,7 @@ async function fetchApifyInstagramSingle(cleanUrl) {
       return { data: null, err: 'Apify returned no post items' };
     }
     const item = items[0];
-    if (item.error) return { data: null, err: `Apify: ${String(item.error).slice(0, 120)}` };
+    if (item.error) return { data: null, err: 'Apify provider returned an error' };
     const caption = String(item.caption || '').trim();
     const firstLine = caption ? caption.split(/\r?\n/)[0].trim().slice(0, 140) : '';
     const creator = String(item.ownerUsername || '').replace(/^@+/, '').trim();
@@ -306,7 +309,7 @@ async function fetchApifyInstagramSingle(cleanUrl) {
       err: '',
     };
   } catch (err) {
-    return { data: null, err: `Apify: ${String(err?.message || err).slice(0, 140)}` };
+    return { data: null, err: 'Apify request failed' };
   }
 }
 
@@ -449,7 +452,7 @@ function mergeFields(dst, src) {
   }
 }
 
-export async function fetchSingleVideo(rawUrl, { platform = '', enrichStats = true } = {}) {
+export async function fetchSingleVideo(rawUrl, { platform = '', enrichStats = true, useTeamCredentials = false } = {}) {
   const plat = platform || detectPlatformFromUrl(rawUrl) || 'instagram';
   const cleanUrl = cleanVideoUrl(rawUrl, plat) || String(rawUrl || '').trim();
   const shortCode = extractVideoShortcode(cleanUrl, plat);
@@ -475,7 +478,7 @@ export async function fetchSingleVideo(rawUrl, { platform = '', enrichStats = tr
   };
 
   if (plat === 'instagram') {
-    const ts = await fetchTokScriptSingle(cleanUrl, plat);
+    const ts = await fetchTokScriptSingle(cleanUrl, plat, useTeamCredentials);
     if (ts.data) mergeFields(result, ts.data);
     else if (ts.err) diagnostics.push(ts.err);
 
@@ -485,7 +488,7 @@ export async function fetchSingleVideo(rawUrl, { platform = '', enrichStats = tr
       !result.transcript ||
       (enrichStats && result.plays <= 0);
     if (needApify) {
-      const ap = await fetchApifyInstagramSingle(cleanUrl);
+      const ap = await fetchApifyInstagramSingle(cleanUrl, useTeamCredentials);
       if (ap.data) {
         if (ap.data.shortCode) result.shortCode = ap.data.shortCode;
         mergeFields(result, ap.data);
@@ -495,7 +498,7 @@ export async function fetchSingleVideo(rawUrl, { platform = '', enrichStats = tr
     }
   } else {
     if (plat === 'youtube' || plat === 'tiktok') {
-      const ts = await fetchTokScriptSingle(cleanUrl, plat);
+      const ts = await fetchTokScriptSingle(cleanUrl, plat, useTeamCredentials);
       if (ts.data) mergeFields(result, ts.data);
       else if (ts.err) diagnostics.push(ts.err);
     }

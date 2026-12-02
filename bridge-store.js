@@ -16,6 +16,8 @@ const CACHE_DIR = IS_VERCEL
   : path.join(__dirname, '.cache');
 const BRIDGE_STATE_FILE = path.join(CACHE_DIR, 'bridge-state.json');
 const AI_CONFIG_FILE = path.join(CACHE_DIR, 'ai-config.json');
+const USER_AI_CONFIGS_FILE = path.join(CACHE_DIR, 'user-ai-configs.json');
+const WORKSPACE_AI_CONFIGS_FILE = path.join(CACHE_DIR, 'workspace-ai-configs.json');
 const APP_DOCS_FILE = path.join(CACHE_DIR, 'app-docs.json');
 const ZERODRIVE_CONNS_FILE = path.join(CACHE_DIR, 'zerodrive-connections.json');
 const ZERODRIVE_STATES_FILE = path.join(CACHE_DIR, 'zerodrive-oauth-states.json');
@@ -97,6 +99,44 @@ export function maskSecret(raw) {
   return `${prefix}••••••${tail}`;
 }
 
+export function isEncryptionKeyConfigured() {
+  return Boolean(getEnvValue('CONFIG_ENCRYPTION_KEY'));
+}
+
+export function getCloudKeyPersistenceStatus() {
+  const firestoreConfigured = isFirestoreConfigured();
+  const encryptionKeyConfigured = isEncryptionKeyConfigured();
+  if (!IS_VERCEL) {
+    return {
+      durable: true,
+      persistence: firestoreConfigured ? 'firestore' : 'local_file',
+      isServerless: false,
+      firestoreConfigured,
+      encryptionKeyConfigured,
+      missingEnv: [],
+      reason: '',
+    };
+  }
+  const missingEnv = [];
+  if (!firestoreConfigured) missingEnv.push('FIREBASE_SERVICE_ACCOUNT_JSON');
+  if (!encryptionKeyConfigured) missingEnv.push('CONFIG_ENCRYPTION_KEY');
+  const durable = firestoreConfigured && encryptionKeyConfigured;
+  const persistence = firestoreConfigured ? 'firestore' : 'ephemeral';
+  let reason = '';
+  if (!durable) {
+    reason = `Cloud key storage is not configured. Set ${missingEnv.join(' and ')} on Vercel to enable durable encrypted API key storage.`;
+  }
+  return {
+    durable,
+    persistence,
+    isServerless: true,
+    firestoreConfigured,
+    encryptionKeyConfigured,
+    missingEnv,
+    reason,
+  };
+}
+
 function deriveEncryptionKey() {
   const seed =
     getEnvValue('CONFIG_ENCRYPTION_KEY') ||
@@ -105,12 +145,16 @@ function deriveEncryptionKey() {
   return crypto.createHash('sha256').update(`outlier-lab:byok:v1:${seed}`).digest();
 }
 
-export function encryptSecret(plaintext) {
+export function encryptSecret(plaintext, aad = '') {
   const clean = String(plaintext || '').trim();
   if (!clean) return null;
   const key = deriveEncryptionKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const aadStr = String(aad || '').trim();
+  if (aadStr) {
+    cipher.setAAD(Buffer.from(aadStr, 'utf8'));
+  }
   const ct = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return {
@@ -118,12 +162,13 @@ export function encryptSecret(plaintext) {
     iv: iv.toString('base64'),
     tag: tag.toString('base64'),
     ct: ct.toString('base64'),
+    aadBound: Boolean(aadStr),
     masked: maskSecret(clean),
     updatedAt: new Date().toISOString(),
   };
 }
 
-export function decryptSecret(entry) {
+export function decryptSecret(entry, expectedAad = '') {
   if (!entry || typeof entry !== 'object' || !entry.iv || !entry.tag || !entry.ct) return '';
   try {
     const key = deriveEncryptionKey();
@@ -131,6 +176,11 @@ export function decryptSecret(entry) {
     const tag = Buffer.from(entry.tag, 'base64');
     const ct = Buffer.from(entry.ct, 'base64');
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    if (entry.aadBound) {
+      const aadStr = String(expectedAad || '').trim();
+      if (!aadStr) return '';
+      decipher.setAAD(Buffer.from(aadStr, 'utf8'));
+    }
     decipher.setAuthTag(tag);
     const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
     return pt.toString('utf8').trim();
@@ -312,7 +362,7 @@ function docToObject(doc) {
   return out;
 }
 
-async function fsGetDoc(collection, docId) {
+async function fsGetDoc(collection, docId, { requireFields = false } = {}) {
   const token = await getFirestoreAccessToken();
   const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
   const res = await fetch(url, {
@@ -324,6 +374,7 @@ async function fsGetDoc(collection, docId) {
     throw new Error(`Firestore GET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`);
   }
   const doc = await res.json();
+  if (requireFields && (!doc || !doc.fields || typeof doc.fields !== 'object' || Array.isArray(doc.fields))) throw new Error('Invalid Firestore document.');
   return docToObject(doc);
 }
 
@@ -631,7 +682,84 @@ export async function pruneExpiredRecords(bridgeTtlMs = 60_000) {
   });
 }
 
-// ───────────────────────── AI Routing & BYOK Key Store ─────────────────────────
+// ───────────────────────── Scoped Per-User & Per-Workspace AI Config Store ─────────────────────────
+
+export function safeScopeId(raw, fallback = 'default') {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 96);
+  return cleaned || fallback;
+}
+
+export function buildKeyAad(scope, scopeId, providerId) {
+  return `${scope}:${safeScopeId(scopeId)}:${String(providerId || '').trim().toLowerCase()}`;
+}
+
+export async function loadUserAiConfigDoc(userId) {
+  const safeUid = safeScopeId(userId, '');
+  if (!safeUid) return {};
+  if (isFirestoreConfigured()) {
+    const doc = await fsGetDoc('_user_ai_configs', safeUid).catch(() => null);
+    if (doc && typeof doc === 'object') return doc;
+  }
+  const all = await readJsonFile(USER_AI_CONFIGS_FILE, {});
+  const hit = all[safeUid];
+  return hit && typeof hit === 'object' ? hit : {};
+}
+
+export async function saveUserAiConfigDoc(userId, doc) {
+  const safeUid = safeScopeId(userId, '');
+  if (!safeUid) throw new Error('Authenticated userId is required for user-scoped AI config.');
+  const payload = {
+    userId: safeUid,
+    routing: doc.routing || {},
+    encryptedKeys: doc.encryptedKeys || {},
+    updatedAt: new Date().toISOString(),
+  };
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_user_ai_configs', safeUid, payload);
+    return payload;
+  }
+  await serializeFileOp(async () => {
+    const all = await readJsonFile(USER_AI_CONFIGS_FILE, {});
+    all[safeUid] = payload;
+    await writeJsonFileAtomic(USER_AI_CONFIGS_FILE, all);
+  });
+  return payload;
+}
+
+export async function loadWorkspaceAiConfigDoc(workspaceId) {
+  const safeWs = safeScopeId(workspaceId, 'aisimple');
+  if (isFirestoreConfigured()) {
+    const doc = await fsGetDoc('_workspace_ai_configs', safeWs).catch(() => null);
+    if (doc && typeof doc === 'object') return doc;
+  }
+  const all = await readJsonFile(WORKSPACE_AI_CONFIGS_FILE, {});
+  const hit = all[safeWs];
+  return hit && typeof hit === 'object' ? hit : {};
+}
+
+export async function saveWorkspaceAiConfigDoc(workspaceId, doc) {
+  const safeWs = safeScopeId(workspaceId, 'aisimple');
+  const payload = {
+    workspaceId: safeWs,
+    routing: doc.routing || {},
+    encryptedKeys: doc.encryptedKeys || {},
+    updatedAt: new Date().toISOString(),
+  };
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_workspace_ai_configs', safeWs, payload);
+    return payload;
+  }
+  await serializeFileOp(async () => {
+    const all = await readJsonFile(WORKSPACE_AI_CONFIGS_FILE, {});
+    all[safeWs] = payload;
+    await writeJsonFileAtomic(WORKSPACE_AI_CONFIGS_FILE, all);
+  });
+  return payload;
+}
 
 export async function loadAiConfigDoc() {
   if (isFirestoreConfigured()) {
@@ -658,19 +786,20 @@ export async function saveAiConfigDoc(doc) {
   return payload;
 }
 
-export function resolveStoredKeyInfo(configDoc, canonicalId) {
+export function resolveStoredKeyInfo(configDoc, canonicalId, expectedAad = '') {
   const spec = CLOUD_KEY_SPECS[canonicalId];
-  if (!spec) return { key: '', masked: '', configured: false, source: 'none' };
+  if (!spec) return { key: '', masked: '', configured: false, source: 'none', scope: 'none' };
 
   const encEntry = configDoc?.encryptedKeys?.[canonicalId];
   if (encEntry && typeof encEntry === 'object') {
-    const decrypted = decryptSecret(encEntry);
+    const decrypted = decryptSecret(encEntry, expectedAad);
     if (decrypted) {
       return {
         key: decrypted,
         masked: encEntry.masked || maskSecret(decrypted),
         configured: true,
         source: 'saved',
+        scope: 'user',
       };
     }
   }
@@ -682,10 +811,161 @@ export function resolveStoredKeyInfo(configDoc, canonicalId) {
       masked: maskSecret(envVal),
       configured: true,
       source: 'env',
+      scope: 'env',
     };
   }
 
-  return { key: '', masked: '', configured: false, source: 'none' };
+  return { key: '', masked: '', configured: false, source: 'none', scope: 'none' };
+}
+
+/**
+ * Strict precedence key resolution:
+ *  - In 'user' scope: 1) caller's personal saved key (user_saved) -> 2) workspace shared key (workspace_saved) -> 3) server env -> none
+ *  - In 'workspace' scope: 1) workspace shared key (workspace_saved) -> 2) server env -> none
+ */
+export function resolveScopedKeyInfo({
+  userDoc = null,
+  userId = '',
+  workspaceDoc = null,
+  workspaceId = 'aisimple',
+  viewScope = 'user',
+  canonicalId,
+}) {
+  const spec = CLOUD_KEY_SPECS[canonicalId];
+  if (!spec) {
+    return {
+      key: '',
+      masked: '',
+      configured: false,
+      source: 'none',
+      scope: 'none',
+      ownConfigured: false,
+      ownMasked: '',
+    };
+  }
+
+  const safeUid = safeScopeId(userId, '');
+  const safeWs = safeScopeId(workspaceId, 'aisimple');
+
+  let userKey = '';
+  let userMasked = '';
+  if (safeUid && userDoc?.encryptedKeys?.[canonicalId]) {
+    const entry = userDoc.encryptedKeys[canonicalId];
+    const aad = buildKeyAad('user', safeUid, canonicalId);
+    const dec = decryptSecret(entry, aad);
+    if (dec) {
+      userKey = dec;
+      userMasked = entry.masked || maskSecret(dec);
+    }
+  }
+
+  let wsKey = '';
+  let wsMasked = '';
+  if (safeWs && workspaceDoc?.encryptedKeys?.[canonicalId]) {
+    const entry = workspaceDoc.encryptedKeys[canonicalId];
+    const aad = buildKeyAad('workspace', safeWs, canonicalId);
+    const dec = decryptSecret(entry, aad);
+    if (dec) {
+      wsKey = dec;
+      wsMasked = entry.masked || maskSecret(dec);
+    }
+  }
+
+  if (viewScope === 'workspace') {
+    if (wsKey) {
+      return {
+        key: wsKey,
+        masked: wsMasked,
+        configured: true,
+        source: 'workspace_saved',
+        scope: 'workspace',
+        ownConfigured: true,
+        ownMasked: wsMasked,
+      };
+    }
+    const envVal = getEnvValue(spec.envVar);
+    if (envVal) {
+      return {
+        key: envVal,
+        masked: maskSecret(envVal),
+        configured: true,
+        source: 'env',
+        scope: 'env',
+        ownConfigured: false,
+        ownMasked: '',
+      };
+    }
+    return {
+      key: '',
+      masked: '',
+      configured: false,
+      source: 'none',
+      scope: 'none',
+      ownConfigured: false,
+      ownMasked: '',
+    };
+  }
+
+  // Default ('user' scope & runtime AI execution): user_saved -> workspace_saved -> env
+  if (userKey) {
+    return {
+      key: userKey,
+      masked: userMasked,
+      configured: true,
+      source: 'user_saved',
+      scope: 'user',
+      ownConfigured: true,
+      ownMasked: userMasked,
+    };
+  }
+  if (wsKey) {
+    return {
+      key: wsKey,
+      masked: wsMasked,
+      configured: true,
+      source: 'workspace_saved',
+      scope: 'workspace',
+      ownConfigured: false,
+      ownMasked: '',
+    };
+  }
+  const envVal = getEnvValue(spec.envVar);
+  if (envVal) {
+    return {
+      key: envVal,
+      masked: maskSecret(envVal),
+      configured: true,
+      source: 'env',
+      scope: 'env',
+      ownConfigured: false,
+      ownMasked: '',
+    };
+  }
+  return {
+    key: '',
+    masked: '',
+    configured: false,
+    source: 'none',
+    scope: 'none',
+    ownConfigured: false,
+    ownMasked: '',
+  };
+}
+
+export function buildScopedMaskedKeysSummary(ctx) {
+  const keys = {};
+  for (const id of Object.keys(CLOUD_KEY_SPECS)) {
+    const info = resolveScopedKeyInfo({ ...ctx, canonicalId: id });
+    keys[id] = {
+      configured: info.configured,
+      masked: info.masked,
+      source: info.source,
+      scope: info.scope,
+      ownConfigured: info.ownConfigured,
+      ownMasked: info.ownMasked,
+    };
+  }
+  return keys;
 }
 
 export function buildMaskedKeysSummary(configDoc) {
@@ -696,6 +976,7 @@ export function buildMaskedKeysSummary(configDoc) {
       configured: info.configured,
       masked: info.masked,
       source: info.source,
+      scope: info.scope,
     };
   }
   return keys;
@@ -1011,4 +1292,105 @@ export function createR2PresignedPut({ workspaceId = 'aisimple', filename = 'dra
     expiresAt: Date.now() + ttl * 1000,
     maxBytes: MAX_CHUNKED_UPLOAD_BYTES,
   };
+}
+
+// Video providers are shared only by the fixed single-team "aisimple" scope.
+// Keep each provider in its own document so concurrent changes do not overwrite
+// one another or the separately managed AI configuration.
+const VIDEO_KEY_SPECS = Object.freeze({ tokscript: 'TOKSCRIPT_API_KEY', apify: 'APIFY_TOKEN' });
+const VIDEO_KEY_DIR = path.join(CACHE_DIR, 'video-provider-keys');
+export function videoCredentialsMode() {
+  const raw = getEnvValue('VIDEO_CREDENTIALS_MODE');
+  if (!raw || raw === 'managed') return 'managed';
+  if (raw === 'env-only') return 'env-only';
+  return 'invalid';
+}
+export function videoKeyStorageStatus() {
+  const mode = videoCredentialsMode();
+  const firestoreConfigured = isFirestoreConfigured();
+  const encryptionKeyConfigured = validVideoSeed(getEnvValue('VIDEO_CREDENTIALS_ENCRYPTION_KEY'));
+  const durable = mode === 'managed' && encryptionKeyConfigured && (!IS_VERCEL || firestoreConfigured);
+  const reason = durable ? '' : mode === 'env-only'
+    ? 'Environment-only mode is enabled; managed video credentials cannot be saved or cleared.'
+    : mode === 'invalid'
+      ? 'VIDEO_CREDENTIALS_MODE must be managed or env-only.'
+      : 'Set VIDEO_CREDENTIALS_ENCRYPTION_KEY to 32 random bytes encoded as unpadded base64url and, on Vercel, configure Firestore server credentials to manage video provider keys.';
+  return { mode, durable, persistence: firestoreConfigured ? 'firestore' : (IS_VERCEL ? 'unavailable' : 'local_file'), isServerless: IS_VERCEL, firestoreConfigured, encryptionKeyConfigured, reason };
+}
+function validVideoSeed(seed) {
+  return /^[A-Za-z0-9_-]{43}$/.test(seed) && Buffer.from(seed, 'base64url').length === 32 && Buffer.from(seed, 'base64url').toString('base64url') === seed;
+}
+function videoCryptKey() {
+  const seed = getEnvValue('VIDEO_CREDENTIALS_ENCRYPTION_KEY');
+  if (!validVideoSeed(seed)) throw new Error('Video encryption key is not configured.');
+  return crypto.createHash('sha256').update('outlier-lab:video-credentials:v1:' + seed).digest();
+}
+function encryptVideoKey(value, provider) {
+  const iv = crypto.randomBytes(12), cipher = crypto.createCipheriv('aes-256-gcm', videoCryptKey(), iv);
+  cipher.setAAD(Buffer.from('workspace:aisimple:' + provider));
+  const ct = Buffer.concat([cipher.update(value.trim(), 'utf8'), cipher.final()]);
+  return { alg: 'aes-256-gcm', version: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), ct: ct.toString('base64') };
+}
+function decryptVideoKey(entry, provider) {
+  if (entry?.alg !== 'aes-256-gcm' || entry?.version !== 1) throw new Error('Invalid video credential.');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', videoCryptKey(), Buffer.from(entry.iv, 'base64'));
+  decipher.setAAD(Buffer.from('workspace:aisimple:' + provider));
+  decipher.setAuthTag(Buffer.from(entry.tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(entry.ct, 'base64')), decipher.final()]).toString('utf8');
+}
+function videoProvider(provider) {
+  if (!Object.hasOwn(VIDEO_KEY_SPECS, provider)) throw new Error('Invalid video provider.');
+  return provider;
+}
+async function readVideoKey(provider) {
+  videoProvider(provider);
+  if (isFirestoreConfigured()) return await fsGetDoc('_video_provider_keys', `aisimple_${provider}`, { requireFields: true });
+  if (IS_VERCEL) throw new Error('Video credential store cannot be checked.');
+  try {
+    const entry = JSON.parse(await fs.readFile(path.join(VIDEO_KEY_DIR, `${provider}.json`), 'utf8'));
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Invalid video credential record.');
+    return entry;
+  }
+  catch (err) { if (err.code === 'ENOENT') return null; throw err; }
+}
+// Shared server environment credentials retain the app's pre-existing global
+// behavior for non-team workflows; managed saved credentials are never read.
+export function videoProviderEnvironmentKey(provider) {
+  videoProvider(provider);
+  if (videoCredentialsMode() === 'invalid') throw new Error('Invalid video credential mode.');
+  return getEnvValue(VIDEO_KEY_SPECS[provider]);
+}
+export async function videoProviderInfo(provider) {
+  videoProvider(provider);
+  const mode = videoCredentialsMode();
+  if (mode === 'invalid') throw new Error('Invalid video credential mode.');
+  if (mode === 'env-only') {
+    const key = videoProviderEnvironmentKey(provider);
+    return { key, masked: key ? '••••••••' : '', source: key ? 'env' : 'none', configured: Boolean(key) };
+  }
+  // Check durable storage even when the encryption key is missing or malformed.
+  // Otherwise an existing credential could silently switch to a paid env account.
+  const entry = await readVideoKey(provider);
+  if (entry !== null && (!entry || typeof entry !== 'object' || !Object.hasOwn(entry, 'encrypted') || (entry.encrypted !== null && (typeof entry.encrypted !== 'object' || Array.isArray(entry.encrypted))))) throw new Error('Invalid video credential record.');
+  if (entry?.encrypted !== null && entry?.encrypted !== undefined) {
+    let key;
+    try { key = decryptVideoKey(entry.encrypted, provider); } catch { throw new Error('Video credential cannot be decrypted.'); }
+    if (!key) throw new Error('Video credential cannot be decrypted.');
+    return { key, masked: '••••••••', source: 'saved', configured: true };
+  }
+  const key = getEnvValue(VIDEO_KEY_SPECS[provider]);
+  return { key, masked: key ? '••••••••' : '', source: key ? 'env' : 'none', configured: Boolean(key) };
+}
+export async function updateVideoProvider(provider, action, value = '') {
+  videoProvider(provider);
+  if (!videoKeyStorageStatus().durable) throw new Error('Video credential storage is not configured.');
+  if (action !== 'save' && action !== 'clear') throw new Error('Invalid action.');
+  if (action === 'save' && (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\r\n]/.test(value))) throw new Error('Invalid credential.');
+  const encrypted = action === 'save' ? encryptVideoKey(value, provider) : null;
+  // A tombstone is an intentional clear; the environment fallback remains active.
+  const doc = { encrypted, updatedAt: new Date().toISOString() };
+  if (isFirestoreConfigured()) await fsSetDoc('_video_provider_keys', `aisimple_${provider}`, doc);
+  else await serializeFileOp(() => writeJsonFileAtomic(path.join(VIDEO_KEY_DIR, `${provider}.json`), doc));
+  const { key: _key, ...info } = await videoProviderInfo(provider);
+  return info;
 }

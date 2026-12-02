@@ -11,6 +11,8 @@
     "test:auth": "node --test tests/auth.test.js"
   },
   "dependencies": {
+    "@7xsystems/zerodrive-sdk": "^0.2.0",
+    "@7xsystems/zerodrive-widget": "^0.1.0",
     "@clerk/backend": "3.26.3",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^3.6.1",

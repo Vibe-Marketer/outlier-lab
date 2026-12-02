@@ -5,8 +5,9 @@ import { createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CANONICAL_ORIGIN, CLERK_FRONTEND } from './auth.js';
+import { CANONICAL_ORIGIN, CLERK_FRONTEND, isApprovedVideoTeamRequest } from './auth.js';
 import {
+  AiConfigError,
   authenticateBridgeToken,
   buildAiStatus,
   completeBridgeJob,
@@ -16,6 +17,7 @@ import {
   extractJsonFromText,
   formatBrainContext,
   getAiConfig,
+  getBridgeDevice,
   listConnectedBridges,
   normalizeRoutingConfig,
   pollBridge,
@@ -26,6 +28,7 @@ import {
 } from './ai-router.js';
 import {
   IS_VERCEL,
+  videoProviderInfo, videoKeyStorageStatus, updateVideoProvider,
   createR2PresignedPut,
   getEnvValue,
   getStorageStatus,
@@ -190,6 +193,41 @@ function sendZeroDriveError(res, err) {
   });
 }
 
+function sendAiError(res, err, fallbackMsg = 'AI operation failed.') {
+  if (err instanceof AiConfigError) {
+    return res.status(err.status || 500).json(err.payload);
+  }
+  return res.status(500).json({
+    ok: false,
+    message: String(err?.message || fallbackMsg),
+  });
+}
+
+async function resolveAiRequestContext(req, explicitWorkspace = '') {
+  const caller = await resolveAuthenticatedCaller(req);
+  const rawWs =
+    explicitWorkspace ||
+    req.query?.workspace ||
+    req.query?.workspaceId ||
+    req.body?.workspaceId ||
+    req.body?.workspace ||
+    'aisimple';
+  const workspaceId = safeWorkspaceId(rawWs);
+  let isWorkspaceMember = false;
+  let isWorkspaceOwner = false;
+  if (caller?.userId) {
+    try {
+      const m = await ensureWorkspaceMember(workspaceId, caller);
+      isWorkspaceMember = Boolean(m?.ok);
+      isWorkspaceOwner = m?.role === 'owner';
+    } catch {
+      isWorkspaceMember = false;
+      isWorkspaceOwner = false;
+    }
+  }
+  return { caller, workspaceId, isWorkspaceMember, isWorkspaceOwner };
+}
+
 function safeWorkspaceId(raw) {
   return (
     String(raw || 'aisimple')
@@ -292,9 +330,13 @@ app.get('/api/bridge/script', (_req, res) => {
 
 app.post('/api/bridge/pair', async (req, res) => {
   try {
+    const ctx = await resolveAiRequestContext(req);
     const deviceLabel = String(req.body?.deviceLabel || '').trim();
     const origin = resolveRequestOrigin(req);
-    const pairing = await createPairingCode(deviceLabel, origin);
+    const pairing = await createPairingCode(deviceLabel, origin, {
+      ownerUid: ctx.caller?.userId || '',
+      workspaceId: ctx.workspaceId,
+    });
     res.set('Cache-Control', 'no-store');
     res.json({ ok: true, ...pairing });
   } catch (err) {
@@ -356,9 +398,10 @@ app.post('/api/bridge/result', async (req, res) => {
   }
 });
 
-app.get('/api/bridge/devices', async (_req, res) => {
+app.get('/api/bridge/devices', async (req, res) => {
   try {
-    const bridges = await listConnectedBridges();
+    const ctx = await resolveAiRequestContext(req);
+    const bridges = await listConnectedBridges(ctx);
     res.set('Cache-Control', 'no-store');
     res.json({ ok: true, bridges });
   } catch (err) {
@@ -382,6 +425,20 @@ app.delete('/api/bridge/devices/:id', async (req, res) => {
       if (bridge.bridgeId !== id) {
         return res.status(403).json({ ok: false, message: 'Bridge token does not own this device.' });
       }
+    } else {
+      const device = await getBridgeDevice(id);
+      if (device) {
+        const ctx = await resolveAiRequestContext(req, device.workspaceId || 'aisimple');
+        const ownsDevice = Boolean(device.ownerUid && ctx.caller?.userId && device.ownerUid === ctx.caller.userId);
+        const isLegacyLocal = !device.ownerUid && !IS_VERCEL;
+        if (!ownsDevice && !ctx.isWorkspaceOwner && !isLegacyLocal) {
+          return res.status(403).json({
+            ok: false,
+            code: 'bridge_access_denied',
+            message: 'Only the device owner or workspace owner can disconnect this bridge.',
+          });
+        }
+      }
     }
     const removed = await disconnectBridge(id);
     res.set('Cache-Control', 'no-store');
@@ -391,57 +448,120 @@ app.delete('/api/bridge/devices/:id', async (req, res) => {
   }
 });
 
+// Fixed single-team scope: no client-selected workspace membership or Firebase
+// identity is accepted for these credentials. Verify Clerk again at the API.
+async function videoTeamAccess(req, { requireExplicitScope = false } = {}) {
+  const scopes = [req.body?.workspaceId, req.body?.workspace, req.query?.workspaceId, req.query?.workspace];
+  if (scopes.some(scope => scope != null && scope !== '' && scope !== 'aisimple') ||
+      (requireExplicitScope && !scopes.some(scope => scope === 'aisimple'))) {
+    return { ok: false, status: 403, message: 'Video credentials are available only to the aisimple team.' };
+  }
+  if (req.method !== 'GET') {
+    const origin = req.headers.origin;
+    let allowed = origin === CANONICAL_ORIGIN;
+    if (!IS_VERCEL && origin) {
+      try { const u = new URL(origin); allowed = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname) && u.host === req.headers.host; } catch { allowed = false; }
+    }
+    if (!allowed) return { ok: false, status: 403, message: 'Invalid request origin.' };
+  }
+  const clerk = getClerkBackendClient();
+  if (!IS_VERCEL && !clerk && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) return { ok: true };
+  if (!clerk) return { ok: false, status: 401, message: 'Sign-in required.' };
+  try {
+    const request = new Request(CANONICAL_ORIGIN + (req.originalUrl || req.url), { method: req.method, headers: req.headers });
+    if (await isApprovedVideoTeamRequest(clerk, request)) return { ok: true };
+  } catch {}
+  return { ok: false, status: 403, message: 'Not authorized for the aisimple team.' };
+}
+async function authorizeVideoTeam(req, res) {
+  res.set('Cache-Control', 'private, no-store');
+  const access = await videoTeamAccess(req);
+  if (!access.ok) res.status(access.status).json({ ok: false, message: access.message });
+  return access.ok;
+}
+app.get('/api/video-providers', async (req, res) => {
+  if (!await authorizeVideoTeam(req, res)) return;
+  const entries = await Promise.all(['tokscript', 'apify'].map(async id => {
+    try { const { key, ...info } = await videoProviderInfo(id); return [id, info]; }
+    catch { return [id, { configured: false, masked: '', source: 'error', error: 'Credential unavailable. Restore the encryption key, or replace or clear the saved credential.' }]; }
+  }));
+  res.json({ ok: true, scope: 'aisimple', storage: videoKeyStorageStatus(), providers: Object.fromEntries(entries) });
+});
+app.post('/api/video-providers', async (req, res) => {
+  if (!await authorizeVideoTeam(req, res)) return;
+  const { provider, action, value } = req.body || {};
+  if (!['tokscript', 'apify'].includes(provider) || !['save', 'clear'].includes(action) || (action === 'save' && (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\r\n]/.test(value)))) {
+    return res.status(400).json({ ok: false, message: 'Invalid provider, action, or credential.' });
+  }
+  if (!videoKeyStorageStatus().durable) return res.status(503).json({ ok: false, message: videoKeyStorageStatus().reason });
+  try { const info = await updateVideoProvider(provider, action, value); res.json({ ok: true, provider, info }); }
+  catch { res.status(503).json({ ok: false, message: 'Video credential storage is unavailable.' }); }
+});
+
 // ───────────────────────── AI Router & Configuration Routes ─────────────────────────
 
-app.get('/api/ai/status', async (_req, res) => {
+app.get('/api/ai/status', async (req, res) => {
   try {
-    const config = await loadConfig();
-    const status = await buildAiStatus(config.aiRouting);
+    const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+    const status = await buildAiStatus(config.aiRouting, ctx);
     res.set('Cache-Control', 'no-store');
     res.json(status);
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading AI status') });
+    sendAiError(res, err, 'Failed loading AI status');
   }
 });
 
-app.get('/api/ai/config', async (_req, res) => {
+app.get('/api/ai/config', async (req, res) => {
   try {
-    const config = await loadConfig();
-    const cfg = await getAiConfig(config.aiRouting);
+    const scope = String(req.query.scope || 'user').trim().toLowerCase() === 'workspace' ? 'workspace' : 'user';
+    const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+    const cfg = await getAiConfig(config.aiRouting, { ...ctx, scope });
     res.set('Cache-Control', 'no-store');
     res.json({
       ok: true,
+      scope: cfg.scope,
+      scopeId: cfg.scopeId,
+      workspaceId: cfg.workspaceId,
+      canEditScope: cfg.canEditScope,
       routing: cfg.routing,
       keys: cfg.keys,
       modalities: cfg.modalities,
       persistence: cfg.persistence,
+      durable: cfg.durable,
+      keyStorage: cfg.keyStorage,
     });
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading AI config') });
+    sendAiError(res, err, 'Failed loading AI config');
   }
 });
 
 app.post('/api/ai/config', async (req, res) => {
   try {
-    const config = await loadConfig();
-    const saved = await saveAiConfig(req.body || {}, config.aiRouting);
-    const status = await buildAiStatus(saved.routing);
+    const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+    const saved = await saveAiConfig(req.body || {}, config.aiRouting, ctx);
+    const status = await buildAiStatus(saved.routing, ctx);
     res.set('Cache-Control', 'no-store');
     res.json({
       ok: true,
+      scope: saved.scope,
+      scopeId: saved.scopeId,
+      workspaceId: saved.workspaceId,
+      canEditScope: saved.canEditScope,
       routing: saved.routing,
       keys: saved.keys,
       modalities: saved.modalities,
       persistence: saved.persistence,
+      durable: saved.durable,
+      keyStorage: saved.keyStorage,
       status,
     });
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Failed saving AI config') });
+    sendAiError(res, err, 'Failed saving AI config');
   }
 });
 
 app.post('/api/ai/test', async (req, res) => {
-  const config = await loadConfig();
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   const provider = String(req.body?.provider || 'auto').trim().toLowerCase();
   const modality = String(req.body?.modality || '').trim().toLowerCase();
   const t0 = Date.now();
@@ -450,6 +570,7 @@ app.post('/api/ai/test', async (req, res) => {
       provider,
       modality,
       routingConfig: config.aiRouting,
+      ...ctx,
     });
     res.json({
       ok: true,
@@ -482,7 +603,7 @@ app.post('/api/ai/chat', async (req, res) => {
     return res.status(400).json({ ok: false, message: 'Provide a messages list or message string.' });
   }
 
-  const config = await loadConfig();
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   let brain = data.brain && typeof data.brain === 'object' ? data.brain : null;
   if (!brain && data.workspaceId) {
     brain = await loadBrain(data.workspaceId);
@@ -508,6 +629,7 @@ app.post('/api/ai/chat', async (req, res) => {
       routingConfig: config.aiRouting,
       system,
       prompt: transcript,
+      ...ctx,
     });
     res.json({
       ok: true,
@@ -528,7 +650,7 @@ app.post('/api/ai/chat', async (req, res) => {
 
 app.post('/api/ai/script', async (req, res) => {
   const data = req.body || {};
-  const config = await loadConfig();
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   const step = String(data.step || 'draft').trim();
   const brainText = formatBrainContext(data.brain || data.workspaceProfile);
   const system = [
@@ -555,6 +677,7 @@ app.post('/api/ai/script', async (req, res) => {
       routingConfig: config.aiRouting,
       system,
       prompt,
+      ...ctx,
     });
     res.json({
       ok: true,
@@ -568,7 +691,7 @@ app.post('/api/ai/script', async (req, res) => {
 
 app.post('/api/ai/breakdown', async (req, res) => {
   const data = req.body || {};
-  const config = await loadConfig();
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   const reel = data.reel && typeof data.reel === 'object' ? data.reel : {};
   const brainText = formatBrainContext(data.workspaceProfile);
   const system = [
@@ -597,6 +720,7 @@ app.post('/api/ai/breakdown', async (req, res) => {
       system,
       prompt,
       jsonMode: true,
+      ...ctx,
     });
     const parsed = extractJsonFromText(out.text) || { summary: out.text };
     res.json({ ok: true, engine: out.engine, breakdown: parsed, latencyMs: out.latencyMs });
@@ -611,7 +735,7 @@ app.post('/api/ai/arsenal', async (req, res) => {
   if (!toolType) {
     return res.status(400).json({ ok: false, message: 'Provide a toolType.' });
   }
-  const config = await loadConfig();
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   let brain = data.brain && typeof data.brain === 'object' ? data.brain : null;
   if (!brain && data.workspaceId) brain = await loadBrain(data.workspaceId);
   const brainText = formatBrainContext(brain);
@@ -629,6 +753,7 @@ app.post('/api/ai/arsenal', async (req, res) => {
       routingConfig: config.aiRouting,
       system,
       prompt,
+      ...ctx,
     });
     res.json({
       ok: true,
@@ -684,9 +809,9 @@ app.post('/api/storage/presign', async (req, res) => {
 
 // ───────────────────────── Core Studio State & Brain Routes ─────────────────────────
 
-app.get('/api/state', async (_req, res) => {
-  const config = await loadConfig();
-  const cfg = await getAiConfig(config.aiRouting);
+app.get('/api/state', async (req, res) => {
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+  const cfg = await getAiConfig(config.aiRouting, ctx);
   const token = getEnvValue('APIFY_TOKEN');
   res.set('Cache-Control', 'no-store');
   res.json({
@@ -896,12 +1021,13 @@ app.post('/api/media/watch-frames', async (req, res) => {
       .map((f) => `/data/frames/${encodeURIComponent(shortCode)}/${encodeURIComponent(f)}`);
   } catch {}
 
-  const config = await loadConfig();
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   try {
     const out = await runTextCompletion({
       provider: String(req.body?.provider || 'auto'),
       modality: 'vision',
       routingConfig: config.aiRouting,
+      ...ctx,
       system:
         'You are a short-form visual pacing auditor. Return concise JSON: { "summary": string, "visualHook": string, "pacingNotes": string[], "improvements": string[] }.',
       prompt: `Review visual story beats for clip "${shortCode}" (${frames.length} extracted frames).\nCaption: ${String(
@@ -1397,7 +1523,7 @@ app.post('/api/analyzer/run', async (req, res) => {
   const scriptHint = String(data.scriptHint || '').trim().slice(0, 6000);
   draft.title = title;
 
-  const config = await loadConfig();
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
   const brain = (data.workspaceBrain && typeof data.workspaceBrain === 'object' ? data.workspaceBrain : null) || (await loadBrain(wsId));
   const brainText = formatBrainContext(brain);
 
@@ -1419,6 +1545,7 @@ app.post('/api/analyzer/run', async (req, res) => {
       system,
       prompt,
       jsonMode: true,
+      ...ctx,
     });
     const parsed = extractJsonFromText(out.text);
     const analysis =
@@ -1590,6 +1717,25 @@ app.post('/api/zerodrive/upload/part-url', async (req, res) => {
       path: req.body?.path,
       partNumber: req.body?.partNumber,
     });
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    sendZeroDriveError(res, err);
+  }
+});
+
+app.put('/api/zerodrive/upload/part', express.raw({ type: '*/*', limit: '64mb' }), async (req, res) => {
+  try {
+    const caller = await resolveAuthenticatedCaller(req);
+    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const adapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller });
+    const result = await adapter.uploadPart({
+      uploadId: String(req.query.uploadId || ''),
+      path: String(req.query.path || ''),
+      partNumber: Number(req.query.partNumber),
+      body: req.body,
+    });
+    if (result.etag) res.set('ETag', `"${result.etag}"`);
     res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
@@ -1825,8 +1971,8 @@ app.get('/api/composio/tools', (_req, res) => {
 });
 
 app.post('/api/health/test', async (req, res) => {
-  const config = await loadConfig();
-  const status = await buildAiStatus(config.aiRouting);
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+  const status = await buildAiStatus(config.aiRouting, ctx);
   const live = Boolean(req.body?.live);
   let aiResult = {
     ok: Boolean(status.default),
@@ -1845,6 +1991,7 @@ app.post('/api/health/test', async (req, res) => {
         routingConfig: config.aiRouting,
         system: 'Reply in under 8 words confirming live readiness.',
         prompt: 'Outlier Lab end-to-end ping.',
+        ...ctx,
       });
       reply = out.text;
       aiResult = {
@@ -1883,7 +2030,7 @@ app.post('/api/health/test', async (req, res) => {
   });
 });
 
-async function generateBreakdownForVideo(entry, { provider = 'auto', routingConfig = null, workspaceProfile = null } = {}) {
+async function generateBreakdownForVideo(entry, { provider = 'auto', routingConfig = null, workspaceProfile = null, aiCtx = {} } = {}) {
   const brainText = formatBrainContext(workspaceProfile);
   const system = [
     'Analyze the provided short-form video and return strictly valid JSON with keys:',
@@ -1912,6 +2059,7 @@ async function generateBreakdownForVideo(entry, { provider = 'auto', routingConf
     system,
     prompt,
     jsonMode: true,
+    ...aiCtx,
   });
   return { breakdown: extractJsonFromText(out.text) || { summary: out.text }, engine: out.engine };
 }
@@ -1929,9 +2077,9 @@ app.post('/api/videos/analyze', async (req, res) => {
   let fetched = {};
   if (!manualTranscript || req.body?.autoFetch !== false) {
     try {
-      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true });
+      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true, useTeamCredentials: (await videoTeamAccess(req, { requireExplicitScope: true })).ok });
     } catch (err) {
-      fetched = { fetchDiagnostics: String(err?.message || err).slice(0, 180) };
+      fetched = { fetchDiagnostics: 'Video extraction failed.' };
     }
   }
 
@@ -1971,7 +2119,7 @@ app.post('/api/videos/analyze', async (req, res) => {
 
   const hasAnalyzableText = Boolean(transcript || caption || title);
   const transcriptMissing = !hasAnalyzableText;
-  const config = await loadConfig();
+  const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
 
   // NEVER hallucinate an "Untitled video" breakdown when no transcript/caption/title was extracted!
   if (hasAnalyzableText && req.body?.provider) {
@@ -1980,6 +2128,7 @@ app.post('/api/videos/analyze', async (req, res) => {
         provider: String(req.body.provider || 'auto'),
         routingConfig: config.aiRouting,
         workspaceProfile: req.body?.workspaceProfile || null,
+        aiCtx: ctx,
       });
       entry.breakdown = breakdown;
       entry.aiEngine = engine;
@@ -2046,9 +2195,9 @@ app.post('/api/videos/transcribe', async (req, res) => {
     transcriptSource = 'manual';
   } else {
     try {
-      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true });
+      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true, useTeamCredentials: (await videoTeamAccess(req, { requireExplicitScope: true })).ok });
     } catch (err) {
-      fetched = { fetchDiagnostics: String(err?.message || err).slice(0, 180) };
+      fetched = { fetchDiagnostics: 'Video extraction failed.' };
     }
     transcript = String(fetched.transcript || '').trim().slice(0, 12000);
     transcriptSource = fetched.transcriptSource || (fetched.caption || fetched.title ? 'caption-only' : 'none');
@@ -2111,10 +2260,12 @@ app.post('/api/videos/transcribe', async (req, res) => {
       if (!wsProfile && (data.workspaceId || data.workspace)) {
         wsProfile = await loadBrain(data.workspaceId || data.workspace);
       }
+      const ctx = await resolveAiRequestContext(req);
       const resBd = await generateBreakdownForVideo(base, {
         provider,
         routingConfig: config.aiRouting,
         workspaceProfile: wsProfile,
+        aiCtx: ctx,
       });
       breakdown = resBd.breakdown;
       base.breakdown = breakdown;
