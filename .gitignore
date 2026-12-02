@@ -30,3 +30,4 @@ data/zerodrive_mirror/
 data/drafts/
 thumbs/frames/
 node_modules/
+dist/
