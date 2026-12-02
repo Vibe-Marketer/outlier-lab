@@ -1252,11 +1252,10 @@ def _test_ai_provider_local(provider="auto", modality="", ws_id="aisimple"):
         "openai": "openai_api",
     }.get(cid, provider or "auto")
     try:
-        text, engine = ai_engine.run_ai(
+        engine, text = ai_engine.call_llm_text(
             "Confirm Outlier Lab AI routing is online in under 10 words.",
             provider=mapped,
             timeout=35,
-            expect_json=False,
         )
         ms = int((time.time() - t0) * 1000)
         return 200, {
@@ -1593,6 +1592,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             ws_id = _safe_workspace_id(raw_ws)
             brain = _load_workspace_brain(ws_id)
             self._json(200, {"ok": True, "workspaceId": ws_id, "exists": brain is not None, "brain": brain})
+            return
+
+        if path == "/api/media/settings":
+            self._json(200, {"ok": True, "settings": media_capture.load_media_settings()})
             return
 
         if path == "/api/analyzer/drafts":
@@ -3096,6 +3099,12 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "pid": p.pid, "logPath": str(log_path), "scope": scope, "creatorCount": len(selected)})
             return
 
+        if path == "/api/media/settings":
+            data = self._body()
+            saved = media_capture.save_media_settings(data if isinstance(data, dict) else {})
+            self._json(200, {"ok": True, "settings": saved})
+            return
+
         if path == "/api/media/capture":
             data = self._body()
             sc = (data.get("shortCode") or "").strip()
@@ -3103,11 +3112,19 @@ class AdminHandler(BaseHTTPRequestHandler):
             platform = (data.get("platform") or "").strip().lower()
             video_url = (data.get("videoUrl") or "").strip()
             thumb_url = (data.get("thumbUrl") or "").strip()
+            require_full = bool(data.get("requireFull", True))
+            expected_dur = float(data.get("expectedDuration") or data.get("duration") or 0.0)
             if not sc:
                 self._json(400, {"ok": False, "message": "Provide a shortCode."})
                 return
             res = media_capture.capture_video_clip(
-                sc, url=url, platform=platform, video_url=video_url, thumb_url=thumb_url
+                sc,
+                url=url,
+                platform=platform,
+                video_url=video_url,
+                thumb_url=thumb_url,
+                require_full=require_full,
+                expected_duration=expected_dur,
             )
             self._json(200, res)
             return

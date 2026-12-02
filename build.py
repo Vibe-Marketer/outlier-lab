@@ -6705,9 +6705,35 @@ def main():
     median_overall = statistics.median([r["plays"] for r in all_rows]) if all_rows else 0
 
     clips_dir = ROOT / "clips"
-    available_clips = {p.stem for p in clips_dir.glob("*.mp4")} if clips_dir.exists() else set()
+    clips_full_dir = clips_dir / "full"
+    clips_prev_dir = clips_dir / "previews"
+    full_clips_set = {p.stem for p in clips_full_dir.glob("*.mp4")} if clips_full_dir.exists() else set()
+    prev_clips_set = {p.stem for p in clips_prev_dir.glob("*.mp4")} if clips_prev_dir.exists() else set()
+    legacy_clips = {}
+    if clips_dir.exists():
+        for p in clips_dir.glob("*.mp4"):
+            try:
+                legacy_clips[p.stem] = p.stat().st_size
+            except OSError:
+                pass
     for r in all_rows:
-        r["hasClip"] = r["shortCode"] in available_clips
+        sc = r["shortCode"]
+        in_full = sc in full_clips_set
+        legacy_sz = legacy_clips.get(sc, 0)
+        # Legacy files < 150KB created by extract_clips.py are 3s muted hover previews, NOT full clips
+        legacy_is_full = legacy_sz >= 150_000
+        has_full = in_full or legacy_is_full
+        has_preview = (sc in prev_clips_set) or (sc in legacy_clips) or in_full
+        r["hasFullClip"] = has_full
+        r["hasPreview"] = has_preview
+        r["hasClip"] = has_preview or has_full
+        r["isPreviewStub"] = bool(has_preview and not has_full)
+        r["clipUrl"] = (
+            f"clips/full/{sc}.mp4" if in_full else (f"clips/{sc}.mp4" if legacy_is_full else "")
+        )
+        r["previewUrl"] = (
+            f"clips/previews/{sc}.mp4" if sc in prev_clips_set else (f"clips/{sc}.mp4" if sc in legacy_clips else r["clipUrl"])
+        )
 
     def safe_json(obj):
         return json.dumps(obj, default=str).replace("<", "\\u003c")

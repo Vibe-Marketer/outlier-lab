@@ -6,7 +6,7 @@ Transform Outlier Lab from a broken stub-reading, ungrounded video scorer into a
 
 ## Phases
 
-- [ ] **Phase 1: Media Integrity, Audio Recovery & Honest UI/Backend Parity** — Separate 3s muted previews from full-audio clips, fix live capture & word-timed Whisper, repair silent UI field drops, and unify Python/Node analyzer schemas.
+- [x] **Phase 1: Media Integrity, Audio Recovery & Honest UI/Backend Parity** — Separate 3s muted previews from full-audio clips, fix live capture & word-timed Whisper, repair silent UI field drops, and unify Python/Node analyzer schemas.
 - [ ] **Phase 2: Organic vs. Paid/Sponsored Quarantine & Ads-Only Creative Analyzer** — Classify & quarantine sponsored/paid-boosted posts across all feeds and split Organic Reel Analyzer from a dedicated Ads-Only Creative Analyzer.
 - [ ] **Phase 3: True Watch + Listen Multimodal Engine** — Add native full-MP4 video+audio ingestion (Gemini Files API), deep local visual-cut & audio-LUFS/prosody telemetry, and working local vision fallbacks (Codex `-i`, Ollama `gemma4:26b`/`Qwen3.6:27b`, Claude).
 - [ ] **Phase 4: Recency-Weighted, Peer-Cohort Niche Outlier Intelligence** — Add exponential recency decay, follower-tier cohort weighting, 0-ER swipe quarantine, conversion-intent component tagging, and grounded benchmark injection into analyzer prompts.
@@ -47,19 +47,19 @@ Plans:
 - [ ] 02-03: Build separated **Organic Reel Analyzer** vs **Ads-Only Creative Analyzer** backend rubrics, API mode contracts, and dual-mode UI
 
 ### Phase 3: True Watch + Listen Multimodal Engine
-**Goal**: The analyzer genuinely watches moving video and listens to real audio (tone, pacing, music/SFX, cuts, captions, delivery) via native video+audio multimodal models + rich local acoustic/visual telemetry + working local vision fallbacks.
+**Goal**: The analyzer genuinely watches moving video and listens to real audio (tone, pacing, music/SFX, cuts, captions, delivery) via **CLI Bridge → Aside Browser (`aistudio.google.com`, $0 API key, targetable to any paired computer & Aside profile)**, OAuth/UI-configured cloud multimodal fallbacks (zero `.env` editing!), rich local acoustic/visual telemetry, and working local vision fallbacks.
 **Depends on**: Phase 1
 **Requirements**: [MM-01, MM-02, MM-03, MM-04]
 **Success Criteria** (what must be TRUE):
   1. `media_telemetry.py` extracts dense 0–3.5s hook keyframes, `ffmpeg` scene-change cut cadence (cuts/10s + static stretches), LUFS/RMS audio loudness curve, hook speech onset latency, and WPM speaking rate from word-timed `mlx_whisper`.
-  2. When a native video+audio provider is configured (Gemini 2.5 Pro/Flash via Files API or compatible OpenRouter route), the full MP4 (video + audio) is analyzed natively so feedback explicitly references vocal delivery, music/SFX transitions, cut rhythm, and audio-visual sync.
-  3. Even with $0 cloud API keys, visual analysis succeeds locally via a verified fallback chain (`Claude Vision` → `Codex CLI -i` → `Ollama gemma4:26b / Qwen3.6:27b`), with `_LIMIT_ERROR_MARKERS` detecting expired OAuth immediately and `modalityCoverage` accurately surfaced in UI.
+  2. `bridge:aside_gemini` (via Local Subscription Bridge on any chosen paired computer OR direct local `aside` CLI) drives `aistudio.google.com` through the user's signed-in Aside browser profile to upload and Watch+Listen analyze full MP4 video+audio with **$0 API key**; Settings UI exposes Preferred Bridge Device, Aside Host/Profile, Media Capture browser cookies, and OAuth/UI-managed credentials with zero `.env` edits required.
+  3. Even without cloud keys, visual+audio analysis succeeds locally via a verified fallback chain (`Aside Browser AI Studio` → `UI/OAuth Gemini Files API` → `Claude Vision` → `Codex CLI -i` → `Ollama gemma4:26b / Qwen3.6:27b`), with `_LIMIT_ERROR_MARKERS` detecting expired OAuth immediately and `modalityCoverage` accurately surfaced in UI.
   4. Optional Two-Pass mode separates objective Perceptual Observation (Watch + Listen ledger) from Strategic Coaching synthesis so non-video reasoning models can collaborate cleanly with video+audio models.
 **Plans**: 3 plans
 
 Plans:
 - [ ] 03-01: Build `media_telemetry.py` (dense 0–3.5s hook frames, `ffmpeg` scene-cut detection, LUFS/RMS energy curve, WPM & onset latency)
-- [ ] 03-02: Wire native Watch+Listen full-MP4 provider lane (Gemini Files API / GenAI SDK) + local multimodal fallback chain (`codex exec -i`, Ollama `gemma4:26b`/`Qwen3.6:27b`, Claude OAuth fix)
+- [ ] 03-02: Build `aside_bridge.py` + upgrade `bridge-script.js`, `bridge-store.js`, `ai-router.js`, `serve.py`, `server.js`, and `ai-bridge-ui.js` for `bridge:aside_gemini` (`aistudio.google.com` Watch+Listen on chosen Bridge machine/Aside profile), zero-`.env` UI Media/OAuth settings, Gemini Files API, `codex exec -i`, Ollama vision (`gemma4:26b`/`Qwen3.6:27b`), and Claude OAuth fix
 - [ ] 03-03: Implement Two-Pass Perceptual-Ledger → Strategist Synthesis pipeline and UI `modalityCoverage` transparency panel
 
 ### Phase 4: Recency-Weighted, Peer-Cohort Niche Outlier Intelligence
@@ -100,7 +100,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Media Integrity, Audio Recovery & Parity | 0/3 | Ready to plan | - |
+| 1. Media Integrity, Audio Recovery & Parity | 3/3 | Complete | 2026-12-02 |
 | 2. Organic vs. Paid Quarantine & Ads Analyzer | 0/3 | Pending | - |
 | 3. True Watch + Listen Multimodal Engine | 0/3 | Pending | - |
 | 4. Recency + Peer-Cohort Niche Intelligence | 0/3 | Pending | - |

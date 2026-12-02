@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 import ai_engine
+import media_capture
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -405,54 +406,116 @@ def extract_frames(video_path, out_dir, max_frames=8, prefix="frame"):
     return frames
 
 
-def transcribe_draft_local(video_path, timeout=75):
-    """Transcribe local video with mlx_whisper or whisper CLI if installed; return '' gracefully otherwise."""
+def _preferred_mlx_whisper_model():
+    """Prefer already-cached mlx-community/whisper-small.en-mlx for fast, accurate word-timed transcripts."""
+    hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+    for repo_dir, model_id in (
+        ("models--mlx-community--whisper-small.en-mlx", "mlx-community/whisper-small.en-mlx"),
+        ("models--mlx-community--whisper-base.en-mlx", "mlx-community/whisper-base.en-mlx"),
+        ("models--mlx-community--whisper-medium.en-mlx", "mlx-community/whisper-medium.en-mlx"),
+    ):
+        if (hf_hub / repo_dir).is_dir():
+            return model_id
+    return "mlx-community/whisper-small.en-mlx"
+
+
+def transcribe_draft_local_detailed(video_path, timeout=90):
+    """
+    Transcribe local video with mlx_whisper or whisper CLI if installed.
+    Returns (transcript_text, segments) where segments carry start/end/text/words for WPM & hook timing.
+    """
     vp = Path(video_path)
     if not vp.is_file():
-        return ""
+        return "", []
     try:
         meta = probe_video(vp)
         if not meta.get("hasAudio"):
-            return ""
+            return "", []
     except Exception:
-        return ""
+        return "", []
 
     kind, bin_path = _whisper_bin()
     if not bin_path:
-        return ""
+        return "", []
 
     tmp_dir = tempfile.mkdtemp(prefix="outlier_whisper_")
     try:
+        env = {**os.environ}
+        env["PATH"] = f"{Path(bin_path).parent}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '/usr/bin:/bin')}"
         if kind == "mlx_whisper":
+            model_id = _preferred_mlx_whisper_model()
             cmd = [
                 bin_path,
                 str(vp),
-                "--output-format", "txt",
+                "--model", model_id,
+                "--word-timestamps", "True",
+                "--output-format", "json",
                 "--output-dir", tmp_dir,
             ]
         else:
             cmd = [
                 bin_path,
                 str(vp),
-                "--model", "tiny",
-                "--output_format", "txt",
+                "--model", "small.en",
+                "--word_timestamps", "True",
+                "--output_format", "json",
                 "--output_dir", tmp_dir,
                 "--fp16", "False",
             ]
-        env = {**os.environ}
-        env["PATH"] = f"{Path(bin_path).parent}:/opt/homebrew/bin:{env.get('PATH', '/usr/bin:/bin')}"
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        if proc.returncode != 0 and kind == "mlx_whisper":
+            # Fallback to default mlx_whisper model if specific model download unavailable offline
+            fallback_cmd = [bin_path, str(vp), "--output-format", "json", "--output-dir", tmp_dir]
+            proc = subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=timeout, env=env)
         if proc.returncode != 0:
-            return ""
+            return "", []
+
+        json_files = sorted(Path(tmp_dir).glob("*.json"))
+        if json_files:
+            try:
+                doc = json.loads(json_files[0].read_text(encoding="utf-8", errors="ignore"))
+                raw_text = str(doc.get("text") or "").strip()
+                raw_segs = doc.get("segments") if isinstance(doc.get("segments"), list) else []
+                segments = []
+                for s in raw_segs[:200]:
+                    if not isinstance(s, dict):
+                        continue
+                    words = []
+                    for w in (s.get("words") or [])[:120]:
+                        if isinstance(w, dict) and str(w.get("word") or "").strip():
+                            words.append({
+                                "word": str(w.get("word") or "").strip(),
+                                "start": round(float(w.get("start") or 0), 3),
+                                "end": round(float(w.get("end") or 0), 3),
+                            })
+                    seg_txt = str(s.get("text") or "").strip()
+                    if seg_txt:
+                        segments.append({
+                            "start": round(float(s.get("start") or 0), 2),
+                            "end": round(float(s.get("end") or 0), 2),
+                            "text": seg_txt[:400],
+                            "words": words,
+                        })
+                clean_text = re.sub(r"\s+", " ", raw_text)[:12000]
+                return clean_text, segments
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+
         txt_files = sorted(Path(tmp_dir).glob("*.txt"))
-        if not txt_files:
-            return ""
-        text = txt_files[0].read_text(encoding="utf-8", errors="ignore").strip()
-        return re.sub(r"\s+", " ", text)[:12000]
+        if txt_files:
+            text = txt_files[0].read_text(encoding="utf-8", errors="ignore").strip()
+            return re.sub(r"\s+", " ", text)[:12000], []
+        return "", []
     except Exception:
-        return ""
+        return "", []
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def transcribe_draft_local(video_path, timeout=90):
+    """Transcribe local video with mlx_whisper or whisper CLI if installed; return '' gracefully otherwise."""
+    text, _ = transcribe_draft_local_detailed(video_path, timeout=timeout)
+    return text
 
 
 # ───────────────────────── multimodal Claude Sonnet vision ─────────────────────────
@@ -736,21 +799,27 @@ def analyze_reel_draft(
     draft_title = (title or existing.get("title") or vp.stem).strip()[:140]
 
     meta = probe_video(vp)
+    integrity = media_capture.probe_clip_integrity(vp, expected_duration=float(existing.get("expectedDuration") or 0.0))
+    meta["isPreviewStub"] = bool(integrity.get("isPreviewStub"))
+    meta["integrityReason"] = integrity.get("reason") or "full_verified"
     audio_dips = detect_audio_energy_dips(vp)
     frames_dir = _draft_dir(did) / "frames"
     frames = extract_frames(vp, frames_dir, max_frames=8, prefix=f"v{cur_version}_frame")
-    transcript = transcribe_draft_local(vp)
+    transcript, transcript_segments = transcribe_draft_local_detailed(vp)
+    if not transcript and existing.get("sourceTranscript") and len(str(existing.get("sourceTranscript") or "").strip()) >= 12:
+        transcript = str(existing.get("sourceTranscript") or "").strip()[:12000]
 
     brain_block = _summarize_brain(workspace_brain)
     frame_manifest = "\n".join(
         f"- Frame {f['index']} at {f['timeLabel']} ({f['sec']}s): {f['path']} (relUrl: {f['relUrl']})"
         for f in frames
     )
-    dips_text = (
-        "\n".join(f"- Silence dip {d['timeLabel']} ({d['duration']}s)" for d in audio_dips[:10])
-        if audio_dips
-        else "None detected (clean audio energy / no >=0.6s dead-air pauses)."
-    )
+    if not meta.get("hasAudio"):
+        dips_text = "NO AUDIO TRACK IN THIS FILE — do NOT claim clean audio energy; flag missing audio or muted preview stub honestly."
+    elif audio_dips:
+        dips_text = "\n".join(f"- Silence dip {d['timeLabel']} ({d['duration']}s)" for d in audio_dips[:10])
+    else:
+        dips_text = "None detected (continuous audio energy / no >=0.6s dead-air pauses)."
     prev_block = ""
     if isinstance(prev_analysis, dict) and prev_analysis.get("overallScore") is not None:
         prev_block = (
@@ -801,6 +870,7 @@ Rules:
 
     engine_used = "telemetry-fallback"
     vision_inspected = False
+    vision_error = ""
     raw_result = None
 
     try:
@@ -811,7 +881,8 @@ Rules:
             model="sonnet",
         )
         vision_inspected = True
-    except Exception:
+    except Exception as vis_exc:
+        vision_error = str(vis_exc)[:260]
         # Clean fallback to text-only ai_engine.call_llm_json with full telemetry
         try:
             fallback_prompt = schema_prompt.replace(
@@ -827,6 +898,18 @@ Rules:
     analysis = _normalize_draft_analysis(raw_result or {}, frames, prev_analysis)
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     video_url = _rel_url(vp)
+    modality_coverage = {
+        "watchedVideo": False,
+        "listenedAudio": False,
+        "visionInspected": vision_inspected,
+        "framesInspected": len(frames) if vision_inspected else 0,
+        "framesExtracted": len(frames),
+        "hasAudio": bool(meta.get("hasAudio")),
+        "isPreviewStub": bool(meta.get("isPreviewStub")),
+        "transcriptWords": len(transcript.split()) if transcript else 0,
+        "engine": engine_used,
+        "visionError": vision_error,
+    }
 
     version_snapshot = {
         "version": cur_version,
@@ -835,10 +918,14 @@ Rules:
         "createdAt": now_iso,
         "engine": engine_used,
         "visionInspected": vision_inspected,
+        "visionError": vision_error,
+        "modalityCoverage": modality_coverage,
         "overallScore": analysis["overallScore"],
         "scores": analysis["scores"],
         "summary": analysis["summary"],
         "duration": meta["duration"],
+        "hasAudio": bool(meta.get("hasAudio")),
+        "isPreviewStub": bool(meta.get("isPreviewStub")),
         "audioDipCount": len(audio_dips),
         "analysis": analysis,
     }
@@ -854,8 +941,10 @@ Rules:
         "latestVersion": cur_version,
         "videoUrl": video_url,
         "videoPath": str(vp.resolve()),
+        "sourceShortCode": existing.get("sourceShortCode") or "",
         "scriptHint": (script_hint or "")[:4000],
         "transcript": transcript,
+        "transcriptSegments": transcript_segments[:150],
         "meta": meta,
         "audioDips": audio_dips,
         "frames": [
@@ -864,6 +953,8 @@ Rules:
         ],
         "engine": engine_used,
         "visionInspected": vision_inspected,
+        "visionError": vision_error,
+        "modalityCoverage": modality_coverage,
         "analysis": analysis,
         "versions": updated_versions,
         "createdAt": existing.get("createdAt") or now_iso,
@@ -880,29 +971,52 @@ Rules:
 
 # ───────────────────────── published video frame watching ─────────────────────────
 
-def watch_published_video_frames(short_code, reel_meta=None, force=False):
+def watch_published_video_frames(short_code, reel_meta=None, force=False, auto_capture_full=True):
     """
-    Extract 6 keyframes from clips/<short_code>.mp4 into thumbs/frames/<short_code>_v{i}.jpg
-    and run Claude Sonnet multimodal vision inspection to read visual hooks, on-screen text,
-    shot pacing, visual proof, and per-frame notes. Cached in data/ai_breakdowns/<sc>_vision.json.
+    Resolve verified full-audio video (auto-upgrading from 3s muted preview stubs when possible),
+    extract keyframes into thumbs/frames/<short_code>_v{i}.jpg, transcribe real audio if missing,
+    and run multimodal inspection. Never permanently caches failed non-vision fallbacks.
     """
     sc = _safe_id(short_code, "")
     if not sc:
         return {"ok": False, "message": "Provide a valid shortCode."}
 
-    clip_path = CLIPS_DIR / f"{sc}.mp4"
-    if not clip_path.is_file():
+    rm = reel_meta if isinstance(reel_meta, dict) else {}
+    exp_dur = float(rm.get("duration") or rm.get("videoDuration") or 0.0)
+    resolved = media_capture.resolve_clip_paths(sc, expected_duration=exp_dur)
+    if (not resolved["hasFullClip"]) and auto_capture_full:
+        cap_res = media_capture.capture_video_clip(
+            sc,
+            url=str(rm.get("url") or ""),
+            platform=str(rm.get("platform") or ""),
+            video_url=str(rm.get("videoUrl") or ""),
+            thumb_url=str(rm.get("thumbUrl") or rm.get("displayUrl") or ""),
+            require_full=True,
+            expected_duration=exp_dur,
+        )
+        if cap_res.get("hasFullClip"):
+            resolved = media_capture.resolve_clip_paths(sc, expected_duration=exp_dur)
+
+    clip_path = resolved.get("fullPath") or resolved.get("bestPath")
+    if not clip_path or not Path(clip_path).is_file():
         return {
             "ok": False,
             "shortCode": sc,
-            "message": "Capture MP4 first in Video Breakdown Studio to watch published video frames.",
+            "message": "Capture full MP4 first in Video Breakdown Studio to watch published video frames.",
         }
+    is_preview_stub = bool(resolved.get("isStubOnly"))
 
     cache_path = AI_BREAKDOWNS_DIR / f"{sc}_vision.json"
     if cache_path.is_file() and not force:
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(cached, dict) and cached.get("ok") and cached.get("frames"):
+            if (
+                isinstance(cached, dict)
+                and cached.get("ok")
+                and cached.get("frames")
+                and cached.get("visionInspected") is True
+                and not (cached.get("isPreviewStub") and not is_preview_stub)
+            ):
                 first_url = cached["frames"][0].get("url") or ""
                 if first_url and (ROOT / first_url).is_file():
                     cached["cached"] = True
@@ -911,6 +1025,7 @@ def watch_published_video_frames(short_code, reel_meta=None, force=False):
             pass
 
     meta = probe_video(clip_path)
+    meta["isPreviewStub"] = is_preview_stub
     audio_dips = detect_audio_energy_dips(clip_path)
     THUMBS_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
     raw_frames = extract_frames(clip_path, THUMBS_FRAMES_DIR, max_frames=6, prefix=f"{sc}_v")
@@ -930,9 +1045,12 @@ def watch_published_video_frames(short_code, reel_meta=None, force=False):
             "url": _rel_url(target_file),
         })
 
-    rm = reel_meta if isinstance(reel_meta, dict) else {}
     caption = str(rm.get("caption") or rm.get("hook") or rm.get("title") or "").strip()[:800]
     transcript = str(rm.get("transcript") or "").strip()[:1800]
+    if meta.get("hasAudio") and len(transcript) < 15:
+        local_tr = transcribe_draft_local(clip_path, timeout=75)
+        if local_tr and len(local_tr) > len(transcript):
+            transcript = local_tr[:1800]
     creator = str(rm.get("creator_username") or rm.get("creator") or rm.get("ownerUsername") or "").strip()
 
     frame_manifest = "\n".join(
@@ -975,6 +1093,7 @@ Rules:
 
     engine_used = "telemetry-fallback"
     vision_inspected = False
+    vision_error = ""
     parsed = None
 
     try:
@@ -985,7 +1104,8 @@ Rules:
             model="sonnet",
         )
         vision_inspected = True
-    except Exception:
+    except Exception as vis_exc:
+        vision_error = str(vis_exc)[:260]
         try:
             fb_prompt = prompt.replace(
                 "STEP 1 (MANDATORY): Call the Read tool on EVERY JPEG frame listed below to inspect the actual visuals, camera framing, movement, props, graphics, and on-screen text overlays:",
@@ -1001,7 +1121,11 @@ Rules:
                 "shotPacing": {
                     "paceRating": "medium",
                     "estimatedCutStyle": f"{meta['width']}x{meta['height']} at {meta['fps']}fps across {meta['duration']}s.",
-                    "retentionRisk": f"{len(audio_dips)} audio silence dips detected." if audio_dips else "No major audio dead air detected.",
+                    "retentionRisk": (
+                        "Audio track absent (3s muted preview stub — capture full video+audio for pacing analysis)."
+                        if not meta.get("hasAudio")
+                        else (f"{len(audio_dips)} audio silence dips detected." if audio_dips else "No major audio dead air detected.")
+                    ),
                 },
                 "visualProof": [],
                 "frameNotes": [],
@@ -1012,20 +1136,26 @@ Rules:
     frame_notes = []
     for i, f in enumerate(frames):
         n = raw_notes[i] if i < len(raw_notes) and isinstance(raw_notes[i], dict) else {}
+        note_text = str(n.get("visualNote") or n.get("note") or "").strip()[:360] or (
+            "Keyframe inspected." if vision_inspected else "Visual inspection unavailable — text/telemetry fallback."
+        )
         frame_notes.append({
             "index": f["index"],
             "sec": f["sec"],
             "timeLabel": f["timeLabel"],
             "url": f["url"],
             "onScreenText": str(n.get("onScreenText") or "").strip()[:240],
-            "visualNote": str(n.get("visualNote") or "").strip()[:360] or "Keyframe inspected.",
+            "visualNote": note_text,
+            "note": note_text,
         })
 
     pacing_in = parsed.get("shotPacing") if isinstance(parsed.get("shotPacing"), dict) else {}
+    retention_risk = str(pacing_in.get("retentionRisk") or pacing_in.get("notes") or "").strip()[:320]
     shot_pacing = {
         "paceRating": str(pacing_in.get("paceRating") or "medium").strip().lower(),
         "estimatedCutStyle": str(pacing_in.get("estimatedCutStyle") or "").strip()[:320],
-        "retentionRisk": str(pacing_in.get("retentionRisk") or "").strip()[:320],
+        "retentionRisk": retention_risk,
+        "notes": retention_risk,
     }
 
     result = {
@@ -1033,9 +1163,12 @@ Rules:
         "shortCode": sc,
         "engine": engine_used,
         "visionInspected": vision_inspected,
+        "visionError": vision_error,
+        "isPreviewStub": is_preview_stub,
         "cached": False,
         "meta": meta,
         "audioDips": audio_dips,
+        "transcript": transcript,
         "frames": [
             {"index": f["index"], "sec": f["sec"], "timeLabel": f["timeLabel"], "url": f["url"]}
             for f in frames
@@ -1049,7 +1182,8 @@ Rules:
         "analyzedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
-    _atomic_write_json(cache_path, result, mode=0o600)
+    if vision_inspected:
+        _atomic_write_json(cache_path, result, mode=0o600)
     return result
 
 
@@ -1320,22 +1454,67 @@ def save_uploaded_draft(filename, raw_bytes, workspace_id="aisimple", parent_dra
         tmp_path.unlink(missing_ok=True)
 
 
-def create_draft_from_clip(short_code, workspace_id="aisimple", parent_draft_id="", title=""):
-    """Create a pre-post analyzer draft directly from an already-captured clips/<shortCode>.mp4."""
+def create_draft_from_clip(short_code, workspace_id="aisimple", parent_draft_id="", title="", allow_preview_stub=False, auto_capture_full=True):
+    """
+    Create a pre-post analyzer draft from a verified full-length video+audio clip (`clips/full/<sc>.mp4`).
+    Automatically attempts full-audio capture if only a 3-second muted hover preview exists on disk.
+    """
     sc = _safe_id(short_code, "")
     if not sc:
         raise ValueError("Provide a valid shortCode.")
-    clip_path = CLIPS_DIR / f"{sc}.mp4"
-    if not clip_path.is_file():
-        raise FileNotFoundError(f"Captured clip not found: clips/{sc}.mp4")
-    raw_bytes = clip_path.read_bytes()
-    return save_uploaded_draft(
+    src_meta = media_capture._lookup_post_metadata(sc)
+    exp_dur = float(src_meta.get("duration") or 0.0)
+    resolved = media_capture.resolve_clip_paths(sc, expected_duration=exp_dur)
+
+    if (not resolved["hasFullClip"]) and auto_capture_full:
+        cap = media_capture.capture_video_clip(
+            sc,
+            url=src_meta.get("url") or "",
+            platform=src_meta.get("platform") or "",
+            video_url=src_meta.get("videoUrl") or "",
+            thumb_url=src_meta.get("thumbUrl") or "",
+            require_full=True,
+            expected_duration=exp_dur,
+        )
+        if cap.get("hasFullClip"):
+            resolved = media_capture.resolve_clip_paths(sc, expected_duration=exp_dur)
+
+    clip_path = resolved.get("fullPath")
+    is_stub = False
+    if not clip_path or not Path(clip_path).is_file():
+        if allow_preview_stub and resolved.get("bestPath") and Path(resolved["bestPath"]).is_file():
+            clip_path = Path(resolved["bestPath"])
+            is_stub = True
+        elif resolved.get("isStubOnly"):
+            raise ValueError(
+                f"Clip '{sc}' only has a 3-second muted hover preview on disk (live reel is {exp_dur:.1f}s with audio). "
+                "Configure your signed-in browser in Settings → Media Capture or upload the full MP4 directly."
+            )
+        else:
+            raise FileNotFoundError(f"Full captured clip not found for '{sc}'. Capture full MP4 first.")
+
+    res = save_uploaded_draft_from_file(
+        src_path=clip_path,
         filename=f"{sc}.mp4",
-        raw_bytes=raw_bytes,
         workspace_id=workspace_id,
         parent_draft_id=parent_draft_id,
         title=title or f"Clip {sc}",
+        move_source=False,
     )
+    # Persist source metadata + any valid existing transcript onto the draft record
+    did = res.get("draftId")
+    if did:
+        rec = _load_draft_record(did) or {}
+        rec["sourceShortCode"] = sc
+        rec["expectedDuration"] = exp_dur
+        rec["isPreviewStub"] = is_stub
+        src_tr = str(src_meta.get("transcript") or "").strip()
+        if len(src_tr) >= 12:
+            rec["sourceTranscript"] = src_tr[:12000]
+        _atomic_write_json(_draft_analysis_path(did), rec, mode=0o600)
+    res["sourceShortCode"] = sc
+    res["isPreviewStub"] = is_stub
+    return res
 
 
 def list_drafts(workspace_id="aisimple"):

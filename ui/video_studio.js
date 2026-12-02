@@ -1109,7 +1109,7 @@
 
   function buildMarkdownBreakdown(reel) {
     const bd = reel.breakdown || {};
-    const beats = (bd.beats || []).map((b) => `- **${b.label || "Beat"} (${b.time || "—"}):** ${b.text || ""}`).join("\n");
+    const beats = (bd.beats || []).map((b) => `- **${b.label || "Beat"} (${b.timeRange || b.time || "—"}):** ${b.text || ""}`).join("\n");
     const ev = (bd.idea?.supportingEvidence || []).map((x) => `- ${x}`).join("\n");
     return [
       `# Video Breakdown — @${reel.creator_username}`,
@@ -1438,15 +1438,26 @@
             shortCode: current.shortCode,
             url: current.url || "",
             platform: getPlatform(current),
+            videoUrl: current.videoUrl || "",
             thumbUrl: current.thumbUrl || "",
+            duration: Number(current.duration || current.videoDuration || 0),
+            requireFull: true,
           });
           if (res?.thumbUrl) current.thumb = res.thumbUrl;
-          if (res?.ok && res?.hasClip) {
+          if (res?.ok && res?.hasFullClip) {
             current.hasClip = true;
-            toast("Captured playable MP4 — ready to watch & download!", "success");
+            current.hasFullClip = true;
+            current.isPreviewStub = false;
+            if (res.clipUrl) current.clipUrl = res.clipUrl;
+            toast("Captured full-audio playable MP4 — ready to watch & analyze!", "success");
+            renderOverlay();
+          } else if (res?.ok && res?.hasClip) {
+            current.hasClip = true;
+            current.isPreviewStub = Boolean(res.isPreviewStub);
+            toast(res?.isPreviewStub ? "Only 3s muted preview captured (full audio requires browser cookies or Apify in Settings)" : "Captured playable MP4!", res?.isPreviewStub ? "info" : "success");
             renderOverlay();
           } else {
-            toast(res?.message || "Captured thumbnail preview (MP4 requires source login or unsupported host)", res?.thumbUrl ? "info" : "error");
+            toast(res?.message || "Could not capture full MP4 (configure browser cookies in Settings → Media Capture)", res?.thumbUrl ? "info" : "error");
             renderOverlay();
           }
         } catch (err) {
@@ -1616,16 +1627,22 @@
         watchingFrames = true;
         renderOverlay();
         try {
+          const existingWf = getStudioState().watchFramesCache?.[current.shortCode];
           const res = await apiPost("/api/media/watch-frames", {
             shortCode: current.shortCode,
             reel: current,
+            force: Boolean(existingWf),
           });
           if (res && (res.ok || Array.isArray(res.frames))) {
             const cur = getStudioState();
             updateStudioState({
               watchFramesCache: { ...cur.watchFramesCache, [current.shortCode]: res },
             });
-            toast("Frame-by-frame AI vision analysis complete", "success");
+            if (res.visionInspected) {
+              toast(`Frame-by-frame AI vision complete (${res.engine || "vision"})`, "success");
+            } else {
+              toast(res.visionError ? `Fallback only — vision unavailable: ${res.visionError}` : "Telemetry fallback only (no vision provider inspected frames)", "info");
+            }
           } else {
             throw new Error(res?.message || "No frame analysis returned");
           }
@@ -1746,7 +1763,7 @@
                   <div class="vs-beat-item">
                     <div class="vs-beat-head">
                       <strong>${esc(sanitizeLabel(b.label || "Beat"))}</strong>
-                      <span class="vs-mono-chip">${esc(b.time || "—")}</span>
+                      <span class="vs-mono-chip">${esc(b.timeRange || b.time || "—")}</span>
                     </div>
                     <p>${esc(b.text || "")}</p>
                   </div>`).join("")}
@@ -1880,10 +1897,14 @@
 
           ${wf ? `
             <div class="vs-card-box vs-stack-md">
-              <div class="vs-row-between">
-                <div class="vs-eyebrow">Extracted Keyframes (${frames.length || 6})</div>
-                <span class="vs-pill vs-pill-yellow">✦ AI Vision Watched</span>
+              <div class="vs-row-between vs-wrap">
+                <div class="vs-eyebrow">Extracted Keyframes (${frames.length || 6})${wf.meta?.duration ? ` · ${Number(wf.meta.duration).toFixed(1)}s` : ""}${wf.meta && wf.meta.hasAudio === false ? " · 🔇 No Audio" : wf.meta?.hasAudio ? " · 🔊 Audio Verified" : ""}</div>
+                ${wf.visionInspected
+                  ? `<span class="vs-pill vs-pill-green">✦ ${esc(wf.watchedVideo ? "Watched + Listened" : "AI Vision Inspected")} (${esc(wf.engine || "vision")})</span>`
+                  : `<span class="vs-pill vs-pill-amber" title="${esc(wf.visionError || "Vision provider failed or unavailable")}">⚠ Telemetry Fallback — Vision Not Inspected</span>`}
               </div>
+              ${wf.isPreviewStub ? `<div class="vs-card-box vs-tint-butter"><strong>⚠ 3-second muted hover preview detected:</strong> Full video+audio clip was not available locally. Click <strong>Capture Full MP4</strong> or configure your browser in Settings → Media Capture.</div>` : ""}
+              ${!wf.visionInspected && wf.visionError ? `<div class="vs-muted-xs">Vision note: ${esc(wf.visionError)}</div>` : ""}
               ${wf.summary ? `<p class="vs-muted-body">${esc(sanitizeLabel(wf.summary))}</p>` : ""}
 
               ${frames.length ? `
@@ -1919,7 +1940,7 @@
                       ${wf.shotPacing.paceRating ? `<span class="vs-pill vs-pill-yellow">${esc(String(wf.shotPacing.paceRating).toUpperCase())} PACE</span>` : ""}
                       ${wf.shotPacing.estimatedCutStyle ? `<span class="vs-pill vs-pill-neutral">${esc(sanitizeLabel(wf.shotPacing.estimatedCutStyle))}</span>` : ""}
                     </div>
-                    ${wf.shotPacing.notes ? `<p class="vs-mt-6 vs-muted-body">${esc(sanitizeLabel(wf.shotPacing.notes))}</p>` : ""}
+                    ${(wf.shotPacing.retentionRisk || wf.shotPacing.notes) ? `<p class="vs-mt-6 vs-muted-body">${esc(sanitizeLabel(wf.shotPacing.retentionRisk || wf.shotPacing.notes))}</p>` : ""}
                   ` : `<p class="vs-mt-6 vs-muted-body">${esc(sanitizeLabel(wf.shotPacing || "Standard short-form pacing."))}</p>`}
                 </div>
                 <div class="vs-subcard">
@@ -1939,7 +1960,8 @@
                         <div class="vs-beat-head">
                           <span class="vs-mono-chip">${esc(n.timeLabel || fmtDur(n.sec || 0))}</span>
                         </div>
-                        <p class="vs-mt-4">${esc(sanitizeLabel(n.note || ""))}</p>
+                        <p class="vs-mt-4">${esc(sanitizeLabel(n.visualNote || n.note || ""))}</p>
+                        ${n.onScreenText ? `<div class="vs-muted-xs vs-mt-4">Text: <span class="vs-tag-pill">${esc(sanitizeLabel(n.onScreenText))}</span></div>` : ""}
                       </div>
                     `).join("")}
                   </div>
@@ -2857,8 +2879,8 @@
 
       const audit = st.lastAccountAudit && st.lastAccountAudit.target === reportState.auditTarget
         ? st.lastAccountAudit.result
-        : (st.lastAccountAudit ? st.lastAccountAudit.result : null);
-      const auditLabel = st.lastAccountAudit?.handle || "";
+        : null;
+      const auditLabel = audit ? (st.lastAccountAudit?.handle || "") : "";
 
       const totalScore = Number(audit?.totalScore || 0);
       const scoreTone = totalScore >= 78 ? "vs-score-high" : totalScore >= 58 ? "vs-score-mid" : "vs-score-low";
@@ -6156,6 +6178,21 @@
                   <div class="vs-row-gap-xs vs-wrap">
                     <h2 class="vs-h2">${esc(activeDraft.title || "Untitled Draft")}</h2>
                     <span class="vs-pill vs-pill-neutral">v${esc(String(activeVersionObj.version || 1))}</span>
+                    ${(() => {
+                      const mc = activeVersionObj.modalityCoverage || activeDraft.modalityCoverage || {};
+                      const hasAudioFlag = activeVersionObj.hasAudio ?? activeDraft.meta?.hasAudio;
+                      const durVal = activeVersionObj.duration ?? activeDraft.meta?.duration;
+                      const visOk = Boolean(activeVersionObj.visionInspected ?? activeDraft.visionInspected);
+                      const engLabel = activeVersionObj.engine || activeDraft.engine || "";
+                      const pills = [];
+                      if (durVal) pills.push(`<span class="vs-pill vs-pill-neutral">${Number(durVal).toFixed(1)}s</span>`);
+                      if (hasAudioFlag === true) pills.push(`<span class="vs-pill vs-pill-green">🔊 Audio</span>`);
+                      else if (hasAudioFlag === false) pills.push(`<span class="vs-pill vs-pill-amber">🔇 No Audio Track</span>`);
+                      if (mc.watchedVideo && mc.listenedAudio) pills.push(`<span class="vs-pill vs-pill-green">✦ Watched + Listened (${esc(engLabel)})</span>`);
+                      else if (visOk) pills.push(`<span class="vs-pill vs-pill-blue">👁 Keyframes Inspected (${esc(engLabel)})</span>`);
+                      else if (engLabel) pills.push(`<span class="vs-pill vs-pill-amber" title="${esc(mc.visionError || activeVersionObj.visionError || "")}">⚠ Telemetry/Text Fallback (${esc(engLabel)})</span>`);
+                      return pills.join("");
+                    })()}
                   </div>
                   <div class="vs-muted-xs vs-mt-4">Analyzed ${esc(relDate(activeVersionObj.analyzedAt || activeVersionObj.createdAt || activeDraft.updatedAt || activeDraft.createdAt))}</div>
                 </div>
@@ -6279,20 +6316,32 @@
             ` : `<div class="vs-empty-inline">No keyframe timeline returned for this draft cut.</div>`}
 
             <div class="vs-subcard">
-              <div class="vs-row-between vs-wrap">
-                <div class="vs-eyebrow">Detected Audio Energy Dips (Dead Air / Silence)</div>
-                <span class="vs-pill ${energyDips.length ? "vs-pill-amber" : "vs-pill-green"}">${energyDips.length ? `${energyDips.length} dip${energyDips.length === 1 ? "" : "s"} flagged` : "Clean audio energy"}</span>
-              </div>
-              ${energyDips.length ? `
-                <div class="vs-chip-row vs-mt-8">
-                  ${energyDips.map((d) => {
-                    const start = typeof d.start === "number" ? fmtDur(d.start) : (d.start || "0:00");
-                    const end = typeof d.end === "number" ? fmtDur(d.end) : (d.end || "—");
-                    const dur = d.duration != null ? `${Number(d.duration).toFixed(1)}s` : "";
-                    return `<span class="vs-pill vs-pill-amber">🔇 ${esc(start)} – ${esc(end)}${dur ? ` (${esc(dur)})` : ""}</span>`;
-                  }).join("")}
-                </div>
-              ` : `<div class="vs-muted-sm vs-mt-6">No prolonged silent pauses or energy drops detected in the audio track.</div>`}
+              ${(() => {
+                const hasAud = activeVersionObj.hasAudio ?? activeDraft.meta?.hasAudio;
+                if (hasAud === false) {
+                  return `
+                    <div class="vs-row-between vs-wrap">
+                      <div class="vs-eyebrow">Audio Track &amp; Energy Analysis</div>
+                      <span class="vs-pill vs-pill-amber">🔇 No Audio Stream in File</span>
+                    </div>
+                    <div class="vs-muted-sm vs-mt-6">This file has no audio stream (${activeDraft.meta?.isPreviewStub ? "3-second muted hover preview stub" : "video-only track"}). Capture the full-audio clip or upload an MP4/MOV with audio to analyze vocal energy, WPM, and silence dips.</div>`;
+                }
+                return `
+                  <div class="vs-row-between vs-wrap">
+                    <div class="vs-eyebrow">Detected Audio Energy Dips (Dead Air / Silence)</div>
+                    <span class="vs-pill ${energyDips.length ? "vs-pill-amber" : "vs-pill-green"}">${energyDips.length ? `${energyDips.length} dip${energyDips.length === 1 ? "" : "s"} flagged` : "Continuous audio energy"}</span>
+                  </div>
+                  ${energyDips.length ? `
+                    <div class="vs-chip-row vs-mt-8">
+                      ${energyDips.map((d) => {
+                        const start = typeof d.start === "number" ? fmtDur(d.start) : (d.start || "0:00");
+                        const end = typeof d.end === "number" ? fmtDur(d.end) : (d.end || "—");
+                        const dur = d.duration != null ? `${Number(d.duration).toFixed(1)}s` : "";
+                        return `<span class="vs-pill vs-pill-amber">🔇 ${esc(start)} – ${esc(end)}${dur ? ` (${esc(dur)})` : ""}</span>`;
+                      }).join("")}
+                    </div>
+                  ` : `<div class="vs-muted-sm vs-mt-6">No prolonged silent pauses (&ge;0.6s) detected in the verified audio track.</div>`}`;
+              })()}
             </div>
           </section>
 

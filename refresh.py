@@ -26,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 CLIPS = ROOT / "clips"
+CLIPS_PREVIEWS = CLIPS / "previews"
 THUMBS = ROOT / "thumbs"
 
 from catalog import ALL, select_creators
@@ -37,10 +38,7 @@ SCOPE = os.environ.get("OUTLIER_SCOPE", ALL)
 CREATORS = [c["handle"] for c in select_creators(CONFIG, SCOPE)]
 
 from serve import load_env_token
-APIFY_TOKEN = os.environ.get("APIFY_TOKEN") or load_env_token()
-if not APIFY_TOKEN:
-    print("ERROR: APIFY_TOKEN env var required")
-    sys.exit(1)
+APIFY_TOKEN = os.environ.get("APIFY_TOKEN") or load_env_token() or ""
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 WINDOW_DAYS = 28
@@ -149,6 +147,8 @@ REEL_FIELDS = [
     "displayUrl", "videoUrl", "musicInfo", "transcript",
     "ownerUsername", "ownerFullName",
     "inputUrl", "coauthorProducers",
+    "isSponsored", "paidPartnership", "brandedContentTagInfo",
+    "sponsorUsers", "productType", "taggedUsers",
 ]
 
 
@@ -289,7 +289,8 @@ def extract_clip(post):
     url = post.get("videoUrl")
     if not sc or not url:
         return (sc or "?", "skip")
-    out = CLIPS / f"{sc}.mp4"
+    CLIPS_PREVIEWS.mkdir(parents=True, exist_ok=True)
+    out = CLIPS_PREVIEWS / f"{sc}.mp4"
     if out.exists() and out.stat().st_size > 0:
         return (sc, "have")
     cmd = [
@@ -315,7 +316,7 @@ def extract_clip(post):
 
 
 def extract_all_clips():
-    CLIPS.mkdir(parents=True, exist_ok=True)
+    CLIPS_PREVIEWS.mkdir(parents=True, exist_ok=True)
     all_posts = []
     for handle in CREATORS:
         all_posts.extend(load_existing_posts(handle))
@@ -363,6 +364,9 @@ def main():
     if not CREATORS:
         print("No tracked creators in this list; no Apify calls made.")
         return
+    if not APIFY_TOKEN:
+        print("ERROR: APIFY_TOKEN env var required")
+        sys.exit(1)
     if not load_key():
         raise RuntimeError("Configure TOKSCRIPT_API_KEY before refreshing; Apify transcription is disabled.")
     print(f"=== refresh started · {datetime.now().isoformat()} ===")

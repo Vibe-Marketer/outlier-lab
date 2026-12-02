@@ -1121,15 +1121,32 @@ app.post('/api/media/watch-frames', async (req, res) => {
     return res.status(400).json({ ok: false, message: 'Provide a shortCode.' });
   }
   const reel = req.body?.reel && typeof req.body.reel === 'object' ? req.body.reel : {};
-  const framesDir = path.join(__dirname, 'data', 'frames', shortCode);
+  const thumbsFramesDir = path.join(__dirname, 'thumbs', 'frames');
   let frames = [];
   try {
-    const files = await fs.readdir(framesDir);
+    const files = await fs.readdir(thumbsFramesDir);
     frames = files
-      .filter((f) => /\.(?:jpe?g|png|webp)$/i.test(f))
+      .filter((f) => f.startsWith(`${shortCode}_v`) && /\.(?:jpe?g|png|webp)$/i.test(f))
       .sort()
-      .map((f) => `/data/frames/${encodeURIComponent(shortCode)}/${encodeURIComponent(f)}`);
+      .map((f, idx) => ({
+        index: idx + 1,
+        sec: idx * 3,
+        timeLabel: `0:${String(idx * 3).padStart(2, '0')}`,
+        url: `thumbs/frames/${encodeURIComponent(f)}`,
+      }));
   } catch {}
+
+  if (!frames.length) {
+    return res.status(503).json({
+      ok: false,
+      shortCode,
+      frames: [],
+      visionInspected: false,
+      mediaInspected: false,
+      visionError: 'Frame extraction requires Local Studio (:4747) or an online paired Local Bridge device with ffmpeg.',
+      message: 'No extracted keyframes available on serverless cloud host. Connect Local Bridge or open Local Studio (:4747) to extract and inspect real video frames.',
+    });
+  }
 
   const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
   try {
@@ -1139,26 +1156,44 @@ app.post('/api/media/watch-frames', async (req, res) => {
       routingConfig: config.aiRouting,
       ...ctx,
       system:
-        'You are a short-form visual pacing auditor. Return concise JSON: { "summary": string, "visualHook": string, "pacingNotes": string[], "improvements": string[] }.',
+        'You are a short-form visual pacing auditor. Return strictly valid JSON: { "summary": string, "visualHooks": string[], "onScreenText": string[], "shotPacing": { "paceRating": "fast"|"medium"|"slow", "estimatedCutStyle": string, "retentionRisk": string }, "visualProof": string[], "frameNotes": [{ "index": number, "sec": number, "timeLabel": string, "visualNote": string }] }.',
       prompt: `Review visual story beats for clip "${shortCode}" (${frames.length} extracted frames).\nCaption: ${String(
         reel.caption || ''
       ).slice(0, 800)}\nTranscript: ${String(reel.transcript || '').slice(0, 2000)}`,
       jsonMode: true,
     });
     const parsed = extractJsonFromText(out.text) || { summary: out.text };
+    const visionInspected = Boolean(out.visionInspected);
+    const frameNotes = frames.map((f, idx) => {
+      const src = Array.isArray(parsed.frameNotes) && parsed.frameNotes[idx] ? parsed.frameNotes[idx] : {};
+      const txt = String(src.visualNote || src.note || 'Keyframe metadata reviewed (connect multimodal vision provider for pixel inspection).');
+      return { ...f, visualNote: txt, note: txt, onScreenText: String(src.onScreenText || '') };
+    });
+    const sp = parsed.shotPacing && typeof parsed.shotPacing === 'object' ? parsed.shotPacing : {};
+    const risk = String(sp.retentionRisk || sp.notes || '');
     return res.json({
       ok: true,
       shortCode,
       frames,
       engine: out.engine,
+      visionInspected,
+      visionError: visionInspected ? '' : 'Serverless text fallback used — pixels were not directly inspected.',
+      summary: String(parsed.summary || ''),
+      visualHooks: Array.isArray(parsed.visualHooks) ? parsed.visualHooks : [],
+      onScreenText: Array.isArray(parsed.onScreenText) ? parsed.onScreenText : [],
+      shotPacing: { paceRating: String(sp.paceRating || 'medium'), estimatedCutStyle: String(sp.estimatedCutStyle || ''), retentionRisk: risk, notes: risk },
+      visualProof: Array.isArray(parsed.visualProof) ? parsed.visualProof : [],
+      frameNotes,
       visualAudit: parsed,
     });
   } catch (err) {
-    return res.status(frames.length ? 200 : 503).json({
-      ok: Boolean(frames.length),
+    return res.status(503).json({
+      ok: false,
       shortCode,
       frames,
-      message: String(err?.message || 'Visual frame audit unavailable — connect Local Bridge or configure an AI backup key.'),
+      visionInspected: false,
+      visionError: String(err?.message || 'Vision provider unavailable'),
+      message: String(err?.message || 'Visual frame audit unavailable — connect Local Bridge or configure an AI provider in Settings.'),
     });
   }
 });
@@ -1633,20 +1668,33 @@ app.post('/api/analyzer/run', async (req, res) => {
   const scriptHint = String(data.scriptHint || '').trim().slice(0, 6000);
   draft.title = title;
 
+  const analysisMode = String(data.analysisMode || data.mode || 'organic').trim().toLowerCase() === 'ad' ? 'ad' : 'organic';
   const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
   const brain = (data.workspaceBrain && typeof data.workspaceBrain === 'object' ? data.workspaceBrain : null) || (await loadBrain(wsId));
   const brainText = formatBrainContext(brain);
 
+  // Refuse to fabricate frame-by-frame or audio telemetry scores when running media-blind without a script/transcript
+  if (!scriptHint && !latestVer.transcript) {
+    return res.status(422).json({
+      ok: false,
+      mediaInspected: false,
+      visionInspected: false,
+      message:
+        'Media-blind analysis blocked: the serverless Node endpoint cannot decode raw MP4 video/audio streams directly. Connect your Local Bridge (with Aside Browser / ffmpeg) or open Local Studio (:4747) to watch & listen to the real video file, or provide a script/transcript brief for script-only review.',
+    });
+  }
+
   const system = [
-    'You are Outlier Lab Reel Analyzer. Audit this unposted short-form video cut and return STRICTLY VALID JSON with keys:',
-    '{ "overallScore": number (0-100), "verdict": string, "summary": string, "dimensions": { "hook": number, "pacing": number, "audio": number, "visuals": number, "cta": number }, "predictedViewsRange": { "low": number, "high": number, "confidence": "Low"|"Medium"|"High", "rationale": string }, "timeline": [{ "sec": number, "timeLabel": string, "score": number, "status": "Strong"|"Watch"|"Dip", "note": string }], "energyDips": [], "fixBeforePosting": [{ "priority": "P1 High"|"P2 Medium", "timestamp": string, "issue": string, "fix": string }], "rewrittenHooks": [string, string, string], "rewrittenCtas": [string, string], "onScreenText": [string] }',
+    `You are Outlier Lab ${analysisMode === 'ad' ? 'Ads-Only Creative Analyzer' : 'Organic Reel Analyzer'}.`,
+    'IMPORTANT: You are auditing the provided script/brief ONLY (video/audio pixels were NOT decoded on this serverless node). State clearly that visual/audio telemetry requires Local Studio or Local Bridge + Aside Browser. Return STRICTLY VALID JSON with canonical keys:',
+    '{ "overallScore": number (0-100), "summary": string, "scores": { "hook": number, "pacing": number, "audio": number, "visuals": number, "cta": number }, "predictedViewsRange": { "low": number, "high": number, "confidence": "low"|"medium"|"high", "rationale": string }, "timeline": [{ "sec": number, "timeLabel": string, "score": number, "status": "strong"|"watch"|"dip", "note": string }], "fixesBeforePosting": [{ "priority": number, "timestamp": string, "issue": string, "fix": string }], "rewrittenHooks": [string, string, string], "rewrittenCtas": [string, string], "onScreenTextDetected": [string] }',
     brainText ? `\nWorkspace Context:\n${brainText}` : '',
   ]
     .filter(Boolean)
     .join('\n');
 
   const sizeMb = ((Number(latestVer.fileSize) || 0) / (1024 * 1024)).toFixed(1);
-  const prompt = `Analyze draft "${title}" (v${latestVer.version}, file "${latestVer.originalName || latestVer.filename}", ${sizeMb} MB).${scriptHint ? `\nScript / Goal Hint:\n${scriptHint}` : ''}`;
+  const prompt = `Analyze ${analysisMode === 'ad' ? 'PAID AD' : 'ORGANIC REEL'} script/brief "${title}" (v${latestVer.version}, file "${latestVer.originalName || latestVer.filename}", ${sizeMb} MB).\nScript / Transcript:\n${scriptHint || latestVer.transcript}`;
 
   try {
     const out = await runTextCompletion({
@@ -1658,28 +1706,48 @@ app.post('/api/analyzer/run', async (req, res) => {
       ...ctx,
     });
     const parsed = extractJsonFromText(out.text);
-    const analysis =
-      parsed && typeof parsed === 'object'
-        ? parsed
-        : {
-            overallScore: 78,
-            verdict: 'Needs Hook Polish',
-            summary: out.text,
-            dimensions: { hook: 76, pacing: 80, audio: 78, visuals: 78, cta: 75 },
-            predictedViewsRange: { low: 8000, high: 45000, confidence: 'Medium', rationale: 'Based on draft brief & pacing structure.' },
-            timeline: [{ sec: 0, timeLabel: '0:00', score: 78, status: 'Watch', note: out.text.slice(0, 160) }],
-            energyDips: [],
-            fixBeforePosting: [],
-            rewrittenHooks: [],
-            rewrittenCtas: [],
-            onScreenText: [],
-          };
+    const rawScores = (parsed && (parsed.scores || parsed.dimensions)) || {};
+    const normScores = {
+      hook: Number(rawScores.hook ?? 70),
+      pacing: Number(rawScores.pacing ?? 70),
+      audio: Number(rawScores.audio ?? 0),
+      visuals: Number(rawScores.visuals ?? 0),
+      cta: Number(rawScores.cta ?? 70),
+    };
+    const analysis = {
+      overallScore: Number(parsed?.overallScore ?? 70),
+      scores: normScores,
+      summary: String(parsed?.summary || out.text || '').slice(0, 600),
+      predictedViewsRange: parsed?.predictedViewsRange || {
+        low: 1000,
+        high: 5000,
+        confidence: 'low',
+        rationale: 'Script-only serverless estimate — run via Local Studio or Bridge + Aside for real Watch+Listen calibration.',
+      },
+      timeline: Array.isArray(parsed?.timeline) ? parsed.timeline : [],
+      fixesBeforePosting: Array.isArray(parsed?.fixesBeforePosting)
+        ? parsed.fixesBeforePosting
+        : Array.isArray(parsed?.fixBeforePosting)
+          ? parsed.fixBeforePosting
+          : [],
+      rewrittenHooks: Array.isArray(parsed?.rewrittenHooks) ? parsed.rewrittenHooks : [],
+      rewrittenCtas: Array.isArray(parsed?.rewrittenCtas) ? parsed.rewrittenCtas : [],
+      onScreenTextDetected: Array.isArray(parsed?.onScreenTextDetected)
+        ? parsed.onScreenTextDetected
+        : Array.isArray(parsed?.onScreenText)
+          ? parsed.onScreenText
+          : [],
+      analysisMode,
+    };
 
     const nowIso = new Date().toISOString();
     latestVer.analysis = analysis;
     latestVer.analyzedAt = nowIso;
-    latestVer.engine = out.engine;
+    latestVer.engine = `${out.engine} (script-only)`;
+    latestVer.visionInspected = false;
+    latestVer.mediaInspected = false;
     draft.overallScore = analysis.overallScore ?? draft.overallScore;
+    draft.analysisMode = analysisMode;
     draft.updatedAt = nowIso;
     await saveDraftsIndex(drafts);
 
@@ -1687,14 +1755,26 @@ app.post('/api/analyzer/run', async (req, res) => {
       ok: true,
       draftId: draft.draftId,
       version: latestVer.version,
-      engine: out.engine,
+      analysisMode,
+      engine: latestVer.engine,
+      visionInspected: false,
+      mediaInspected: false,
+      modalityCoverage: {
+        watchedVideo: false,
+        listenedAudio: false,
+        visionInspected: false,
+        framesInspected: 0,
+        hasAudio: false,
+        engine: latestVer.engine,
+        visionError: 'Serverless script-only pass (connect Local Bridge + Aside Browser for full video+audio Watch+Listen).',
+      },
       draft,
       analysis,
     });
   } catch (err) {
     res.status(503).json({
       ok: false,
-      message: String(err?.message || 'Draft analysis failed — connect Local Bridge or configure a backup AI provider.'),
+      message: String(err?.message || 'Draft analysis failed — connect Local Bridge or configure an AI provider in Settings.'),
     });
   }
 });
