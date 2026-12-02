@@ -789,12 +789,24 @@
     };
   }
 
-  function getWorkspaceRows() {
-    const st = getStudioState();
-    const base = typeof OL.getWorkspaceRows === "function" ? (OL.getWorkspaceRows() || []) : [];
-    const removed = new Set(st.removedCreators.map((h) => String(h).toLowerCase().replace(/^@/, "")));
+  function getWorkspaceRowsFor(wsOverride) {
+    const ws = wsOverride || activeWorkspace();
+    const wsId = (ws && ws.id) || "aisimple";
+    let st;
+    if (!wsOverride || wsId === activeWorkspaceId()) {
+      st = getStudioState();
+    } else {
+      try {
+        const raw = localStorage.getItem("ol_vs_state_" + wsId);
+        st = raw ? JSON.parse(raw) : {};
+      } catch {
+        st = {};
+      }
+    }
+    const base = typeof OL.getWorkspaceRows === "function" ? (OL.getWorkspaceRows(ws) || []) : [];
+    const removed = new Set((st.removedCreators || []).map((h) => String(h).toLowerCase().replace(/^@/, "")));
     const map = new Map();
-    [...st.addedVideos, ...base].forEach((r) => {
+    [...(st.addedVideos || []), ...base].forEach((r) => {
       if (!r) return;
       const norm = normalizeRow(r, st.breakdownOverrides);
       if (removed.has(norm.creator_handle.toLowerCase())) return;
@@ -802,6 +814,14 @@
     });
     return Array.from(map.values());
   }
+
+  function getWorkspaceRows() {
+    return getWorkspaceRowsFor(null);
+  }
+
+  OL.getStudioVideoCount = function (wsOverride) {
+    return getWorkspaceRowsFor(wsOverride).length;
+  };
 
   function getWorkspaceCreators() {
     const st = getStudioState();
@@ -841,8 +861,9 @@
   }
 
   function isAiAnalyzed(reel) {
-    const eng = (reel?.breakdown?.engine || "").toLowerCase();
-    return ["claude", "codex", "anthropic_api", "openai_api"].includes(eng);
+    const eng = String(reel?.breakdown?.engine || reel?.aiEngine || "").trim().toLowerCase();
+    if (!eng || eng === "heuristic" || eng === "local" || eng === "fallback" || eng === "none") return false;
+    return true;
   }
 
   /* ───────────────────────────── COLLECTIONS TAXONOMY ────────────────────── */
@@ -1290,7 +1311,7 @@
             <label class="vs-field">
               <span>AI Deep Breakdown</span>
               <select id="vs-url-provider">
-                <option value="auto">Auto Deep AI Breakdown (Claude → Codex)</option>
+                <option value="auto">Auto Deep AI Breakdown (24/7 Bridge → Cloud AI)</option>
                 <option value="">Fast Metadata + Instant Breakdown</option>
                 <option value="claude">Run Claude Deep Breakdown</option>
                 <option value="codex">Run Codex Deep Breakdown</option>
@@ -1634,8 +1655,8 @@
           <div class="vs-bd-grid">
             <aside class="vs-bd-left">
               <div class="vs-bd-media">
-                ${current.hasClip
-                  ? `<video controls playsinline preload="metadata" poster="${esc(thumb)}" src="clips/${esc(current.shortCode)}.mp4"></video>`
+                ${(current.hasClip || current.clipUrl)
+                  ? `<video controls playsinline preload="metadata" poster="${esc(thumb)}" src="${esc(current.clipUrl || current.videoUrl || `clips/${current.shortCode}.mp4`)}"></video>`
                   : thumb
                     ? `<img src="${esc(thumb)}" alt="" /><button type="button" class="vs-capture-overlay-btn" id="vs-stage-capture">⬇ Capture Playable Video (MP4)</button>`
                     : `<div class="vs-thumb-fallback vs-thumb-poster" style="display:flex"><span class="vs-poster-eyebrow">@${esc(current.creator_username)}</span><span class="vs-poster-quote">“${esc((current.hook || current.caption || "").slice(0, 90))}”</span><button type="button" class="vs-btn vs-btn-primary vs-btn-xs vs-mt-8" id="vs-stage-capture">⬇ Capture Video &amp; Preview</button></div>`
@@ -1660,8 +1681,8 @@
                 <button type="button" class="vs-action-btn vs-action-primary" id="vs-act-script">
                   <span>✦ Create Script</span><kbd>C</kbd>
                 </button>
-                ${current.hasClip
-                  ? `<a class="vs-action-btn" id="vs-act-download" href="clips/${esc(current.shortCode)}.mp4" download="${esc(current.creator_username)}_${esc(current.shortCode)}.mp4" style="text-decoration:none"><span>⬇ Download Video (MP4)</span><kbd>MP4</kbd></a>`
+                ${(current.hasClip || current.clipUrl)
+                  ? `<a class="vs-action-btn" id="vs-act-download" href="${esc(current.clipUrl || current.videoUrl || `clips/${current.shortCode}.mp4`)}" download="${esc(current.creator_username)}_${esc(current.shortCode)}.mp4" style="text-decoration:none"><span>⬇ Download Video (MP4)</span><kbd>MP4</kbd></a>`
                   : `<button type="button" class="vs-action-btn" id="vs-act-capture"><span>⬇ Capture Video (MP4)</span><kbd>V</kbd></button>`
                 }
                 <button type="button" class="vs-action-btn ${isShort ? "is-active" : ""}" id="vs-act-shortlist">
@@ -1744,6 +1765,7 @@
 
       const stepVideo = (delta) => {
         if (allRows.length <= 1) return;
+        stopDeepAiProgressTrackers();
         idx = (idx + delta + allRows.length) % allRows.length;
         current = allRows[idx];
         liveSeoData = null;
@@ -1821,6 +1843,8 @@
 
       const doDeepAi = async () => {
         if (analyzingDeepAi) return;
+        const reqShortCode = current.shortCode;
+        const reqReel = { ...current };
         stopDeepAiProgressTrackers();
         analyzingDeepAi = true;
         deepAiNotice = "";
@@ -1834,7 +1858,7 @@
         deepAiProgressTimer = setInterval(syncDeepAiProgressDom, 1000);
         if (typeof OL.on === "function") {
           deepAiJobUnsub = OL.on("ai:job-progress", (ev) => {
-            if (!ev || !analyzingDeepAi) return;
+            if (!ev || !analyzingDeepAi || current.shortCode !== reqShortCode) return;
             if (ev.path && !String(ev.path).includes("/api/ai/breakdown")) return;
             const host = ev.deviceName || ev.provider || "";
             if (host) {
@@ -1852,29 +1876,40 @@
         try {
           const ws = activeWorkspace();
           const res = await apiPost("/api/ai/breakdown", {
-            shortCode: current.shortCode,
+            shortCode: reqShortCode,
+            workspaceId: ws.id,
             provider: "auto",
             workspaceProfile: ws,
-            reel: current,
+            brain: getBrain(),
+            reel: reqReel,
           });
           if (res && res.breakdown) {
-            const normalizedBd = normalizeBreakdownData(res.breakdown, current);
-            persistUpdatedReel({ ...current, breakdown: normalizedBd });
-            stopDeepAiProgressTrackers();
-            analyzingDeepAi = false;
-            flashUpdated = true;
-            deepAiNotice = `Deep AI Breakdown updated across all 6 tabs (${normalizedBd.engine || res.engine || "AI"})`;
-            toast(deepAiNotice, "success");
-            renderOverlay();
-            const rightPane = document.getElementById("vs-bd-right");
-            if (rightPane && typeof rightPane.scrollTo === "function") {
-              rightPane.scrollTo({ top: 0, behavior: "smooth" });
+            const normalizedBd = normalizeBreakdownData(res.breakdown, reqReel);
+            if (current.shortCode === reqShortCode) {
+              persistUpdatedReel({ ...current, breakdown: normalizedBd, aiEngine: normalizedBd.engine || res.engine || "" });
+              stopDeepAiProgressTrackers();
+              analyzingDeepAi = false;
+              flashUpdated = true;
+              deepAiNotice = `Deep AI Breakdown updated across all 6 tabs (${normalizedBd.engine || res.engine || "AI"})`;
+              toast(deepAiNotice, "success");
+              renderOverlay();
+              const rightPane = document.getElementById("vs-bd-right");
+              if (rightPane && typeof rightPane.scrollTo === "function") {
+                rightPane.scrollTo({ top: 0, behavior: "smooth" });
+              }
+              setTimeout(() => { flashUpdated = false; }, 1800);
+            } else {
+              // User stepped to another video while request finished — still persist silently for original reel
+              const curSt = getStudioState();
+              updateStudioState({
+                breakdownOverrides: { ...curSt.breakdownOverrides, [reqShortCode]: normalizedBd },
+              });
             }
-            setTimeout(() => { flashUpdated = false; }, 1800);
           } else {
             throw new Error("No breakdown returned from server");
           }
         } catch (err) {
+          if (current.shortCode !== reqShortCode) return;
           stopDeepAiProgressTrackers();
           analyzingDeepAi = false;
           deepAiError = readableText(err, "AI breakdown failed — verify your AI Engine & Bridge connection in Settings.");
@@ -1901,21 +1936,28 @@
             duration: Number(current.duration || current.videoDuration || 0),
             requireFull: true,
           });
-          if (res?.thumbUrl) current.thumb = res.thumbUrl;
+          let changed = false;
+          if (res?.thumbUrl) { current.thumb = res.thumbUrl; current.thumbUrl = res.thumbUrl; changed = true; }
+          if (res?.videoUrl) { current.videoUrl = res.videoUrl; changed = true; }
+          if (res?.transcript && !current.transcript) { current.transcript = res.transcript; changed = true; }
           if (res?.ok && res?.hasFullClip) {
             current.hasClip = true;
             current.hasFullClip = true;
             current.isPreviewStub = false;
             if (res.clipUrl) current.clipUrl = res.clipUrl;
+            persistUpdatedReel(current);
             toast("Captured full-audio playable MP4 — ready to watch & analyze!", "success");
             renderOverlay();
           } else if (res?.ok && res?.hasClip) {
             current.hasClip = true;
             current.isPreviewStub = Boolean(res.isPreviewStub);
-            toast(res?.isPreviewStub ? "Only 3s muted preview captured (full audio requires browser cookies or Apify in Settings)" : "Captured playable MP4!", res?.isPreviewStub ? "info" : "success");
+            if (res.clipUrl) current.clipUrl = res.clipUrl;
+            persistUpdatedReel(current);
+            toast(res?.isPreviewStub ? "Only 3s muted preview captured (full audio requires Media Capture cookies or 24/7 Bridge in Settings)" : "Captured playable MP4!", res?.isPreviewStub ? "info" : "success");
             renderOverlay();
           } else {
-            toast(res?.message || "Could not capture full MP4 (configure browser cookies in Settings → Media Capture)", res?.thumbUrl ? "info" : "error");
+            if (changed) persistUpdatedReel(current);
+            toast(res?.message || "Preview metadata refreshed. Connect your 24/7 Bridge in Settings for full MP4 Watch+Listen capture.", res?.thumbUrl || res?.captured ? "info" : "error");
             renderOverlay();
           }
         } catch (err) {
@@ -2107,7 +2149,7 @@
             throw new Error(res?.message || "No frame analysis returned");
           }
         } catch (err) {
-          toast(err.message || "AI vision watch failed — check local server", "error");
+          toast(err.message || "AI vision watch failed — check your AI Engine & Bridge in Settings", "error");
         } finally {
           watchingFrames = false;
           renderOverlay();
@@ -2263,6 +2305,7 @@
     if (tab === "idea") {
       const idea = bd.idea || {};
       const evidence = toCleanStringArray(idea.supportingEvidence || idea.evidence);
+      const aiRemixes = toCleanStringArray(idea.remixes);
       const uniqueAngle = firstNonEmpty(idea.uniqueAngle, idea.coreAngle, "Direct, focused angle tailored for short-form retention.");
       const ideaSeed = firstNonEmpty(idea.ideaSeed, idea.coreAngle, reel.hook, reel.caption, "Core video thesis");
       const commonBelief = firstNonEmpty(idea.commonBelief, "Most viewers default to the obvious surface approach.");
@@ -2295,6 +2338,11 @@
               ? `<ul class="vs-bullet-list">${evidence.map((e) => `<li>${esc(sanitizeLabel(e))}</li>`).join("")}</ul>`
               : `<p class="vs-muted-sm">Run Deep AI Breakdown to extract specific proof points.</p>`}
           </div>
+          ${aiRemixes.length ? `
+            <div class="vs-card-box vs-span-2 vs-tint-butter">
+              <div class="vs-eyebrow">Personalized Founder Remixes</div>
+              <ul class="vs-bullet-list">${aiRemixes.map((rmx) => `<li>${esc(sanitizeLabel(rmx))}</li>`).join("")}</ul>
+            </div>` : ""}
         </div>`;
     }
 
@@ -2338,6 +2386,8 @@
       const category = firstNonEmpty(fmt.category, fmt.format, "Breakdown Explainer");
       const description = firstNonEmpty(fmt.description, fmt.structure, "Structured explanation pairing a clear hook with concrete proof and takeaway.");
       const analysis = firstNonEmpty(fmt.analysis, fmt.whyItWorks, "Maintains momentum by pairing a fast opener with concrete examples.");
+      const sa = bd.storyAudit && typeof bd.storyAudit === "object" ? bd.storyAudit : null;
+      const saElements = sa && Array.isArray(sa.elements) ? sa.elements : [];
       return `
         <div class="vs-stack-md">
           <div class="vs-card-box">
@@ -2354,6 +2404,33 @@
                 ${tactics.map((t) => `<span class="vs-pill vs-pill-neutral">${esc(sanitizeLabel(t))}</span>`).join("")}
               </div>` : ""}
           </div>
+          ${sa && (saElements.length || sa.characterRewrite || sa.verdict) ? `
+            <div class="vs-card-box vs-stack-sm">
+              <div class="vs-row-between vs-wrap">
+                <div class="vs-eyebrow">Magnetic Story Audit</div>
+                ${sa.score != null ? `<span class="vs-pill vs-pill-yellow">Score: ${esc(String(sa.score))}/100</span>` : ""}
+              </div>
+              ${sa.verdict ? `<p class="vs-muted-body">${esc(sanitizeLabel(sa.verdict))}</p>` : ""}
+              ${saElements.length ? `
+                <div class="vs-check-list">
+                  ${saElements.map((el) => {
+                    const ok = el && (el.present === true || el.pass === true || Number(el.score) >= 7);
+                    return `
+                      <div class="vs-check-row">
+                        <span class="vs-check-dot ${ok ? "pass" : "fail"}">${ok ? "✓" : "!"}</span>
+                        <div>
+                          <strong>${esc(sanitizeLabel(el?.name || el?.element || "Story Element"))}</strong>
+                          ${el?.note || el?.evidence || el?.fix ? `<div class="vs-muted-sm">${esc(sanitizeLabel(el.note || el.evidence || el.fix))}</div>` : ""}
+                        </div>
+                      </div>`;
+                  }).join("")}
+                </div>` : ""}
+              ${sa.characterRewrite ? `
+                <div class="vs-subcard vs-mt-6">
+                  <div class="vs-eyebrow">Founder Character Rewrite</div>
+                  <p class="vs-mt-4">${esc(sanitizeLabel(sa.characterRewrite))}</p>
+                </div>` : ""}
+            </div>` : ""}
         </div>`;
     }
 
@@ -2483,11 +2560,18 @@
               <span class="vs-pill vs-pill-yellow">${esc(sanitizeLabel(firstNonEmpty(vis.visualHook, "Move In Frame")))}</span>
               <div class="vs-eyebrow vs-mt-14">Pacing &amp; Shot Notes</div>
               <p>${esc(sanitizeLabel(firstNonEmpty(vis.pacingNote, vis.pacing, "Refresh visual energy every 2.5–4 seconds with punch-in cuts or graphic callouts.")))}</p>
-              ${Array.isArray(vis.textCues) && vis.textCues.length ? `
+              ${(() => {
+                const cues = Array.isArray(vis.textCues)
+                  ? vis.textCues.filter((c) => c != null && String(c).trim())
+                  : (typeof vis.textCues === "string" && vis.textCues.trim()
+                      ? vis.textCues.split(/\s*[•|;\n]\s*/).map((s) => s.trim()).filter(Boolean)
+                      : []);
+                return cues.length ? `
                 <div class="vs-eyebrow vs-mt-14">On-Screen Text Cues</div>
                 <div class="vs-chip-row vs-mt-6">
-                  ${vis.textCues.map((c) => `<span class="vs-tag-pill">${esc(sanitizeLabel(c))}</span>`).join("")}
-                </div>` : ""}
+                  ${cues.map((c) => `<span class="vs-tag-pill">${esc(sanitizeLabel(c))}</span>`).join("")}
+                </div>` : "";
+              })()}
             </div>
           </div>
         </div>`;
@@ -2557,13 +2641,21 @@
           const title = (item && item.name ? item.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ") : "ZeroDrive Video");
           const res = await apiPost("/api/zerodrive/import-video", {
             ...ref,
+            drive_id: (ref && ref.drive_id) || (item && item.drive_id) || "primary",
             workspaceId: ws.id,
+            analysisMode: analyzerState.analysisMode || "organic",
             title,
           });
           if (res && res.draftId) {
-            analyzerState.loadedOnce = false;
+            if (res.draft) {
+              upsertAnalyzerDraft(ws.id, res.draft);
+            }
+            analyzerState.wsId = ws.id;
             analyzerState.selectedDraftId = res.draftId;
+            analyzerState.selectedVersion = res.version || res.draft?.latestVersion || 1;
             analyzerState.mode = "report";
+            analyzerState.preserveSelectionOnce = true;
+            analyzerState.loadedOnce = false;
           }
           toast(`Imported "${title}" from ZeroDrive (zero re-upload)`, "success");
           OL.navigate("analyzer");
@@ -3152,8 +3244,6 @@
                 <option value="facebook" ${f.platform === "facebook" ? "selected" : ""}>Facebook</option>
               </select>
             </label>
-
-            <button type="button" class="vs-btn vs-btn-ghost vs-btn-full" id="vs-f-reset-bottom">Reset Filters</button>
           </aside>
 
           <section class="vs-finder-grid-wrap">
@@ -4008,7 +4098,11 @@
       container.querySelectorAll("[data-coach-del]").forEach((btn) => btn.addEventListener("click", async () => {
         const pid = btn.getAttribute("data-coach-del");
         try {
-          await fetch(`/api/coach/predictions/${encodeURIComponent(pid)}?workspace=${encodeURIComponent(activeWorkspace().id)}`, { method: "DELETE" });
+          const delRes = await fetch(`/api/coach/predictions/${encodeURIComponent(pid)}?workspace=${encodeURIComponent(activeWorkspace().id)}`, { method: "DELETE" });
+          const delBody = await delRes.json().catch(() => ({}));
+          if (!delRes.ok || delBody.ok === false) {
+            throw new Error(delBody.message || `Delete failed (HTTP ${delRes.status})`);
+          }
           toast("Blind prediction removed");
           coachUiState.loadedWs = null;
           await refreshCoachState(activeWorkspace().id, container);
@@ -4175,12 +4269,32 @@
 
   const ideaState = { bucket: "inbox", q: "", sort: "outlier", selectedCode: null };
 
+  function preserveInputFocus(container, inputId, renderFn) {
+    const prev = container.querySelector(`#${inputId}`);
+    const selStart = prev ? prev.selectionStart : null;
+    const selEnd = prev ? prev.selectionEnd : null;
+    renderFn();
+    const next = container.querySelector(`#${inputId}`);
+    if (next) {
+      next.focus();
+      try {
+        if (selStart !== null && selEnd !== null) next.setSelectionRange(selStart, selEnd);
+        else {
+          const len = next.value.length;
+          next.setSelectionRange(len, len);
+        }
+      } catch (_) {}
+    }
+  }
+
   function buildNicheRemixes(reel) {
     const ws = activeWorkspace();
     const brain = getBrain();
     const avatar = (brain.avatars && brain.avatars[0]?.name) || ws.name || "your audience";
     const offer = (brain.offers && brain.offers[0]?.name) || ws.tagline || "your core offer";
     const bd = reel.breakdown || {};
+    const aiRemixes = toCleanStringArray(bd.idea?.remixes);
+    if (aiRemixes.length) return aiRemixes.slice(0, 5);
     const fmt = sanitizeLabel(bd.format?.category || "Breakdown Explainer");
     const topic = sanitizeLabel(bd.idea?.topic || "Strategy");
     return [
@@ -4263,7 +4377,10 @@
       </div>`;
 
     container.querySelectorAll("[data-idea-bucket]").forEach((b) => b.addEventListener("click", () => { ideaState.bucket = b.getAttribute("data-idea-bucket"); ideaState.selectedCode = null; renderIdeas(container); }));
-    container.querySelector("#vs-idea-q")?.addEventListener("input", (e) => { ideaState.q = e.target.value; renderIdeas(container); });
+    container.querySelector("#vs-idea-q")?.addEventListener("input", (e) => {
+      ideaState.q = e.target.value;
+      preserveInputFocus(container, "vs-idea-q", () => renderIdeas(container));
+    });
     container.querySelector("#vs-idea-sort")?.addEventListener("change", (e) => { ideaState.sort = e.target.value; renderIdeas(container); });
     container.querySelectorAll("[data-pick-idea]").forEach((b) => b.addEventListener("click", () => { ideaState.selectedCode = b.getAttribute("data-pick-idea"); renderIdeas(container); }));
 
@@ -4603,7 +4720,10 @@
         hookState.mode = b.getAttribute("data-hk-mode");
         renderHooks(container);
       }));
-      container.querySelector("#vs-hk-q")?.addEventListener("input", (e) => { hookState.q = e.target.value; renderHooks(container); });
+      container.querySelector("#vs-hk-q")?.addEventListener("input", (e) => {
+        hookState.q = e.target.value;
+        preserveInputFocus(container, "vs-hk-q", () => renderHooks(container));
+      });
       container.querySelectorAll("[data-hk-cat]").forEach((b) => b.addEventListener("click", () => { hookState.cat = b.getAttribute("data-hk-cat"); renderHooks(container); }));
       container.querySelector("#vs-hk-copy-brief")?.addEventListener("click", () => copyText(buildWeeklyBrief(), "Weekly Hook Brief copied"));
       container.querySelector("#vs-radar-go-ch")?.addEventListener("click", () => navigate("channels"));
@@ -4713,7 +4833,10 @@
       hookState.mode = b.getAttribute("data-hk-mode");
       renderHooks(container);
     }));
-    container.querySelector("#vs-hk-q")?.addEventListener("input", (e) => { hookState.q = e.target.value; renderHooks(container); });
+    container.querySelector("#vs-hk-q")?.addEventListener("input", (e) => {
+      hookState.q = e.target.value;
+      preserveInputFocus(container, "vs-hk-q", () => renderHooks(container));
+    });
     container.querySelector("#vs-hk-saved-only")?.addEventListener("click", () => { hookState.savedOnly = !hookState.savedOnly; renderHooks(container); });
     container.querySelectorAll("[data-hk-cat]").forEach((b) => b.addEventListener("click", () => { hookState.cat = b.getAttribute("data-hk-cat"); renderHooks(container); }));
 
@@ -4792,7 +4915,10 @@
         </div>
       </div>`;
 
-    container.querySelector("#vs-col-q")?.addEventListener("input", (e) => { collState.q = e.target.value; renderCollections(container); });
+    container.querySelector("#vs-col-q")?.addEventListener("input", (e) => {
+      collState.q = e.target.value;
+      preserveInputFocus(container, "vs-col-q", () => renderCollections(container));
+    });
     container.querySelectorAll("[data-col-tag]").forEach((b) => b.addEventListener("click", () => { collState.tag = b.getAttribute("data-col-tag"); renderCollections(container); }));
     container.querySelectorAll("[data-open-coll]").forEach((b) => b.addEventListener("click", () => navigate(`collections/${b.getAttribute("data-open-coll")}`)));
   }
@@ -4960,7 +5086,7 @@
                 </div>` : ""}
             </div>
           </div>
-        ` : `<div class="vs-empty-box"><strong>Enter a seed keyword to inspect real search demand and top ranking videos</strong><p class="vs-muted-sm">Calls live search autocomplete and SERP velocity from your local server.</p></div>`}
+        ` : `<div class="vs-empty-box"><strong>Enter a seed keyword to inspect real search demand and top ranking videos</strong><p class="vs-muted-sm">Queries live search autocomplete and SERP velocity via Outlier Lab Studio.</p></div>`}
       </div>`;
   }
 
@@ -5146,7 +5272,7 @@
         if (res.tags?.length && !seoState.tagsText) seoState.tagsText = res.tags.map((t) => t.tag).join(", ");
         toast("Generated AI title variations & packaging", "success");
       } catch (err) {
-        toast(err.message || "AI packaging requires local server", "error");
+        toast(err.message || "AI packaging failed — check AI Engine & Bridge in Settings", "error");
       } finally {
         seoState.aiPackLoading = false;
         renderSeo(container);
@@ -5808,7 +5934,16 @@
 
     container.querySelector("#vs-new-proj-btn")?.addEventListener("click", () => openProjectFormModal(null, () => renderProjects(container)));
     container.querySelector("#vs-empty-proj-btn")?.addEventListener("click", () => openProjectFormModal(null, () => renderProjects(container)));
-    container.querySelectorAll("[data-open-proj]").forEach((el) => el.addEventListener("click", () => navigate(`projects/${el.getAttribute("data-open-proj")}`)));
+    container.querySelectorAll("[data-open-proj]").forEach((el) => {
+      const go = () => navigate(`projects/${el.getAttribute("data-open-proj")}`);
+      el.addEventListener("click", go);
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          go();
+        }
+      });
+    });
     container.querySelectorAll("[data-ren-proj]").forEach((b) => b.addEventListener("click", () => {
       const p = st.projects.find((x) => x.id === b.getAttribute("data-ren-proj"));
       if (p) openProjectFormModal(p, () => renderProjects(container));
@@ -6611,7 +6746,7 @@
                     <strong>${esc(s.syncedAt ? relDate(s.syncedAt) : "Never")}</strong>
                   </div>
                 </div>
-                ${s.note ? `<div class="vs-muted-xs">${esc(s.note)}</div>` : ""}
+                ${s.note ? `<div class="vs-muted-xs">${esc(String(s.note).replace(/setting\s+OUTLIER_COOKIES_BROWSER=\S+\s+in\s+\.env/gi, "connecting Composio OAuth or Media Capture in Settings"))}</div>` : ""}
               </article>
             `).join("")}
           </div>
@@ -6794,9 +6929,13 @@
       } else {
         el.textContent = res?.configured
           ? "No completed OAuth connections yet — click Manage OAuth in Composio to authorize YouTube, Instagram, or connected analytics."
-          : "Composio not configured yet.";
+          : "Composio not configured yet — connect in Settings → Composio.";
       }
-    }).catch(() => {});
+    }).catch((err) => {
+      const el = container.querySelector("#vs-soc-composio-list");
+      if (!el) return;
+      el.textContent = readableText(err, "Unable to check Composio OAuth right now — manage connections in Settings.");
+    });
 
     container.querySelectorAll("[data-del-own]").forEach((b) => b.addEventListener("click", async () => {
       const s = socials[Number(b.getAttribute("data-del-own"))];
@@ -6825,6 +6964,8 @@
     drafts: [],
     loadingDrafts: false,
     loadedOnce: false,
+    preserveSelectionOnce: false,
+    storageDegraded: false,
     selectedDraftId: null,
     selectedVersion: null,
     mode: "upload", // "upload" | "report"
@@ -6840,6 +6981,69 @@
     progressText: "",
     errorText: "",
   };
+
+  const _zdResolvedStreamCache = new Map();
+
+  function readCachedAnalyzerDrafts(wsId) {
+    try {
+      const raw = localStorage.getItem("ol_vs_az_drafts_" + (wsId || "aisimple"));
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function writeCachedAnalyzerDrafts(wsId, list) {
+    try {
+      if (!Array.isArray(list)) return;
+      localStorage.setItem("ol_vs_az_drafts_" + (wsId || "aisimple"), JSON.stringify(list.slice(0, 60)));
+    } catch {}
+  }
+
+  function upsertAnalyzerDraft(wsId, draftObj) {
+    if (!draftObj || !draftObj.draftId) return;
+    const base = Array.isArray(analyzerState.drafts) && analyzerState.drafts.length
+      ? analyzerState.drafts
+      : readCachedAnalyzerDrafts(wsId);
+    const next = [draftObj, ...base.filter((d) => d && d.draftId !== draftObj.draftId)];
+    analyzerState.drafts = next;
+    writeCachedAnalyzerDrafts(wsId, next);
+  }
+
+  function mergeAnalyzerDraftLists(serverList, cachedList) {
+    const map = new Map();
+    (Array.isArray(serverList) ? serverList : []).forEach((d) => {
+      if (d && d.draftId) map.set(d.draftId, d);
+    });
+    (Array.isArray(cachedList) ? cachedList : []).forEach((d) => {
+      if (!d || !d.draftId) return;
+      if (!map.has(d.draftId)) map.set(d.draftId, d);
+    });
+    return Array.from(map.values()).sort(
+      (a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0)
+    );
+  }
+
+  function hydrateZeroDriveVideoPlayers(container) {
+    container.querySelectorAll("video[data-zd-stream-src]").forEach(async (videoEl) => {
+      const endpoint = videoEl.getAttribute("data-zd-stream-src") || "";
+      if (!endpoint || videoEl.dataset.zdHydrating === "1") return;
+      videoEl.dataset.zdHydrating = "1";
+      const cached = _zdResolvedStreamCache.get(endpoint);
+      if (cached && cached.expiresAt > Date.now() && cached.url) {
+        videoEl.src = cached.url;
+        return;
+      }
+      try {
+        const res = await apiGet(endpoint);
+        if (res && res.ok && res.url) {
+          _zdResolvedStreamCache.set(endpoint, { url: res.url, expiresAt: Date.now() + 10 * 60 * 1000 });
+          videoEl.src = res.url;
+        }
+      } catch (_) {}
+    });
+  }
 
   function getCapturedWorkspaceClips(analysisMode = "organic") {
     const all = [...getOwnedVideosList(), ...getWorkspaceRows()];
@@ -6881,9 +7085,13 @@
 
   async function loadAnalyzerDrafts(container) {
     const ws = activeWorkspace();
+    const cached = readCachedAnalyzerDrafts(ws.id);
     analyzerState.wsId = ws.id;
     analyzerState.loadingDrafts = true;
     analyzerState.loadedOnce = true;
+    if ((!analyzerState.drafts || !analyzerState.drafts.length) && cached.length) {
+      analyzerState.drafts = cached;
+    }
     renderAnalyzer(container, true);
     try {
       const [res, storageRes, zdStatusRes, zdFilesRes] = await Promise.all([
@@ -6904,17 +7112,25 @@
       } else {
         analyzerState.zdVideos = analyzerState.zdVideos || [];
       }
-      const list = Array.isArray(res?.drafts) ? res.drafts : [];
-      analyzerState.drafts = list;
-      if (analyzerState.selectedDraftId && !list.some((d) => d.draftId === analyzerState.selectedDraftId)) {
+      const serverList = Array.isArray(res?.drafts) ? res.drafts : [];
+      const degraded = Boolean(!res || res.ok === false || res.storageDegraded);
+      analyzerState.storageDegraded = degraded;
+      const merged = degraded || !serverList.length
+        ? mergeAnalyzerDraftLists(serverList, mergeAnalyzerDraftLists(analyzerState.drafts, cached))
+        : mergeAnalyzerDraftLists(serverList, analyzerState.preserveSelectionOnce ? analyzerState.drafts : []);
+      analyzerState.drafts = merged;
+      if (merged.length) writeCachedAnalyzerDrafts(ws.id, merged);
+      analyzerState.preserveSelectionOnce = false;
+      if (analyzerState.selectedDraftId && !merged.some((d) => d.draftId === analyzerState.selectedDraftId)) {
         analyzerState.selectedDraftId = null;
         analyzerState.selectedVersion = null;
       }
-      if (!analyzerState.selectedDraftId && list.length && analyzerState.mode !== "upload") {
-        analyzerState.selectedDraftId = list[0].draftId;
+      if (!analyzerState.selectedDraftId && merged.length && analyzerState.mode !== "upload") {
+        analyzerState.selectedDraftId = merged[0].draftId;
       }
     } catch {
-      analyzerState.drafts = [];
+      analyzerState.storageDegraded = true;
+      analyzerState.drafts = mergeAnalyzerDraftLists(analyzerState.drafts, cached);
     } finally {
       analyzerState.loadingDrafts = false;
       renderAnalyzer(container, true);
@@ -6970,10 +7186,12 @@
     setBreadcrumb([{ label: "Reel Analyzer", route: "analyzer" }]);
     const ws = activeWorkspace();
     if (!isSkipFetch && (analyzerState.wsId !== ws.id || !analyzerState.loadedOnce)) {
-      analyzerState.selectedDraftId = null;
-      analyzerState.selectedVersion = null;
-      analyzerState.parentDraftId = "";
-      analyzerState.mode = "upload";
+      if (!analyzerState.preserveSelectionOnce || analyzerState.wsId !== ws.id) {
+        analyzerState.selectedDraftId = null;
+        analyzerState.selectedVersion = null;
+        analyzerState.parentDraftId = "";
+        analyzerState.mode = "upload";
+      }
       loadAnalyzerDrafts(container);
       return;
     }
@@ -7001,6 +7219,17 @@
     const showReport = analyzerState.mode === "report" && activeDraft && activeVersionObj;
     const analysis = showReport ? resolveVersionAnalysis(activeDraft, activeVersionObj) : null;
 
+    const renderDraftVideoEl = (rawUrl) => {
+      if (!rawUrl) return "";
+      const isZdEndpoint = String(rawUrl).startsWith("/api/zerodrive/stream-url");
+      if (isZdEndpoint) {
+        const cached = _zdResolvedStreamCache.get(rawUrl);
+        const directSrc = cached && cached.expiresAt > Date.now() ? cached.url : "";
+        return `<video id="vs-az-preview-video" controls playsinline preload="metadata" ${directSrc ? `src="${esc(directSrc)}"` : ""} data-zd-stream-src="${esc(rawUrl)}"></video>`;
+      }
+      return `<video id="vs-az-preview-video" controls playsinline preload="metadata" src="${esc(rawUrl)}"></video>`;
+    };
+
     const renderScoreReport = () => {
       if (!analysis) {
         return `
@@ -7016,10 +7245,10 @@
             </div>
             ${activeVersionObj.videoUrl ? `
               <div class="vs-az-video-wrap">
-                <video controls playsinline preload="metadata" src="${esc(activeVersionObj.videoUrl)}"></video>
+                ${renderDraftVideoEl(activeVersionObj.videoUrl)}
               </div>
             ` : ""}
-            ${analyzerState.progressText ? `<div class="vs-card-box vs-tint-butter"><strong>${esc(analyzerState.progressText)}</strong></div>` : ""}
+            ${analyzerState.progressText ? `<div class="vs-card-box vs-tint-butter"><strong id="vs-az-progress-msg">${esc(analyzerState.progressText)}</strong></div>` : ""}
             ${analyzerState.errorText ? `<div class="vs-err">${esc(analyzerState.errorText)}</div>` : ""}
           </section>`;
       }
@@ -7046,9 +7275,21 @@
             ["CTA", Number(scores.cta ?? 0)],
           ];
       const timeline = Array.isArray(analysis.timeline) ? analysis.timeline : [];
-      const energyDips = (Array.isArray(analysis.energyDips) && analysis.energyDips.length)
-        ? analysis.energyDips
-        : (Array.isArray(activeDraft.audioDips) ? activeDraft.audioDips : []);
+      const activeMt = activeVersionObj.mediaTelemetry || activeDraft.mediaTelemetry || null;
+      const telemetryGaps = Array.isArray(activeMt?.silenceGaps) && activeMt.silenceGaps.length
+        ? activeMt.silenceGaps
+        : (Array.isArray(activeVersionObj.audioDips) && activeVersionObj.audioDips.length
+            ? activeVersionObj.audioDips.map((d) => ({
+                start: d.start ?? d.startSec ?? 0,
+                end: d.end ?? d.endSec ?? 0,
+                duration: d.duration ?? d.durationSec ?? 0,
+              }))
+            : []);
+      const energyDips = telemetryGaps.length
+        ? telemetryGaps
+        : ((Array.isArray(analysis.energyDips) && analysis.energyDips.length)
+            ? analysis.energyDips
+            : (Array.isArray(activeDraft.audioDips) ? activeDraft.audioDips : []));
       const fixes = Array.isArray(analysis.fixesBeforePosting) ? analysis.fixesBeforePosting : [];
       const rewrittenHooks = Array.isArray(analysis.rewrittenHooks) ? analysis.rewrittenHooks : [];
       const rewrittenCtas = Array.isArray(analysis.rewrittenCtas) ? analysis.rewrittenCtas : [];
@@ -7083,6 +7324,7 @@
                       else if (visOk) pills.push(`<span class="vs-pill vs-pill-blue">👁 Keyframes Inspected (${esc(engLabel)})</span>`);
                       else if (engLabel) pills.push(`<span class="vs-pill vs-pill-amber" title="${esc(mc.visionError || activeVersionObj.visionError || "")}">⚠ Telemetry/Text Fallback (${esc(engLabel)})</span>`);
                       if (mc.twoPassUsed || activeVersionObj.twoPassUsed) pills.push(`<span class="vs-pill vs-pill-purple">⇄ 2-Pass Perceptual→Strategist</span>`);
+                      if (activeMt && activeMt.available) pills.push(`<span class="vs-pill vs-pill-blue">🎛️ Objective ffmpeg Telemetry${activeMt.elapsedMs ? ` (${activeMt.elapsedMs}ms)` : ""}</span>`);
                       return pills.join("");
                     })()}
                   </div>
@@ -7181,25 +7423,83 @@
             ` : ""}
 
             ${(() => {
-              const mt = activeVersionObj.mediaTelemetry || activeDraft.mediaTelemetry || null;
+              const mt = activeMt;
               const pl = activeVersionObj.perceptualLedger || activeDraft.perceptualLedger || null;
               const blocks = [];
               if (mt && typeof mt === "object") {
                 const vp = mt.visualPacing || {};
                 const ad = mt.audioDynamics || {};
                 const sp = mt.speechPacing || {};
+                const durSec = mt.durationSec ?? mt.duration ?? null;
+                const hasAud = typeof mt.hasAudio === "boolean" ? mt.hasAudio : Boolean(ad.measured || mt.integratedLufs != null);
+                const lufs = mt.integratedLufs != null ? Number(mt.integratedLufs) : (ad.measured && ad.integratedLufs != null ? Number(ad.integratedLufs) : null);
+                const lra = mt.loudnessRangeLu != null ? Number(mt.loudnessRangeLu) : null;
+                const peak = mt.truePeakDbfs != null ? Number(mt.truePeakDbfs) : null;
+                const audioBand = mt.audioEnergyBand || ad.band || "";
+                const cuts10 = mt.cutsPer10s != null ? Number(mt.cutsPer10s) : Number(vp.cutsPer10s ?? 0);
+                const cutTimestamps = Array.isArray(mt.sceneCutTimestamps) ? mt.sceneCutTimestamps : [];
+                const cutCount = mt.sceneCutCount != null ? Number(mt.sceneCutCount) : cutTimestamps.length;
+                const paceBand = mt.visualPaceBand || vp.visualPaceBand || "";
+                const longestStatic = mt.longestStaticStretchSec != null ? Number(mt.longestStaticStretchSec) : (vp.longestStaticStretchSec != null ? Number(vp.longestStaticStretchSec) : null);
+                const sGaps = Array.isArray(mt.silenceGaps) ? mt.silenceGaps : [];
+                const totalSil = mt.totalSilenceSec != null ? Number(mt.totalSilenceSec) : null;
+                const lufsTone = lufs == null ? "vs-pill-neutral" : (lufs >= -18 && lufs <= -10 ? "vs-pill-green" : "vs-pill-amber");
+                const paceTone = cuts10 >= 2.0 ? "vs-pill-green" : (cuts10 >= 0.8 ? "vs-pill-blue" : "vs-pill-amber");
+
                 blocks.push(`
-                  <div class="vs-subcard vs-stack-xs">
-                    <div class="vs-eyebrow">Objective Video &amp; Audio Telemetry</div>
-                    <div class="vs-chip-row vs-mt-4">
-                      <span class="vs-pill vs-pill-neutral">Cuts: <strong>${esc(String(vp.cutsPer10s ?? 0))}/10s</strong> (${esc(vp.visualPaceBand || "—")})</span>
-                      <span class="vs-pill ${Number(vp.longestStaticStretchSec || 0) > 6 ? "vs-pill-amber" : "vs-pill-neutral"}">Longest Static: <strong>${esc(String(vp.longestStaticStretchSec ?? 0))}s</strong></span>
-                      ${mt.hasAudio ? `
-                        <span class="vs-pill vs-pill-neutral">Loudness: <strong>${ad.measured ? `${esc(String(ad.integratedLufs))} LUFS` : "unmeasured"}</strong></span>
-                        <span class="vs-pill vs-pill-neutral">Speech: <strong>${esc(String(sp.wordsPerMinute ?? 0))} WPM</strong></span>
-                        ${sp.hookSpeechOnsetMs != null ? `<span class="vs-pill ${Number(sp.hookSpeechOnsetMs) > 900 ? "vs-pill-amber" : "vs-pill-green"}">Hook Speech Onset: <strong>${esc(String(sp.hookSpeechOnsetMs))}ms</strong></span>` : ""}
-                      ` : `<span class="vs-pill vs-pill-amber">🔇 No Audio Stream</span>`}
+                  <div class="vs-subcard vs-stack-sm vs-telemetry-card" id="vs-az-media-telemetry">
+                    <div class="vs-row-between vs-wrap" style="gap:8px;">
+                      <div class="vs-eyebrow">Objective Bridge Media Telemetry (ffprobe + ffmpeg)</div>
+                      <div class="vs-row-gap-xs vs-wrap">
+                        ${mt.resolution ? `<span class="vs-pill vs-pill-neutral">${esc(mt.resolution)}${mt.fps ? ` · ${mt.fps} fps` : ""}</span>` : ""}
+                        ${mt.elapsedMs ? `<span class="vs-pill vs-pill-neutral">Measured in ${esc(String(mt.elapsedMs))}ms</span>` : ""}
+                      </div>
                     </div>
+                    <div class="vs-telemetry-grid">
+                      <div class="vs-telemetry-stat">
+                        <span class="vs-eyebrow">Duration &amp; Audio</span>
+                        <strong>${durSec != null ? `${Number(durSec).toFixed(1)}s` : "—"}</strong>
+                        <span class="vs-muted-xs">${hasAud ? "🔊 Audio stream verified" : "🔇 No audio track"}</span>
+                      </div>
+                      <div class="vs-telemetry-stat">
+                        <span class="vs-eyebrow">Loudness (EBU R128)</span>
+                        <strong>${hasAud ? (lufs != null ? `${lufs.toFixed(1)} LUFS` : "Unmeasured") : "Silent"}</strong>
+                        <span class="vs-muted-xs">
+                          ${audioBand ? `${esc(audioBand)}` : "—"}${lra != null ? ` · LRA ${lra.toFixed(1)} LU` : ""}${peak != null ? ` · Peak ${peak.toFixed(1)} dBFS` : ""}
+                        </span>
+                      </div>
+                      <div class="vs-telemetry-stat">
+                        <span class="vs-eyebrow">Visual Cut Pace</span>
+                        <strong>${Number.isFinite(cuts10) ? `${cuts10.toFixed(1)} / 10s` : "0.0 / 10s"}</strong>
+                        <span class="vs-muted-xs">${cutCount} cut${cutCount === 1 ? "" : "s"}${paceBand ? ` · ${esc(paceBand)}` : ""}${longestStatic != null ? ` · Max static ${longestStatic.toFixed(1)}s` : ""}</span>
+                      </div>
+                      <div class="vs-telemetry-stat">
+                        <span class="vs-eyebrow">Silence Gaps (&ge;0.6s)</span>
+                        <strong>${sGaps.length} gap${sGaps.length === 1 ? "" : "s"}</strong>
+                        <span class="vs-muted-xs">${sGaps.length ? `${totalSil != null ? `${totalSil.toFixed(1)}s` : ""} total dead air` : "Continuous vocal energy"}</span>
+                      </div>
+                    </div>
+                    <div class="vs-chip-row">
+                      <span class="vs-pill ${paceTone}">Cuts: <strong>${cuts10.toFixed(1)}/10s</strong>${paceBand ? ` (${esc(paceBand)})` : ""}</span>
+                      ${longestStatic != null ? `<span class="vs-pill ${longestStatic > 6 ? "vs-pill-amber" : "vs-pill-neutral"}">Longest Static: <strong>${longestStatic.toFixed(1)}s</strong></span>` : ""}
+                      ${hasAud && lufs != null ? `<span class="vs-pill ${lufsTone}">Integrated: <strong>${lufs.toFixed(1)} LUFS</strong></span>` : ""}
+                      ${sp.wordsPerMinute ? `<span class="vs-pill vs-pill-neutral">Speech: <strong>${esc(String(sp.wordsPerMinute))} WPM</strong></span>` : ""}
+                      ${sp.hookSpeechOnsetMs != null ? `<span class="vs-pill ${Number(sp.hookSpeechOnsetMs) > 900 ? "vs-pill-amber" : "vs-pill-green"}">Hook Onset: <strong>${esc(String(sp.hookSpeechOnsetMs))}ms</strong></span>` : ""}
+                    </div>
+                    ${cutTimestamps.length ? `
+                      <div>
+                        <div class="vs-muted-xs vs-mb-4"><strong>Scene Cut Timestamps (${cutTimestamps.length}):</strong> click any timestamp to jump preview</div>
+                        <div class="vs-chip-row">
+                          ${cutTimestamps.slice(0, 24).map((ts) => `<button type="button" class="vs-telemetry-chip" data-az-seek="${esc(String(ts))}">✂ ${esc(fmtDur(ts))}</button>`).join("")}
+                        </div>
+                      </div>` : ""}
+                    ${sGaps.length ? `
+                      <div>
+                        <div class="vs-muted-xs vs-mb-4"><strong>Silence / Dead-Air Gaps (${sGaps.length}):</strong></div>
+                        <div class="vs-chip-row">
+                          ${sGaps.slice(0, 12).map((g) => `<button type="button" class="vs-telemetry-chip is-warn" data-az-seek="${esc(String(g.start ?? 0))}">🔇 ${esc(fmtDur(g.start ?? 0))}–${esc(fmtDur(g.end ?? 0))} (${Number(g.duration || 0).toFixed(1)}s)</button>`).join("")}
+                        </div>
+                      </div>` : ""}
                   </div>`);
               }
               if (pl && typeof pl === "object" && (pl.opening3sVisual || pl.vocalToneAndDelivery)) {
@@ -7263,10 +7563,10 @@
             })()}
 
             ${activeVersionObj.videoUrl ? `
-              <details class="vs-subcard">
+              <details class="vs-subcard" id="vs-az-preview-details">
                 <summary class="vs-summary-toggle"><strong>▶ Preview Draft Cut (v${esc(String(activeVersionObj.version || 1))})</strong></summary>
                 <div class="vs-az-video-wrap vs-mt-10">
-                  <video controls playsinline preload="metadata" src="${esc(activeVersionObj.videoUrl)}"></video>
+                  ${renderDraftVideoEl(activeVersionObj.videoUrl)}
                 </div>
               </details>
             ` : ""}
@@ -7693,6 +7993,22 @@
       renderAnalyzer(container, true);
     }));
 
+    hydrateZeroDriveVideoPlayers(container);
+    container.querySelectorAll("[data-az-seek]").forEach((chip) => chip.addEventListener("click", () => {
+      const sec = Number(chip.getAttribute("data-az-seek"));
+      if (!Number.isFinite(sec)) return;
+      const detailsEl = container.querySelector("#vs-az-preview-details");
+      if (detailsEl) detailsEl.open = true;
+      const vid = container.querySelector("#vs-az-preview-video");
+      if (vid) {
+        try {
+          vid.currentTime = Math.max(0, sec);
+          vid.play().catch(() => {});
+          vid.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        } catch (_) {}
+      }
+    }));
+
     const dz = container.querySelector("#vs-az-dropzone");
     const fileInput = container.querySelector("#vs-az-file");
     const MAX_DRAFT_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
@@ -7850,12 +8166,36 @@
     container.querySelector("#vs-az-title")?.addEventListener("input", (e) => { analyzerState.title = e.target.value; });
     container.querySelector("#vs-az-hint")?.addEventListener("input", (e) => { analyzerState.scriptHint = e.target.value; });
 
-    const runAnalysisForDraft = async (draftId, title, scriptHint) => {
+    const runAnalysisForDraft = async (draftId, title, scriptHint, draftOverride) => {
       analyzerState.running = true;
-      analyzerState.progressText = "Extracting keyframes, detecting audio dips & running multimodal vision…";
+      const runStartedAt = Date.now();
+      let liveBaseMsg = "Watch + Listen + objective ffmpeg telemetry running…";
+      analyzerState.progressText = `${liveBaseMsg} (0s)`;
       analyzerState.errorText = "";
       renderAnalyzer(container, true);
+
+      const syncAzProgress = () => {
+        const secs = Math.max(0, Math.round((Date.now() - runStartedAt) / 1000));
+        const txt = `${liveBaseMsg} (${secs}s)`;
+        analyzerState.progressText = txt;
+        const el = container.querySelector("#vs-az-progress-msg");
+        if (el) el.textContent = `⏳ ${txt}`;
+      };
+      const progTimer = setInterval(syncAzProgress, 1000);
+      const jobUnsub = typeof OL.on === "function"
+        ? OL.on("ai:job-progress", (ev) => {
+            if (!ev || !analyzerState.running) return;
+            if (ev.path && !String(ev.path).includes("/api/analyzer/run")) return;
+            if (ev.message) liveBaseMsg = String(ev.message);
+            syncAzProgress();
+          })
+        : null;
+
       try {
+        const knownDraft = draftOverride || (analyzerState.drafts || []).find((d) => d && d.draftId === draftId) || null;
+        const knownVer = knownDraft && Array.isArray(knownDraft.versions) && knownDraft.versions.length
+          ? knownDraft.versions[knownDraft.versions.length - 1]
+          : null;
         const runRes = await apiPost("/api/analyzer/run", {
           draftId,
           workspaceId: ws.id,
@@ -7864,14 +8204,23 @@
           analysisMode: analyzerState.analysisMode,
           conversionGoal: analyzerState.conversionGoal,
           twoPass: analyzerState.twoPass,
+          draftMeta: knownDraft || undefined,
+          zeroDrivePath: knownVer?.mediaRef?.path || knownVer?.objectKey || undefined,
+          driveId: knownVer?.mediaRef?.drive_id || undefined,
+          filename: knownVer?.originalName || knownVer?.filename || undefined,
+          workspaceBrain: getBrain(),
         });
         if (!runRes || (!runRes.ok && !runRes.analysis)) {
           throw new Error(runRes?.message || "Draft analysis failed");
         }
         toast(`Draft analyzed: ${runRes.analysis?.overallScore ?? "—"}/100`, "success");
+        if (runRes.draft && runRes.draft.draftId) {
+          upsertAnalyzerDraft(ws.id, runRes.draft);
+        }
         const listRes = await apiGet(`/api/analyzer/drafts?workspace=${encodeURIComponent(ws.id)}`).catch(() => null);
-        if (listRes && Array.isArray(listRes.drafts)) {
-          analyzerState.drafts = listRes.drafts;
+        if (listRes && Array.isArray(listRes.drafts) && (!listRes.storageDegraded || listRes.drafts.length > 0)) {
+          analyzerState.drafts = mergeAnalyzerDraftLists(listRes.drafts, runRes.draft ? [runRes.draft] : analyzerState.drafts);
+          writeCachedAnalyzerDrafts(ws.id, analyzerState.drafts);
         }
         analyzerState.selectedDraftId = runRes.draftId || draftId;
         analyzerState.selectedVersion = runRes.latestVersion || runRes.version || 1;
@@ -7882,9 +8231,11 @@
         analyzerState.zdPreviewUrl = "";
         analyzerState.mode = "report";
       } catch (err) {
-        analyzerState.errorText = readableText(err, "Draft analysis failed — confirm local server is running");
+        analyzerState.errorText = readableText(err, "Draft analysis failed — check AI Engine & Bridge in Settings.");
         toast(analyzerState.errorText, "error");
       } finally {
+        clearInterval(progTimer);
+        if (typeof jobUnsub === "function") { try { jobUnsub(); } catch (_) {} }
         analyzerState.running = false;
         analyzerState.progressText = "";
         renderAnalyzer(container, true);
@@ -7923,6 +8274,7 @@
             revision: zdRef.revision || "",
             size: Number(zdRef.size || 0),
             workspaceId: ws.id,
+            analysisMode: analyzerState.analysisMode,
             title,
             parentDraftId: analyzerState.parentDraftId || undefined,
           });
@@ -7945,11 +8297,13 @@
             usedDirectCloud = true;
             upRes = await apiPost("/api/analyzer/upload", {
               storage: "zerodrive",
+              drive_id: ref.drive_id || "primary",
               path: ref.path,
               item_id: ref.item_id || "",
               revision: ref.revision || "",
               size: Number(ref.size || file.size),
               workspaceId: ws.id,
+              analysisMode: analyzerState.analysisMode,
               title,
               parentDraftId: analyzerState.parentDraftId || undefined,
             });
@@ -8008,6 +8362,7 @@
                 filename: file.name || "draft.mp4",
                 fileSize: file.size,
                 workspaceId: ws.id,
+                analysisMode: analyzerState.analysisMode,
                 title,
                 parentDraftId: analyzerState.parentDraftId || undefined,
               });
@@ -8044,6 +8399,7 @@
                 uploadId,
                 chunkIndex: String(idx),
                 totalChunks: String(totalChunks),
+                analysisMode: analyzerState.analysisMode,
                 title,
               });
               if (analyzerState.parentDraftId) qs.set("parentDraftId", analyzerState.parentDraftId);
@@ -8068,13 +8424,17 @@
           upRes = await apiPost("/api/analyzer/upload", {
             shortCode: analyzerState.selectedClipCode,
             workspaceId: ws.id,
+            analysisMode: analyzerState.analysisMode,
             parentDraftId: analyzerState.parentDraftId || undefined,
           });
           if (!upRes || (!upRes.ok && !upRes.draftId)) {
             throw new Error(extractHttpErr(upRes, 400, "/api/analyzer/upload"));
           }
         }
-        await runAnalysisForDraft(upRes.draftId, title, scriptHint);
+        if (upRes.draft && upRes.draft.draftId) {
+          upsertAnalyzerDraft(ws.id, upRes.draft);
+        }
+        await runAnalysisForDraft(upRes.draftId, title, scriptHint, upRes.draft || null);
       } catch (err) {
         analyzerState.running = false;
         analyzerState.progressText = "";
@@ -8090,7 +8450,7 @@
 
     container.querySelector("#vs-az-run-existing")?.addEventListener("click", () => {
       if (!activeDraft) return;
-      runAnalysisForDraft(activeDraft.draftId, activeDraft.title || "Untitled Draft", analyzerState.scriptHint || "");
+      runAnalysisForDraft(activeDraft.draftId, activeDraft.title || "Untitled Draft", analyzerState.scriptHint || "", activeDraft);
     });
 
     container.querySelector("#vs-az-upload-v2")?.addEventListener("click", () => {
@@ -8304,7 +8664,17 @@
       .vs-action-btn { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border, #e7e5df); background: var(--surface-2, #f2f0ea); color: var(--ink, #18181b); font-size: 13px; font-weight: 700; cursor: pointer; transition: all 0.14s ease; }
       .vs-action-btn:hover:not(:disabled) { border-color: var(--border-strong, #d4d1c7); background: var(--surface-3, #e9e6de); }
       .vs-action-btn.vs-action-primary { background: var(--gold, #ffc71d); border-color: var(--gold-border, #eab308); color: #18181b; }
+      .vs-action-btn.vs-action-primary:hover:not(:disabled) { background: #eab308; border-color: #ca8a04; color: #18181b; }
       .vs-action-btn.vs-action-ai { background: var(--ink, #18181b); color: var(--surface, #fff); border-color: var(--ink, #18181b); }
+      .vs-action-btn.vs-action-ai:hover:not(:disabled) { background: #27272a; color: #ffffff; border-color: #27272a; box-shadow: 0 4px 12px rgba(0,0,0,0.18); }
+      .vs-pill-purple { background: rgba(109,40,217,0.12); color: #6d28d9; border-color: rgba(109,40,217,0.28); }
+      .vs-telemetry-card { border-left: 3px solid var(--blue, #1d4ed8); }
+      .vs-telemetry-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+      .vs-telemetry-stat { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; }
+      .vs-telemetry-stat strong { font-family: var(--font-mono, monospace); font-size: 15px; color: var(--ink, #18181b); }
+      .vs-telemetry-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border-strong, #d4d1c7); background: var(--surface, #fff); color: var(--ink, #18181b); font-family: var(--font-mono, monospace); font-size: 11.5px; font-weight: 700; cursor: pointer; transition: all 0.12s ease; }
+      .vs-telemetry-chip:hover { border-color: var(--gold-border, #eab308); background: var(--gold-soft, rgba(255,199,29,0.18)); }
+      .vs-telemetry-chip.is-warn { border-color: rgba(180,83,9,0.35); background: var(--amber-soft, rgba(180,83,9,0.1)); color: var(--amber, #b45309); }
       .vs-action-btn.is-active { background: var(--green-soft, rgba(21,128,61,0.12)); border-color: var(--tier-a-border, rgba(21,128,61,0.35)); color: var(--green, #15803d); }
       .vs-action-btn kbd { font-family: var(--font-mono, monospace); font-size: 11px; padding: 1px 6px; border-radius: 5px; background: rgba(128,128,128,0.16); }
       .vs-bd-right { padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
@@ -8526,7 +8896,7 @@
       }
       @media (max-width: 680px) {
         .vs-page { padding: 16px 14px 48px; }
-        .vs-kpi-grid, .vs-video-grid-4, .vs-card-grid-3, .vs-card-grid-2, .vs-disc-grid, .vs-cta-grid-3, .vs-form-row-2, .vs-detail-grid, .vs-kf-grid, .vs-az-meters-grid { grid-template-columns: 1fr; }
+        .vs-kpi-grid, .vs-video-grid-4, .vs-card-grid-3, .vs-card-grid-2, .vs-disc-grid, .vs-cta-grid-3, .vs-form-row-2, .vs-detail-grid, .vs-kf-grid, .vs-az-meters-grid, .vs-telemetry-grid { grid-template-columns: 1fr; }
         .vs-span-2 { grid-column: auto; }
         .vs-stepper { grid-template-columns: repeat(2, 1fr); }
       }
@@ -8558,6 +8928,7 @@
     OL.registerRoute("projects/:id", renderProjectDetail);
     OL.registerRoute("channels", renderChannels);
     OL.registerRoute("socials", renderSocials);
+    if (typeof OL.refreshSidebar === "function") OL.refreshSidebar();
   }
 
   registerAllRoutes();

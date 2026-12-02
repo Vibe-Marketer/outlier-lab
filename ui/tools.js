@@ -234,7 +234,8 @@
     if (cos().saveToAssetLibrary) return cos().saveToAssetLibrary(opts);
     const nb = getBrainData();
     const item = { id: uid('asset'), title: opts.title || 'Tool Output', type: opts.type || 'Documents', origin: 'cos', content: opts.content || '', createdAt: new Date().toISOString().slice(0, 10) };
-    if (typeof OL.saveBrain === 'function') OL.saveBrain({ assets: [item, ...nb.assets] });
+    const existing = Array.isArray(nb.attachedAssets) ? nb.attachedAssets : (Array.isArray(nb.assets) ? nb.assets : []);
+    if (typeof OL.saveBrain === 'function') OL.saveBrain({ attachedAssets: [item, ...existing] });
     OL.toast(`Saved "${item.title}" to Asset Library`, 'success');
   }
 
@@ -505,8 +506,8 @@
                   <div class="tl-field" style="margin:0;">
                     <label>AI Engine</label>
                     <select id="pr-engine" class="tl-select">
-                      <option value="auto" ${current.engine === 'auto' ? 'selected' : ''}>Auto (Claude Sonnet → Codex)</option>
-                      <option value="claude" ${current.engine === 'claude' ? 'selected' : ''}>Claude Sonnet</option>
+                      <option value="auto" ${current.engine === 'auto' ? 'selected' : ''}>Auto (24/7 Bridge → Cloud AI)</option>
+                      <option value="claude" ${current.engine === 'claude' ? 'selected' : ''}>Claude</option>
                       <option value="codex" ${current.engine === 'codex' ? 'selected' : ''}>Codex CLI</option>
                     </select>
                   </div>
@@ -638,7 +639,7 @@
       });
 
       container.querySelectorAll('[data-sec-idx]').forEach((b) => {
-        b.addEventListener('click', () => { state.activeSectionIdx = Number(b.getAttribute('data-sec-idx')); draw(); });
+        b.addEventListener('click', () => { syncInputs(); state.activeSectionIdx = Number(b.getAttribute('data-sec-idx')); draw(); });
       });
 
       if (out) {
@@ -1222,14 +1223,38 @@
         b.addEventListener('click', () => { state.fmtCat = b.getAttribute('data-fcat'); draw(); });
       });
       const fs = container.querySelector('#so-fsearch');
-      if (fs) fs.addEventListener('input', () => { state.fmtSearch = fs.value; draw(); });
+      if (fs) fs.addEventListener('input', () => {
+        const selStart = fs.selectionStart;
+        const selEnd = fs.selectionEnd;
+        state.fmtSearch = fs.value;
+        draw();
+        const nextFs = container.querySelector('#so-fsearch');
+        if (nextFs) {
+          nextFs.focus();
+          try { nextFs.setSelectionRange(selStart, selEnd); } catch (_) {}
+        }
+      });
       container.querySelectorAll('[data-open-fmt]').forEach((c) => {
         c.addEventListener('click', () => OL.navigate(`tools/socials/format/${c.getAttribute('data-open-fmt')}`));
       });
 
       // Reels sub-tab
       const rlPersona = container.querySelector('#rl-persona');
-      if (rlPersona) rlPersona.addEventListener('change', () => { state.personaId = rlPersona.value; state.voiceId = ''; draw(); });
+      if (rlPersona) rlPersona.addEventListener('change', () => {
+        const avEl = container.querySelector('#rl-avatar');
+        const fmtEl = container.querySelector('#rl-format');
+        const durEl = container.querySelector('#rl-dur');
+        const hkEl = container.querySelector('#rl-hook');
+        const topEl = container.querySelector('#rl-topic');
+        if (avEl) state.avatarId = avEl.value;
+        if (fmtEl) state.formatName = fmtEl.value;
+        if (durEl) state.duration = durEl.value;
+        if (hkEl) state.pickedHook = hkEl.value;
+        if (topEl) state.topic = topEl.value;
+        state.personaId = rlPersona.value;
+        state.voiceId = '';
+        draw();
+      });
       const rlGen = container.querySelector('#rl-gen');
       if (rlGen) {
         rlGen.addEventListener('click', async () => {
@@ -1810,15 +1835,29 @@
         </div>
       `;
 
+      const syncStep1Inputs = () => {
+        const nameEl = container.querySelector('#ad-name');
+        const buyerEl = container.querySelector('#ad-buyer');
+        const offerEl = container.querySelector('#ad-offer-sum');
+        if (nameEl) camp.name = nameEl.value.trim() || camp.name;
+        if (buyerEl) camp.buyerSummary = buyerEl.value.trim();
+        if (offerEl) camp.offerSummary = offerEl.value.trim();
+      };
+
       container.querySelector('#ad-back').addEventListener('click', () => OL.navigate('tools'));
       container.querySelector('#ad-new').addEventListener('click', () => { camp = makeBlank(); step = 1; draw(); });
       container.querySelectorAll('[data-step-go]').forEach((b) => {
-        b.addEventListener('click', () => { step = Number(b.getAttribute('data-step-go')); draw(); });
+        b.addEventListener('click', () => {
+          if (step === 1) { syncStep1Inputs(); persist(); }
+          step = Number(b.getAttribute('data-step-go'));
+          draw();
+        });
       });
 
       // Step 1 bindings
       const adAv = container.querySelector('#ad-av');
       if (adAv) adAv.addEventListener('change', () => {
+        syncStep1Inputs();
         camp.avatarId = adAv.value;
         const a = nb.avatars.find((x) => x.id === adAv.value);
         if (a) camp.buyerSummary = `${a.name} (${a.occupation || ''}). Biggest fear: ${a.biggestFear || ''}. Biggest desire: ${a.biggestDesire || ''}.`;
@@ -1827,6 +1866,7 @@
       });
       const adOff = container.querySelector('#ad-off');
       if (adOff) adOff.addEventListener('change', () => {
+        syncStep1Inputs();
         camp.offerId = adOff.value;
         const o = nb.offers.find((x) => x.id === adOff.value);
         if (o) camp.offerSummary = `${o.name} (${o.price ? '$' + o.price : 'Free'}): ${o.promise || ''}. Guarantee: ${o.guarantee || ''}`;
@@ -1835,9 +1875,7 @@
       });
       const next2 = container.querySelector('#ad-next-2');
       if (next2) next2.addEventListener('click', () => {
-        camp.name = container.querySelector('#ad-name').value.trim() || camp.name;
-        camp.buyerSummary = container.querySelector('#ad-buyer').value.trim();
-        camp.offerSummary = container.querySelector('#ad-offer-sum').value.trim();
+        syncStep1Inputs();
         persist();
         step = 2;
         draw();

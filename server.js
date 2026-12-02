@@ -1453,11 +1453,146 @@ function resolveJobOwnerUid(ctx) {
   return '';
 }
 
+const _asyncJobMemCache = new Map();
+
+function isQuotaThrottleError(err) {
+  const msg = String(err?.message || err || '');
+  return /\b429\b|RESOURCE_EXHAUSTED|Quota limit exceeded|quota exceeded/i.test(msg);
+}
+
+function cacheAsyncJobMem(jobDoc) {
+  if (!jobDoc || !jobDoc.jobId) return;
+  _asyncJobMemCache.set(jobDoc.jobId, jobDoc);
+  if (_asyncJobMemCache.size > 120) {
+    _asyncJobMemCache.delete(_asyncJobMemCache.keys().next().value);
+  }
+}
+
+function normalizeBridgeMediaTelemetry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const numOrNull = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+  };
+  const durationSec = numOrNull(raw.durationSec ?? raw.duration);
+  const integratedLufs = numOrNull(raw.integratedLufs);
+  const loudnessRangeLu = numOrNull(raw.loudnessRangeLu);
+  const truePeakDbfs = numOrNull(raw.truePeakDbfs);
+  const fps = numOrNull(raw.fps);
+  const sceneCutTimestamps = Array.isArray(raw.sceneCutTimestamps)
+    ? raw.sceneCutTimestamps
+        .map((n) => Number(n))
+        .filter((n) => Number.isFinite(n) && n >= 0)
+        .map((n) => Math.round(n * 100) / 100)
+        .slice(0, 60)
+    : [];
+  const silenceGaps = Array.isArray(raw.silenceGaps)
+    ? raw.silenceGaps
+        .map((g) => {
+          const start = numOrNull(g?.start ?? g?.startSec);
+          const end = numOrNull(g?.end ?? g?.endSec);
+          const duration = numOrNull(g?.duration ?? g?.durationSec ?? (start !== null && end !== null ? Math.max(0, end - start) : null));
+          if (start === null || end === null || duration === null || duration <= 0) return null;
+          return { start, end, duration };
+        })
+        .filter(Boolean)
+        .slice(0, 30)
+    : [];
+  const hasAnySignal =
+    durationSec !== null ||
+    integratedLufs !== null ||
+    sceneCutTimestamps.length > 0 ||
+    silenceGaps.length > 0 ||
+    raw.available === true;
+  if (!hasAnySignal) return null;
+
+  const sceneCutCount = Number.isFinite(Number(raw.sceneCutCount)) ? Number(raw.sceneCutCount) : sceneCutTimestamps.length;
+  const cutsPer10s =
+    numOrNull(raw.cutsPer10s) ??
+    (durationSec && durationSec > 0 ? Math.round((sceneCutCount / Math.min(durationSec, 120)) * 10 * 100) / 100 : 0);
+  const longestStaticStretchSec = numOrNull(raw.longestStaticStretchSec) ?? durationSec;
+  const hasAudio = typeof raw.hasAudio === 'boolean' ? raw.hasAudio : integratedLufs !== null;
+  const totalSilenceSec =
+    numOrNull(raw.totalSilenceSec) ??
+    Math.round(silenceGaps.reduce((acc, g) => acc + g.duration, 0) * 100) / 100;
+  const visualPaceBand = String(
+    raw.visualPaceBand ||
+      (cutsPer10s >= 4.0 ? 'rapid' : cutsPer10s >= 2.0 ? 'dynamic' : cutsPer10s >= 0.8 ? 'steady' : 'static')
+  );
+  const audioEnergyBand = String(
+    raw.audioEnergyBand ||
+      (!hasAudio
+        ? 'silent'
+        : integratedLufs === null
+          ? 'unknown'
+          : integratedLufs >= -12
+            ? 'punchy'
+            : integratedLufs >= -18
+              ? 'balanced'
+              : integratedLufs >= -26
+                ? 'moderate'
+                : 'quiet')
+  );
+  return {
+    available: true,
+    source: String(raw.source || 'bridge_ffmpeg'),
+    elapsedMs: Number(raw.elapsedMs) || 0,
+    durationSec,
+    hasAudio,
+    resolution: String(raw.resolution || ''),
+    fps,
+    videoCodec: String(raw.videoCodec || ''),
+    audioCodec: String(raw.audioCodec || ''),
+    fileSizeBytes: Number.isFinite(Number(raw.fileSizeBytes)) ? Number(raw.fileSizeBytes) : null,
+    integratedLufs,
+    loudnessRangeLu,
+    truePeakDbfs,
+    audioEnergyBand,
+    cutsPer10s,
+    sceneCutCount,
+    sceneCutTimestamps,
+    longestStaticStretchSec,
+    visualPaceBand,
+    silenceGaps,
+    audioDipCount: silenceGaps.length,
+    totalSilenceSec,
+    audioDips: silenceGaps.map((g) => ({
+      startSec: g.start,
+      endSec: g.end,
+      durationSec: g.duration,
+      label: `Silence / dead air (${g.start.toFixed(1)}s–${g.end.toFixed(1)}s)`,
+    })),
+  };
+}
+
+function formatBridgeTelemetryForPrompt(mt) {
+  if (!mt || !mt.available) return '';
+  const lines = [
+    `OBJECTIVE FFMPEG/FFPROBE MEDIA TELEMETRY (measured on Bridge host in ${mt.elapsedMs || 0}ms):`,
+    `- Duration: ${mt.durationSec !== null ? `${mt.durationSec}s` : 'unknown'}${mt.resolution ? ` · ${mt.resolution}` : ''}${mt.fps ? ` @ ${mt.fps}fps` : ''}`,
+    `- Audio Track: ${mt.hasAudio ? 'present' : 'NO AUDIO TRACK'}${mt.integratedLufs !== null ? ` · Integrated Loudness: ${mt.integratedLufs} LUFS (${mt.audioEnergyBand})` : ''}${mt.loudnessRangeLu !== null ? ` · LRA: ${mt.loudnessRangeLu} LU` : ''}${mt.truePeakDbfs !== null ? ` · True Peak: ${mt.truePeakDbfs} dBFS` : ''}`,
+    `- Visual Cut Pacing: ${mt.cutsPer10s} cuts/10s (${mt.sceneCutCount} detected scene cuts, pace: ${mt.visualPaceBand})${mt.longestStaticStretchSec !== null ? ` · Longest static stretch: ${mt.longestStaticStretchSec}s` : ''}`,
+  ];
+  if (mt.sceneCutTimestamps.length) {
+    lines.push(`- Scene Cut Timestamps (sec): ${mt.sceneCutTimestamps.slice(0, 20).map((t) => `${t}s`).join(', ')}`);
+  }
+  if (mt.silenceGaps.length) {
+    lines.push(
+      `- Detected Silence Gaps (>=0.6s, total ${mt.totalSilenceSec}s): ${mt.silenceGaps
+        .slice(0, 10)
+        .map((g) => `${g.start}s–${g.end}s (${g.duration}s)`)
+        .join(', ')}`
+    );
+  }
+  lines.push('Cite these objective numbers directly in your pacing/audio scores and timestamped fixes.');
+  return lines.join('\n');
+}
+
 async function respondAsyncJobAccepted(res, pendingErr, { routeKind, ctx, workspaceId = 'aisimple', meta = {} } = {}) {
   const ownerUid = resolveJobOwnerUid(ctx);
   const wsId = safeWorkspaceId(workspaceId || ctx?.workspaceId || 'aisimple');
   const startedAt = Date.now() - Math.max(0, Number(pendingErr.elapsedMs) || 0);
-  await putAiAsyncJob({
+  const jobDoc = {
     jobId: pendingErr.jobId,
     bridgeJobId: pendingErr.bridgeJobId || pendingErr.jobId,
     routeKind: String(routeKind || 'text'),
@@ -1468,7 +1603,13 @@ async function respondAsyncJobAccepted(res, pendingErr, { routeKind, ctx, worksp
     status: 'running',
     createdAt: startedAt,
     meta: meta && typeof meta === 'object' ? meta : {},
-  });
+  };
+  cacheAsyncJobMem(jobDoc);
+  try {
+    await putAiAsyncJob(jobDoc);
+  } catch (err) {
+    if (!isQuotaThrottleError(err)) throw err;
+  }
   res.set('Cache-Control', 'no-store');
   return res.status(202).json({
     ok: true,
@@ -1484,10 +1625,15 @@ async function respondAsyncJobAccepted(res, pendingErr, { routeKind, ctx, worksp
 }
 
 async function persistBreakdownForShortcode(shortCode, breakdown, engine) {
-  const sc = String(shortCode || '').trim();
+  const sc = String(shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
   if (!sc || !breakdown) return null;
-  await saveAppDoc('_ai_breakdowns', sc, breakdown).catch(() => {});
-  const config = await loadConfig();
+  await saveAppDoc(`ai_breakdown_${sc}`, {
+    shortCode: sc,
+    engine,
+    breakdown,
+    updatedAt: new Date().toISOString(),
+  }).catch(() => {});
+  const config = await loadConfig().catch(() => ({}));
   const savedVideos = Array.isArray(config.singleVideos) ? config.singleVideos : [];
   const hit = savedVideos.find((v) => v && v.shortCode === sc);
   if (hit) {
@@ -1540,17 +1686,29 @@ async function finalizeAnalyzerRunResult({
   agenticVideo = false,
   nicheBenchmarks = null,
   coachMemoryMeta = null,
+  mediaTelemetry = null,
+  draftFallback = null,
 }) {
+  const mt = normalizeBridgeMediaTelemetry(mediaTelemetry);
   const drafts = await loadDraftsIndex();
-  const draft = drafts.find((d) => d.draftId === draftId);
+  let draft = drafts.find((d) => d.draftId === draftId) || null;
+  if (!draft && draftFallback && typeof draftFallback === 'object') {
+    draft = {
+      ...draftFallback,
+      draftId: draftId || draftFallback.draftId,
+      versions: Array.isArray(draftFallback.versions) ? [...draftFallback.versions] : [],
+    };
+    drafts.unshift(draft);
+  }
   const latestVer = draft && Array.isArray(draft.versions) && draft.versions.length
     ? draft.versions[draft.versions.length - 1]
     : null;
+  const effectiveHasAudio = mt ? Boolean(mt.hasAudio) : Boolean(listenedAudio);
   const rawScores = (parsed && (parsed.scores || parsed.dimensions)) || {};
   const normScores = {
     hook: Number(rawScores.hook ?? 70),
     pacing: Number(rawScores.pacing ?? 70),
-    audio: Number(rawScores.audio ?? (listenedAudio ? 70 : 0)),
+    audio: Number(rawScores.audio ?? (effectiveHasAudio ? 70 : 0)),
     visuals: Number(rawScores.visuals ?? (watchedVideo ? 70 : 0)),
     cta: Number(rawScores.cta ?? 70),
   };
@@ -1587,12 +1745,16 @@ async function finalizeAnalyzerRunResult({
 
   const modalityCoverage = {
     watchedVideo: Boolean(watchedVideo),
-    listenedAudio: Boolean(listenedAudio),
+    listenedAudio: Boolean(listenedAudio && effectiveHasAudio),
     visionInspected: Boolean(visionInspected),
     twoPassUsed: Boolean(twoPassUsed),
     agenticVideo: Boolean(watchedVideo && agenticVideo),
     framesInspected: watchedVideo ? 1 : 0,
-    hasAudio: Boolean(listenedAudio),
+    hasAudio: effectiveHasAudio,
+    hasMediaTelemetry: Boolean(mt),
+    durationSec: mt?.durationSec ?? null,
+    cutsPer10s: mt?.cutsPer10s ?? null,
+    integratedLufs: mt?.integratedLufs ?? null,
     engine: engineUsed,
     visionError: String(visionError || ''),
   };
@@ -1604,10 +1766,16 @@ async function finalizeAnalyzerRunResult({
     latestVer.engine = engineUsed;
     latestVer.visionInspected = Boolean(visionInspected);
     latestVer.watchedVideo = Boolean(watchedVideo);
-    latestVer.listenedAudio = Boolean(listenedAudio);
+    latestVer.listenedAudio = Boolean(listenedAudio && effectiveHasAudio);
     latestVer.twoPassUsed = Boolean(twoPassUsed);
     latestVer.modalityCoverage = modalityCoverage;
     latestVer.perceptualLedger = perceptualLedger || null;
+    latestVer.mediaTelemetry = mt || latestVer.mediaTelemetry || null;
+    if (mt) {
+      if (mt.durationSec !== null) latestVer.duration = mt.durationSec;
+      latestVer.hasAudio = mt.hasAudio;
+      latestVer.audioDips = mt.audioDips;
+    }
     latestVer.mediaInspected = Boolean(watchedVideo);
     draft.overallScore = analysis.overallScore ?? draft.overallScore;
     draft.analysisMode = analysisMode;
@@ -1616,8 +1784,9 @@ async function finalizeAnalyzerRunResult({
     draft.coachMemoryMeta = coachMemoryMeta || draft.coachMemoryMeta || null;
     draft.modalityCoverage = modalityCoverage;
     draft.perceptualLedger = perceptualLedger || null;
+    draft.mediaTelemetry = mt || draft.mediaTelemetry || null;
     draft.updatedAt = nowIso;
-    await saveDraftsIndex(drafts);
+    await saveDraftsIndex(drafts).catch(() => {});
   }
 
   return {
@@ -1629,10 +1798,11 @@ async function finalizeAnalyzerRunResult({
     engine: engineUsed,
     visionInspected: Boolean(visionInspected),
     watchedVideo: Boolean(watchedVideo),
-    listenedAudio: Boolean(listenedAudio),
+    listenedAudio: Boolean(listenedAudio && effectiveHasAudio),
     twoPassUsed: Boolean(twoPassUsed),
     mediaInspected: Boolean(watchedVideo),
     modalityCoverage,
+    mediaTelemetry: mt || latestVer?.mediaTelemetry || null,
     perceptualLedger: perceptualLedger || null,
     nicheBenchmarks: draft?.nicheBenchmarks || nicheBenchmarks || null,
     coachMemoryMeta: draft?.coachMemoryMeta || coachMemoryMeta || null,
@@ -1748,8 +1918,74 @@ async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
       };
     }
     case 'analyzer_run': {
-      const parsed = extractJsonFromText(text) || { summary: text };
+      const bridgeMediaTelemetry = normalizeBridgeMediaTelemetry(
+        bridgeJob?.resultData?.mediaTelemetry || meta.mediaTelemetry || null
+      );
       const isAside = Boolean(meta.isAside || bridgeJob?.resultData?.watchedVideo);
+      if (meta.awaitingPass2 && meta.fullAuditPrompt) {
+        const ledger = extractJsonFromText(text) || { opening3sVisual: text.slice(0, 600) };
+        const telemetryBlock = formatBridgeTelemetryForPrompt(bridgeMediaTelemetry);
+        const p2Prompt = [
+          meta.fullAuditPrompt,
+          `PASS-1 VERIFIED WATCH+LISTEN PERCEPTUAL LEDGER (observed by ${engine}):\n${JSON.stringify(ledger).slice(0, 4000)}`,
+          telemetryBlock,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        let p2Parsed = null;
+        let p2Engine = '';
+        let p2Err = '';
+        try {
+          const cfg = await loadConfig().catch(() => ({}));
+          const p2 = await runTextCompletion({
+            provider: String(meta.provider || 'auto'),
+            routingConfig: cfg.aiRouting,
+            prompt: p2Prompt,
+            jsonMode: true,
+            caller: asyncJob.ownerUid && asyncJob.ownerUid !== 'local_owner' ? { userId: asyncJob.ownerUid } : null,
+            workspaceId: asyncJob.workspaceId || 'aisimple',
+            isWorkspaceMember: meta.isWorkspaceMember !== undefined ? Boolean(meta.isWorkspaceMember) : !IS_VERCEL,
+            asyncCapable: false,
+            deadlineMs: IS_VERCEL ? 38_000 : 90_000,
+          });
+          p2Parsed = extractJsonFromText(p2.text) || { summary: p2.text };
+          p2Engine = p2.engine;
+        } catch (err) {
+          p2Err = String(err?.message || 'Pass-2 strategist synthesis unavailable').slice(0, 220);
+          p2Parsed = {
+            overallScore: 72,
+            summary: String(ledger.opening3sVisual || text || 'Watch+Listen perceptual ledger captured.').slice(0, 560),
+            onScreenTextDetected: Array.isArray(ledger.onScreenTextDetected) ? ledger.onScreenTextDetected : [],
+            fixesBeforePosting: Array.isArray(ledger.frictionMoments)
+              ? ledger.frictionMoments.slice(0, 5).map((m, i) => ({
+                  priority: i + 1,
+                  timestamp: '0:00',
+                  issue: String(m),
+                  fix: 'Tighten this beat and re-run strategist synthesis.',
+                }))
+              : [],
+          };
+        }
+        return finalizeAnalyzerRunResult({
+          draftId: String(meta.draftId || ''),
+          analysisMode: String(meta.analysisMode || 'organic'),
+          conversionGoal: String(meta.conversionGoal || 'balanced'),
+          parsed: p2Parsed,
+          engineUsed: p2Engine ? `${engine} -> ${p2Engine} (2-pass)` : `${engine} (2-pass ledger)`,
+          watchedVideo: true,
+          listenedAudio: bridgeMediaTelemetry ? bridgeMediaTelemetry.hasAudio : true,
+          visionInspected: true,
+          twoPassUsed: true,
+          perceptualLedger: ledger,
+          visionError: p2Err || String(meta.visionError || ''),
+          agenticVideo: Boolean(meta.agenticVideo),
+          nicheBenchmarks: meta.nicheBenchmarks || null,
+          coachMemoryMeta: meta.coachMemoryMeta || null,
+          mediaTelemetry: bridgeMediaTelemetry,
+          draftFallback: meta.draftSnapshot || null,
+        });
+      }
+      const parsed = extractJsonFromText(text) || { summary: text };
       return finalizeAnalyzerRunResult({
         draftId: String(meta.draftId || ''),
         analysisMode: String(meta.analysisMode || 'organic'),
@@ -1757,7 +1993,7 @@ async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
         parsed,
         engineUsed: isAside ? engine : `${engine} (script-only)`,
         watchedVideo: isAside,
-        listenedAudio: isAside,
+        listenedAudio: isAside && (bridgeMediaTelemetry ? bridgeMediaTelemetry.hasAudio : true),
         visionInspected: isAside,
         twoPassUsed: Boolean(meta.twoPassUsed),
         perceptualLedger: meta.perceptualLedger || null,
@@ -1765,6 +2001,8 @@ async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
         agenticVideo: Boolean(meta.agenticVideo),
         nicheBenchmarks: meta.nicheBenchmarks || null,
         coachMemoryMeta: meta.coachMemoryMeta || null,
+        mediaTelemetry: bridgeMediaTelemetry,
+        draftFallback: meta.draftSnapshot || null,
       });
     }
     default:
@@ -1774,80 +2012,90 @@ async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
 
 app.get('/api/ai/jobs/:jobId', async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  const jobId = String(req.params.jobId || '').trim();
-  if (!jobId) {
-    return res.status(400).json({ ok: false, pending: false, status: 'invalid', message: 'Missing jobId.' });
-  }
-  const [ctx, asyncJob] = await Promise.all([resolveAiRequestContext(req), getAiAsyncJob(jobId)]);
-  if (!asyncJob) {
-    return res.status(404).json({
-      ok: false,
-      pending: false,
-      jobId,
-      status: 'not_found',
-      message: 'AI job not found or expired.',
-    });
-  }
-  const callerUid = resolveJobOwnerUid(ctx);
-  if (asyncJob.ownerUid && asyncJob.ownerUid !== callerUid) {
-    return res.status(403).json({
-      ok: false,
-      pending: false,
-      jobId,
-      status: 'forbidden',
-      message: 'You do not have permission to access this AI job.',
-    });
-  }
+  try {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!jobId) {
+      return res.status(400).json({ ok: false, pending: false, status: 'invalid', message: 'Missing jobId.' });
+    }
+    const [ctx, storedJob] = await Promise.all([
+      resolveAiRequestContext(req).catch(() => ({ caller: null, workspaceId: 'aisimple', isWorkspaceMember: !IS_VERCEL })),
+      getAiAsyncJob(jobId).catch((err) => {
+        if (isQuotaThrottleError(err)) return _asyncJobMemCache.get(jobId) || null;
+        throw err;
+      }),
+    ]);
+    const asyncJob = storedJob || _asyncJobMemCache.get(jobId) || null;
+    if (!asyncJob) {
+      return res.status(404).json({
+        ok: false,
+        pending: false,
+        jobId,
+        status: 'not_found',
+        message: 'AI job not found or expired.',
+      });
+    }
+    const callerUid = resolveJobOwnerUid(ctx);
+    if (asyncJob.ownerUid && asyncJob.ownerUid !== callerUid) {
+      return res.status(403).json({
+        ok: false,
+        pending: false,
+        jobId,
+        status: 'forbidden',
+        message: 'You do not have permission to access this AI job.',
+      });
+    }
 
-  const elapsedMs = Math.max(0, Date.now() - (Number(asyncJob.createdAt) || Date.now()));
-  if (asyncJob.status === 'completed' && asyncJob.result) {
-    return res.json({
-      ok: true,
-      pending: false,
-      jobId,
-      status: 'completed',
-      provider: asyncJob.provider || 'bridge',
-      deviceName: asyncJob.deviceName || 'Local Bridge',
-      elapsedMs: Number(asyncJob.elapsedMs) || elapsedMs,
-      result: asyncJob.result,
-    });
-  }
-  if (asyncJob.status === 'failed') {
-    return res.json({
-      ok: false,
-      pending: false,
-      jobId,
-      status: 'failed',
-      provider: asyncJob.provider || 'bridge',
-      deviceName: asyncJob.deviceName || 'Local Bridge',
-      elapsedMs: Number(asyncJob.elapsedMs) || elapsedMs,
-      message: asyncJob.error || 'AI job failed.',
-      error: asyncJob.error || 'AI job failed.',
-    });
-  }
+    const elapsedMs = Math.max(0, Date.now() - (Number(asyncJob.createdAt) || Date.now()));
+    if (asyncJob.status === 'completed' && asyncJob.result) {
+      return res.json({
+        ok: true,
+        pending: false,
+        jobId,
+        status: 'completed',
+        provider: asyncJob.provider || 'bridge',
+        deviceName: asyncJob.deviceName || 'Local Bridge',
+        elapsedMs: Number(asyncJob.elapsedMs) || elapsedMs,
+        result: asyncJob.result,
+      });
+    }
+    if (asyncJob.status === 'failed') {
+      return res.json({
+        ok: false,
+        pending: false,
+        jobId,
+        status: 'failed',
+        provider: asyncJob.provider || 'bridge',
+        deviceName: asyncJob.deviceName || 'Local Bridge',
+        elapsedMs: Number(asyncJob.elapsedMs) || elapsedMs,
+        message: asyncJob.error || 'AI job failed.',
+        error: asyncJob.error || 'AI job failed.',
+      });
+    }
 
-  const bridgeJob = await getBridgeJobStatus(asyncJob.bridgeJobId || jobId);
-  if (!bridgeJob) {
-    const errMsg = 'Local bridge job expired before completing.';
-    await putAiAsyncJob({ ...asyncJob, status: 'failed', elapsedMs, error: errMsg }).catch(() => {});
-    return res.json({
-      ok: false,
-      pending: false,
-      jobId,
-      status: 'failed',
-      provider: asyncJob.provider || 'bridge',
-      deviceName: asyncJob.deviceName || 'Local Bridge',
-      elapsedMs,
-      message: errMsg,
-      error: errMsg,
-    });
-  }
+    let bridgeJob = null;
+    try {
+      bridgeJob = await getBridgeJobStatus(asyncJob.bridgeJobId || jobId);
+    } catch (err) {
+      if (isQuotaThrottleError(err)) {
+        return res.json({
+          ok: true,
+          pending: true,
+          jobId,
+          status: 'running',
+          provider: asyncJob.provider || 'bridge',
+          deviceName: asyncJob.deviceName || 'Local Bridge',
+          elapsedMs,
+          message: `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})… waiting for cloud storage (${Math.round(elapsedMs / 1000)}s)`,
+        });
+      }
+      throw err;
+    }
 
-  if (bridgeJob.status === 'queued' || bridgeJob.status === 'claimed') {
-    if (bridgeJob.expiresAt && bridgeJob.expiresAt <= Date.now()) {
-      const errMsg = `Local bridge timed out after ${Math.round(elapsedMs / 1000)}s.`;
-      await removeBridgeJob(bridgeJob.jobId).catch(() => {});
-      await putAiAsyncJob({ ...asyncJob, status: 'failed', elapsedMs, error: errMsg }).catch(() => {});
+    if (!bridgeJob) {
+      const errMsg = 'Local bridge job expired before completing.';
+      const failedDoc = { ...asyncJob, status: 'failed', elapsedMs, error: errMsg };
+      cacheAsyncJobMem(failedDoc);
+      await putAiAsyncJob(failedDoc).catch(() => {});
       return res.json({
         ok: false,
         pending: false,
@@ -1860,6 +2108,93 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
         error: errMsg,
       });
     }
+
+    if (bridgeJob.status === 'queued' || bridgeJob.status === 'claimed') {
+      if (bridgeJob.expiresAt && bridgeJob.expiresAt <= Date.now()) {
+        const errMsg = `Local bridge timed out after ${Math.round(elapsedMs / 1000)}s.`;
+        await removeBridgeJob(bridgeJob.jobId).catch(() => {});
+        const failedDoc = { ...asyncJob, status: 'failed', elapsedMs, error: errMsg };
+        cacheAsyncJobMem(failedDoc);
+        await putAiAsyncJob(failedDoc).catch(() => {});
+        return res.json({
+          ok: false,
+          pending: false,
+          jobId,
+          status: 'failed',
+          provider: asyncJob.provider || 'bridge',
+          deviceName: asyncJob.deviceName || 'Local Bridge',
+          elapsedMs,
+          message: errMsg,
+          error: errMsg,
+        });
+      }
+      return res.json({
+        ok: true,
+        pending: true,
+        jobId,
+        status: 'running',
+        provider: asyncJob.provider || 'bridge',
+        deviceName: asyncJob.deviceName || 'Local Bridge',
+        elapsedMs,
+        message: `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})… (${Math.round(elapsedMs / 1000)}s)`,
+      });
+    }
+
+    if (bridgeJob.status === 'error') {
+      const errMsg = String(bridgeJob.error || 'Local bridge execution failed.');
+      await removeBridgeJob(bridgeJob.jobId).catch(() => {});
+      const failedDoc = { ...asyncJob, status: 'failed', elapsedMs, error: errMsg };
+      cacheAsyncJobMem(failedDoc);
+      await putAiAsyncJob(failedDoc).catch(() => {});
+      return res.json({
+        ok: false,
+        pending: false,
+        jobId,
+        status: 'failed',
+        provider: asyncJob.provider || 'bridge',
+        deviceName: asyncJob.deviceName || 'Local Bridge',
+        elapsedMs,
+        message: errMsg,
+        error: errMsg,
+      });
+    }
+
+    if (bridgeJob.status === 'done') {
+      try {
+        const result = await finalizeAsyncAiJob(asyncJob, bridgeJob);
+        await removeBridgeJob(bridgeJob.jobId).catch(() => {});
+        const doneDoc = { ...asyncJob, status: 'completed', elapsedMs, result };
+        cacheAsyncJobMem(doneDoc);
+        await putAiAsyncJob(doneDoc).catch(() => {});
+        return res.json({
+          ok: true,
+          pending: false,
+          jobId,
+          status: 'completed',
+          provider: asyncJob.provider || 'bridge',
+          deviceName: asyncJob.deviceName || 'Local Bridge',
+          elapsedMs,
+          result,
+        });
+      } catch (err) {
+        const errMsg = String(err?.message || 'Failed finalizing AI job result.');
+        const failedDoc = { ...asyncJob, status: 'failed', elapsedMs, error: errMsg };
+        cacheAsyncJobMem(failedDoc);
+        await putAiAsyncJob(failedDoc).catch(() => {});
+        return res.json({
+          ok: false,
+          pending: false,
+          jobId,
+          status: 'failed',
+          provider: asyncJob.provider || 'bridge',
+          deviceName: asyncJob.deviceName || 'Local Bridge',
+          elapsedMs,
+          message: errMsg,
+          error: errMsg,
+        });
+      }
+    }
+
     return res.json({
       ok: true,
       pending: true,
@@ -1868,69 +2203,18 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
       provider: asyncJob.provider || 'bridge',
       deviceName: asyncJob.deviceName || 'Local Bridge',
       elapsedMs,
-      message: `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})… (${Math.round(elapsedMs / 1000)}s)`,
+      message: `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})…`,
     });
-  }
-
-  if (bridgeJob.status === 'error') {
-    const errMsg = String(bridgeJob.error || 'Local bridge execution failed.');
-    await removeBridgeJob(bridgeJob.jobId).catch(() => {});
-    await putAiAsyncJob({ ...asyncJob, status: 'failed', elapsedMs, error: errMsg }).catch(() => {});
-    return res.json({
+  } catch (err) {
+    return res.status(isQuotaThrottleError(err) ? 503 : 500).json({
       ok: false,
       pending: false,
-      jobId,
-      status: 'failed',
-      provider: asyncJob.provider || 'bridge',
-      deviceName: asyncJob.deviceName || 'Local Bridge',
-      elapsedMs,
-      message: errMsg,
-      error: errMsg,
+      status: 'error',
+      message: isQuotaThrottleError(err)
+        ? 'Cloud storage is temporarily rate-limited while checking job status — retrying automatically.'
+        : String(err?.message || 'Failed checking AI job status.'),
     });
   }
-
-  if (bridgeJob.status === 'done') {
-    try {
-      const result = await finalizeAsyncAiJob(asyncJob, bridgeJob);
-      await removeBridgeJob(bridgeJob.jobId).catch(() => {});
-      await putAiAsyncJob({ ...asyncJob, status: 'completed', elapsedMs, result }).catch(() => {});
-      return res.json({
-        ok: true,
-        pending: false,
-        jobId,
-        status: 'completed',
-        provider: asyncJob.provider || 'bridge',
-        deviceName: asyncJob.deviceName || 'Local Bridge',
-        elapsedMs,
-        result,
-      });
-    } catch (err) {
-      const errMsg = String(err?.message || 'Failed finalizing AI job result.');
-      await putAiAsyncJob({ ...asyncJob, status: 'failed', elapsedMs, error: errMsg }).catch(() => {});
-      return res.json({
-        ok: false,
-        pending: false,
-        jobId,
-        status: 'failed',
-        provider: asyncJob.provider || 'bridge',
-        deviceName: asyncJob.deviceName || 'Local Bridge',
-        elapsedMs,
-        message: errMsg,
-        error: errMsg,
-      });
-    }
-  }
-
-  return res.json({
-    ok: true,
-    pending: true,
-    jobId,
-    status: 'running',
-    provider: asyncJob.provider || 'bridge',
-    deviceName: asyncJob.deviceName || 'Local Bridge',
-    elapsedMs,
-    message: `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})…`,
-  });
 });
 
 // ───────────────────────── A+ Chief of Staff Chat & Script Studio Prompt Builders ─────────────────────────
@@ -2786,52 +3070,78 @@ export async function generateDeepBreakdown(reel, { provider = 'auto', routingCo
 }
 
 app.post('/api/ai/breakdown', async (req, res) => {
-  const data = req.body || {};
-  const wsId = safeWorkspaceId(data.workspaceId || data.workspace || data.workspaceProfile?.id || 'aisimple');
-  const [config, ctx, richBrain] = await Promise.all([
-    loadConfig(),
-    resolveAiRequestContext(req, wsId),
-    resolveRichWorkspaceBrain(data, wsId),
-  ]);
-  const reel = data.reel && typeof data.reel === 'object' ? { ...data.reel } : {};
-  if (data.shortCode && !reel.shortCode) reel.shortCode = String(data.shortCode);
-  const sc = String(data.shortCode || reel.shortCode || '').trim();
-
   try {
-    const { breakdown, engine, latencyMs } = await generateDeepBreakdown(reel, {
-      provider: String(data.provider || 'auto'),
-      routingConfig: config.aiRouting,
-      workspaceProfile: richBrain,
-      aiCtx: { ...ctx, ...resolveAsyncAiOptions(req) },
-    });
-
-    // Best-effort durable persistence so reloading keeps the breakdown
-    if (sc) {
-      await persistBreakdownForShortcode(sc, breakdown, engine);
-    }
-
-    res.json({ ok: true, engine, breakdown, latencyMs });
-  } catch (err) {
-    if (err instanceof BridgeJobPendingError) {
-      return respondAsyncJobAccepted(res, err, {
-        routeKind: 'breakdown',
-        ctx,
+    const data = req.body || {};
+    const wsId = safeWorkspaceId(data.workspaceId || data.workspace || data.workspaceProfile?.id || 'aisimple');
+    const [config, ctx, richBrain] = await Promise.all([
+      loadConfig().catch(() => ({})),
+      resolveAiRequestContext(req, wsId).catch(() => ({
+        caller: null,
         workspaceId: wsId,
-        meta: {
-          shortCode: sc,
-          reel: {
+        isWorkspaceMember: !IS_VERCEL,
+        isWorkspaceOwner: false,
+      })),
+      resolveRichWorkspaceBrain(data, wsId).catch(() =>
+        data.brain && typeof data.brain === 'object' ? data.brain : {}
+      ),
+    ]);
+    const reel = data.reel && typeof data.reel === 'object' ? { ...data.reel } : {};
+    if (data.shortCode && !reel.shortCode) reel.shortCode = String(data.shortCode);
+    const sc = String(data.shortCode || reel.shortCode || '').trim();
+
+    try {
+      const { breakdown, engine, latencyMs } = await generateDeepBreakdown(reel, {
+        provider: String(data.provider || 'auto'),
+        routingConfig: config.aiRouting,
+        workspaceProfile: richBrain,
+        aiCtx: { ...ctx, ...resolveAsyncAiOptions(req) },
+      });
+
+      // Best-effort durable persistence so reloading keeps the breakdown
+      if (sc) {
+        await persistBreakdownForShortcode(sc, breakdown, engine).catch(() => {});
+      }
+
+      return res.json({ ok: true, engine, breakdown, latencyMs });
+    } catch (err) {
+      if (err instanceof BridgeJobPendingError) {
+        return respondAsyncJobAccepted(res, err, {
+          routeKind: 'breakdown',
+          ctx,
+          workspaceId: wsId,
+          meta: {
             shortCode: sc,
-            creator_username: reel.creator_username || reel.creator || '',
-            platform: reel.platform || 'instagram',
-            duration: reel.duration || 0,
-            caption: String(reel.caption || '').slice(0, 1600),
-            title: String(reel.title || '').slice(0, 300),
-            transcript: String(reel.transcript || '').slice(0, 8000),
+            reel: {
+              shortCode: sc,
+              creator_username: reel.creator_username || reel.creator || '',
+              platform: reel.platform || 'instagram',
+              duration: reel.duration || 0,
+              caption: String(reel.caption || '').slice(0, 1600),
+              title: String(reel.title || '').slice(0, 300),
+              transcript: String(reel.transcript || '').slice(0, 8000),
+            },
           },
-        },
+        });
+      }
+      const status = Number(err?.statusCode) || 503;
+      const rawMsg = String(err?.message || 'Video breakdown failed');
+      const friendlyMsg = isQuotaThrottleError(err)
+        ? 'Cloud storage daily quota is temporarily throttled. Check Settings → AI Engine & Bridge to use a server environment API key or wait for quota reset.'
+        : rawMsg;
+      return res.status(status).json({
+        ok: false,
+        message: friendlyMsg,
+        degradedQuota: Boolean(err?.degradedQuota || isQuotaThrottleError(err)),
+        ...(Array.isArray(err?.attempts) && err.attempts.length ? { attempts: err.attempts } : {}),
       });
     }
-    res.status(503).json({ ok: false, message: String(err?.message || 'Video breakdown failed') });
+  } catch (outerErr) {
+    return res.status(503).json({
+      ok: false,
+      message: isQuotaThrottleError(outerErr)
+        ? 'Cloud storage daily quota is temporarily throttled while preparing Deep Breakdown. Retry shortly or check Settings → AI Engine & Bridge.'
+        : String(outerErr?.message || 'Video breakdown failed unexpectedly.'),
+    });
   }
 });
 
@@ -3822,21 +4132,50 @@ app.get('/api/schedule', async (_req, res) => {
 
 // ───────────────────────── Media & Reel Analyzer Routes ─────────────────────────
 
-async function loadDraftsIndex() {
+const DRAFTS_CACHE_TTL_MS = 20_000;
+let _draftsIndexCache = { fetchedAt: 0, drafts: null };
+
+async function loadDraftsIndexWithStatus({ force = false } = {}) {
   if (IS_VERCEL) {
-    const cloud = await loadAppDoc('drafts_index', null).catch(() => null);
-    if (Array.isArray(cloud)) return cloud;
+    if (!force && Array.isArray(_draftsIndexCache.drafts) && Date.now() - _draftsIndexCache.fetchedAt < DRAFTS_CACHE_TTL_MS) {
+      return { drafts: _draftsIndexCache.drafts, degraded: false, cached: true };
+    }
+    let cloudErr = null;
+    const cloud = await loadAppDoc('drafts_index', null).catch((err) => {
+      cloudErr = err;
+      return null;
+    });
+    if (Array.isArray(cloud)) {
+      _draftsIndexCache = { fetchedAt: Date.now(), drafts: cloud };
+      return { drafts: cloud, degraded: false, cached: false };
+    }
+    if (Array.isArray(_draftsIndexCache.drafts)) {
+      return { drafts: _draftsIndexCache.drafts, degraded: true, cached: true };
+    }
+    // On Vercel Firestore mode, loadAppDoc returns null both when empty and when Firestore 429 occurred.
+    const isFirestoreMode = getPersistenceMode() === 'firestore';
+    return { drafts: [], degraded: Boolean(cloudErr || isFirestoreMode), cached: false };
   }
   try {
     const raw = await fs.readFile(DRAFTS_INDEX_FILE, 'utf8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    _draftsIndexCache = { fetchedAt: Date.now(), drafts: list };
+    return { drafts: list, degraded: false, cached: false };
   } catch {
-    return [];
+    return { drafts: [], degraded: false, cached: false };
   }
 }
 
+async function loadDraftsIndex() {
+  const { drafts } = await loadDraftsIndexWithStatus();
+  return drafts;
+}
+
 async function saveDraftsIndex(drafts) {
+  if (Array.isArray(drafts)) {
+    _draftsIndexCache = { fetchedAt: Date.now(), drafts };
+  }
   if (IS_VERCEL) {
     await saveAppDoc('drafts_index', drafts);
     return;
@@ -3860,108 +4199,129 @@ function safeDraftId(raw) {
 }
 
 app.post('/api/media/watch-frames', async (req, res) => {
-  const shortCode = String(req.body?.shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!shortCode) {
-    return res.status(400).json({ ok: false, message: 'Provide a shortCode.' });
-  }
-  const reel = req.body?.reel && typeof req.body.reel === 'object' ? req.body.reel : {};
-  const thumbsFramesDir = path.join(__dirname, 'thumbs', 'frames');
-  let frames = [];
   try {
-    const files = await fs.readdir(thumbsFramesDir);
-    frames = files
-      .filter((f) => f.startsWith(`${shortCode}_v`) && /\.(?:jpe?g|png|webp)$/i.test(f))
-      .sort()
-      .map((f, idx) => ({
-        index: idx + 1,
-        sec: idx * 3,
-        timeLabel: `0:${String(idx * 3).padStart(2, '0')}`,
-        url: `thumbs/frames/${encodeURIComponent(f)}`,
-      }));
-  } catch {}
+    const shortCode = String(req.body?.shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!shortCode) {
+      return res.status(400).json({ ok: false, message: 'Provide a shortCode.' });
+    }
+    const reel = req.body?.reel && typeof req.body.reel === 'object' ? req.body.reel : {};
+    const thumbsFramesDir = path.join(__dirname, 'thumbs', 'frames');
+    let frames = [];
+    try {
+      const files = await fs.readdir(thumbsFramesDir);
+      frames = files
+        .filter((f) => f.startsWith(`${shortCode}_v`) && /\.(?:jpe?g|png|webp)$/i.test(f))
+        .sort()
+        .map((f, idx) => ({
+          index: idx + 1,
+          sec: idx * 3,
+          timeLabel: `0:${String(idx * 3).padStart(2, '0')}`,
+          url: `thumbs/frames/${encodeURIComponent(f)}`,
+        }));
+    } catch {}
 
-  if (!frames.length) {
-    return res.status(503).json({
-      ok: false,
-      shortCode,
-      frames: [],
-      visionInspected: false,
-      mediaInspected: false,
-      visionError: 'No pre-extracted keyframes stored for this clip. Pair your 24/7 Bridge (with Aside Browser or ffmpeg) in Settings for full Watch+Listen.',
-      message: 'No extracted keyframes stored on cloud host yet. Connect your 24/7 Bridge in Settings to watch and listen to the full video directly.',
-    });
-  }
-
-  const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
-  const [config, ctx, brain] = await Promise.all([
-    loadConfig(),
-    resolveAiRequestContext(req, wsId),
-    resolveRichWorkspaceBrain(req.body || {}, wsId),
-  ]);
-  const brainText = formatBrainContext(brain, { maxChars: 2400 });
-  try {
-    const out = await runTextCompletion({
-      provider: String(req.body?.provider || 'auto'),
-      modality: 'vision',
-      routingConfig: config.aiRouting,
-      ...ctx,
-      ...resolveAsyncAiOptions(req),
-      system: [
-        'You are a forensic short-form visual pacing & retention auditor. Diagnose exact timestamped visual hooks, Triple-Hook Alignment / Silent Test pass/fail, cut rhythm, on-screen text legibility, visual proof gaps, and retention drop risks — ZERO generic advice like "add more B-roll".',
-        WHITE_LABEL_RULE,
-        ANTI_SLOP_CRAFT_STANDARD,
-        EDITING_VISUAL_RUBRIC,
-        brainText ? `ACTIVE FOUNDER VISUAL CONTEXT:\n${brainText}` : '',
-        'Return strictly valid JSON: { "summary": string, "visualHooks": string[], "onScreenText": string[], "shotPacing": { "paceRating": "fast"|"medium"|"slow", "estimatedCutStyle": string, "retentionRisk": string }, "visualProof": string[], "frameNotes": [{ "index": number, "sec": number, "timeLabel": string, "visualNote": string, "onScreenText": string }] }.',
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
-      prompt: `Review visual story beats for clip "${shortCode}" (${frames.length} extracted frames at ${frames.map((f) => f.timeLabel).join(', ')}).\nCaption: ${String(
-        reel.caption || ''
-      ).slice(0, 800)}\nTranscript: ${String(reel.transcript || '').slice(0, 2400)}\n\nFor every frameNote, cite the exact timestamp and the specific visual/text action or retention fix needed.`,
-      jsonMode: true,
-    });
-    return res.json(
-      buildWatchFramesPayload({
+    if (!frames.length) {
+      return res.status(503).json({
+        ok: false,
         shortCode,
-        frames,
-        text: out.text,
-        engine: out.engine,
-        visionInspected: Boolean(out.visionInspected),
-      })
-    );
-  } catch (err) {
-    if (err instanceof BridgeJobPendingError) {
-      return respondAsyncJobAccepted(res, err, {
-        routeKind: 'watch_frames',
-        ctx,
-        meta: { shortCode, frames },
+        frames: [],
+        visionInspected: false,
+        mediaInspected: false,
+        visionError: 'No pre-extracted keyframes stored for this clip. Pair your 24/7 Bridge (with Aside Browser or ffmpeg) in Settings for full Watch+Listen.',
+        message: 'No extracted keyframes stored on cloud host yet. Connect your 24/7 Bridge in Settings to watch and listen to the full video directly.',
       });
     }
+
+    const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+    const [config, ctx, brain] = await Promise.all([
+      loadConfig().catch(() => ({})),
+      resolveAiRequestContext(req, wsId).catch(() => ({ caller: null, workspaceId: wsId, isWorkspaceMember: !IS_VERCEL })),
+      resolveRichWorkspaceBrain(req.body || {}, wsId).catch(() => ({})),
+    ]);
+    const brainText = formatBrainContext(brain, { maxChars: 2400 });
+    try {
+      const out = await runTextCompletion({
+        provider: String(req.body?.provider || 'auto'),
+        modality: 'vision',
+        routingConfig: config.aiRouting,
+        ...ctx,
+        ...resolveAsyncAiOptions(req),
+        system: [
+          'You are a forensic short-form visual pacing & retention auditor. Diagnose exact timestamped visual hooks, Triple-Hook Alignment / Silent Test pass/fail, cut rhythm, on-screen text legibility, visual proof gaps, and retention drop risks — ZERO generic advice like "add more B-roll".',
+          WHITE_LABEL_RULE,
+          ANTI_SLOP_CRAFT_STANDARD,
+          EDITING_VISUAL_RUBRIC,
+          brainText ? `ACTIVE FOUNDER VISUAL CONTEXT:\n${brainText}` : '',
+          'Return strictly valid JSON: { "summary": string, "visualHooks": string[], "onScreenText": string[], "shotPacing": { "paceRating": "fast"|"medium"|"slow", "estimatedCutStyle": string, "retentionRisk": string }, "visualProof": string[], "frameNotes": [{ "index": number, "sec": number, "timeLabel": string, "visualNote": string, "onScreenText": string }] }.',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        prompt: `Review visual story beats for clip "${shortCode}" (${frames.length} extracted frames at ${frames.map((f) => f.timeLabel).join(', ')}).\nCaption: ${String(
+          reel.caption || ''
+        ).slice(0, 800)}\nTranscript: ${String(reel.transcript || '').slice(0, 2400)}\n\nFor every frameNote, cite the exact timestamp and the specific visual/text action or retention fix needed.`,
+        jsonMode: true,
+      });
+      return res.json(
+        buildWatchFramesPayload({
+          shortCode,
+          frames,
+          text: out.text,
+          engine: out.engine,
+          visionInspected: Boolean(out.visionInspected),
+        })
+      );
+    } catch (err) {
+      if (err instanceof BridgeJobPendingError) {
+        return respondAsyncJobAccepted(res, err, {
+          routeKind: 'watch_frames',
+          ctx,
+          meta: { shortCode, frames },
+        });
+      }
+      return res.status(503).json({
+        ok: false,
+        shortCode,
+        frames,
+        visionInspected: false,
+        visionError: String(err?.message || 'Vision provider unavailable'),
+        message: String(err?.message || 'Visual frame audit unavailable — connect Local Bridge or configure an AI provider in Settings.'),
+      });
+    }
+  } catch (outerErr) {
     return res.status(503).json({
       ok: false,
-      shortCode,
-      frames,
+      frames: [],
       visionInspected: false,
-      visionError: String(err?.message || 'Vision provider unavailable'),
-      message: String(err?.message || 'Visual frame audit unavailable — connect Local Bridge or configure an AI provider in Settings.'),
+      message: String(outerErr?.message || 'Visual frame audit failed.'),
     });
   }
 });
 
 app.get('/api/analyzer/drafts', async (req, res) => {
-  const rawWs = req.query.workspace || req.query.workspaceId || 'aisimple';
-  const wsId = String(rawWs).toLowerCase() === 'all' ? 'all' : safeWorkspaceId(rawWs);
-  const allDrafts = await loadDraftsIndex();
-  const filtered = wsId === 'all' ? allDrafts : allDrafts.filter((d) => (d.workspaceId || 'aisimple') === wsId);
-  res.set('Cache-Control', 'no-store');
-  res.json({
-    ok: true,
-    workspaceId: wsId,
-    maxUploadBytes: MAX_VIDEO_UPLOAD_BYTES,
-    count: filtered.length,
-    drafts: filtered,
-  });
+  try {
+    const rawWs = req.query.workspace || req.query.workspaceId || 'aisimple';
+    const wsId = String(rawWs).toLowerCase() === 'all' ? 'all' : safeWorkspaceId(rawWs);
+    const { drafts: allDrafts, degraded } = await loadDraftsIndexWithStatus();
+    const filtered = wsId === 'all' ? allDrafts : allDrafts.filter((d) => (d.workspaceId || 'aisimple') === wsId);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      workspaceId: wsId,
+      maxUploadBytes: MAX_VIDEO_UPLOAD_BYTES,
+      count: filtered.length,
+      storageDegraded: Boolean(degraded),
+      drafts: filtered,
+    });
+  } catch (err) {
+    res.status(503).json({
+      ok: false,
+      storageDegraded: true,
+      drafts: [],
+      message: isQuotaThrottleError(err)
+        ? 'Cloud drafts index is temporarily rate-limited by Firestore quota.'
+        : String(err?.message || 'Failed loading drafts.'),
+    });
+  }
 });
 
 app.post('/api/analyzer/upload', async (req, res) => {
@@ -3996,15 +4356,23 @@ app.post('/api/analyzer/upload', async (req, res) => {
       } catch (err) {
         return sendZeroDriveError(res, err);
       }
+      const driveId = String(req.body?.drive_id || req.body?.driveId || '').trim();
       const mediaRef = normalizeMediaRef(
         {
           path: safePath,
           item_id: req.body?.item_id || req.body?.itemId,
           revision: req.body?.revision,
           size: req.body?.size || req.body?.fileSize,
+          drive_id: driveId || undefined,
         },
-        safePath
+        safePath,
+        driveId || 'primary'
       );
+      const requestedAnalysisMode = ['ad', 'ads', 'paid', 'ads_only'].includes(
+        String(req.body?.analysisMode || req.body?.mode || '').trim().toLowerCase()
+      )
+        ? 'ad'
+        : 'organic';
       const title =
         String(req.body?.title || '').trim().slice(0, 160) ||
         path.basename(rawName, ext).replace(/[_-]+/g, ' ').trim().slice(0, 160) ||
@@ -4018,6 +4386,7 @@ app.post('/api/analyzer/upload', async (req, res) => {
           draftId: safeDraftId(req.body?.draftId || `draft_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`),
           workspaceId: wsId,
           title,
+          analysisMode: requestedAnalysisMode,
           latestVersion: 1,
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -4026,7 +4395,11 @@ app.post('/api/analyzer/upload', async (req, res) => {
         drafts.unshift(draft);
       }
       const nextVer = (draft.versions?.length || 0) + 1;
-      const streamUrlEndpoint = `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}`;
+      const driveIdQuery =
+        mediaRef.drive_id && mediaRef.drive_id !== 'primary'
+          ? `&driveId=${encodeURIComponent(mediaRef.drive_id)}`
+          : '';
+      const streamUrlEndpoint = `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}${driveIdQuery}`;
       draft.versions.push({
         version: nextVer,
         filename: rawName,
@@ -4041,7 +4414,13 @@ app.post('/api/analyzer/upload', async (req, res) => {
       });
       draft.latestVersion = nextVer;
       draft.updatedAt = nowIso;
-      await saveDraftsIndex(drafts);
+      let storageWarning = '';
+      try {
+        await saveDraftsIndex(drafts);
+      } catch (saveErr) {
+        if (!isQuotaThrottleError(saveErr)) throw saveErr;
+        storageWarning = 'Draft registered in session cache while cloud storage quota recovers.';
+      }
       return res.json({
         ok: true,
         draftId: draft.draftId,
@@ -4052,6 +4431,7 @@ app.post('/api/analyzer/upload', async (req, res) => {
         ref: mediaRef,
         streamUrlEndpoint,
         maxUploadBytes: MAX_VIDEO_UPLOAD_BYTES,
+        ...(storageWarning ? { storageWarning } : {}),
         draft,
       });
     }
@@ -4072,6 +4452,11 @@ app.post('/api/analyzer/upload', async (req, res) => {
         path.basename(rawName, ext).replace(/[_-]+/g, ' ').trim().slice(0, 160) ||
         'Untitled Draft';
 
+      const requestedAnalysisMode = ['ad', 'ads', 'paid', 'ads_only'].includes(
+        String(req.body?.analysisMode || req.body?.mode || '').trim().toLowerCase()
+      )
+        ? 'ad'
+        : 'organic';
       const drafts = await loadDraftsIndex();
       let draft = parentId ? drafts.find((d) => d.draftId === parentId) : null;
       const nowIso = new Date().toISOString();
@@ -4080,6 +4465,7 @@ app.post('/api/analyzer/upload', async (req, res) => {
           draftId: safeDraftId(req.body?.draftId || `draft_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`),
           workspaceId: wsId,
           title,
+          analysisMode: requestedAnalysisMode,
           latestVersion: 1,
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -4100,7 +4486,9 @@ app.post('/api/analyzer/upload', async (req, res) => {
       });
       draft.latestVersion = nextVer;
       draft.updatedAt = nowIso;
-      await saveDraftsIndex(drafts);
+      await saveDraftsIndex(drafts).catch((saveErr) => {
+        if (!isQuotaThrottleError(saveErr)) throw saveErr;
+      });
       return res.json({
         ok: true,
         draftId: draft.draftId,
@@ -4247,10 +4635,16 @@ app.post('/api/analyzer/upload', async (req, res) => {
           path.basename(rawName, ext).replace(/[_-]+/g, ' ').trim().slice(0, 160) ||
           'Untitled Draft';
         if (!draft) {
+          const requestedAnalysisMode = ['ad', 'ads', 'paid', 'ads_only'].includes(
+            String(req.query.analysisMode || req.query.mode || '').trim().toLowerCase()
+          )
+            ? 'ad'
+            : 'organic';
           draft = {
             draftId,
             workspaceId: wsId,
             title: cleanTitle,
+            analysisMode: requestedAnalysisMode,
             latestVersion: nextVer,
             createdAt: nowIso,
             updatedAt: nowIso,
@@ -4370,10 +4764,16 @@ app.post('/api/analyzer/upload', async (req, res) => {
       'Untitled Draft';
 
     if (!draft) {
+      const requestedAnalysisMode = ['ad', 'ads', 'paid', 'ads_only'].includes(
+        String(req.query.analysisMode || req.query.mode || '').trim().toLowerCase()
+      )
+        ? 'ad'
+        : 'organic';
       draft = {
         draftId,
         workspaceId: wsId,
         title: cleanTitle,
+        analysisMode: requestedAnalysisMode,
         latestVersion: nextVer,
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -4405,358 +4805,514 @@ app.post('/api/analyzer/upload', async (req, res) => {
 });
 
 app.post('/api/analyzer/run', async (req, res) => {
-  const data = req.body || {};
-  const draftId = safeDraftId(data.draftId || '');
-  const wsId = safeWorkspaceId(data.workspaceId || data.workspace || 'aisimple');
-  const drafts = await loadDraftsIndex();
-  const draft = drafts.find((d) => d.draftId === draftId);
-  if (!draft || !Array.isArray(draft.versions) || !draft.versions.length) {
-    return res.status(404).json({ ok: false, message: `Draft video not found for "${draftId}".` });
-  }
+  try {
+    const data = req.body || {};
+    const draftId = safeDraftId(data.draftId || '');
+    const wsId = safeWorkspaceId(data.workspaceId || data.workspace || 'aisimple');
+    const analysisMode = ['ad', 'ads', 'paid', 'ads_only'].includes(
+      String(data.analysisMode || data.mode || 'organic').trim().toLowerCase()
+    )
+      ? 'ad'
+      : 'organic';
+    const conversionGoal = String(
+      data.conversionGoal || data.goal || (analysisMode === 'ad' ? 'purchases_roas' : 'balanced')
+    )
+      .trim()
+      .slice(0, 60);
+    const scriptHint = String(data.scriptHint || '').trim().slice(0, 6000);
+    const twoPass = Boolean(data.twoPass);
+    const halfLifeDays = Number(data.halfLifeDays || 30) || 30;
+    const myFollowers = Number(data.myFollowers || 0) || 0;
 
-  const latestVer = draft.versions[draft.versions.length - 1];
-  const title = String(data.title || draft.title || 'Untitled Draft').trim().slice(0, 160);
-  const scriptHint = String(data.scriptHint || '').trim().slice(0, 6000);
-  const analysisMode = ['ad', 'ads', 'paid', 'ads_only'].includes(String(data.analysisMode || data.mode || 'organic').trim().toLowerCase()) ? 'ad' : 'organic';
-  const conversionGoal = String(data.conversionGoal || data.goal || (analysisMode === 'ad' ? 'purchases_roas' : 'balanced')).trim().slice(0, 60);
-  const twoPass = Boolean(data.twoPass);
-  const halfLifeDays = Number(data.halfLifeDays || 30) || 30;
-  const myFollowers = Number(data.myFollowers || 0) || 0;
-  draft.title = title;
-
-  const [config, ctx, asideSettings, nichePkt, coachPkt] = await Promise.all([
-    loadConfig(),
-    resolveAiRequestContext(req, wsId),
-    loadAsideSettingsDurable(),
-    buildGroundingPacket({
+    const { drafts, degraded: draftsDegraded } = await loadDraftsIndexWithStatus();
+    let draft = drafts.find((d) => d.draftId === draftId) || null;
+    const ctx = await resolveAiRequestContext(req, wsId).catch(() => ({
+      caller: null,
       workspaceId: wsId,
-      topicHint: `${title} ${scriptHint.slice(0, 240)}`.trim(),
-      analysisMode,
-      conversionGoal,
-      myFollowers,
-      halfLifeDays,
-    }).catch(() => null),
-    formatCoachMemoryForPrompt(wsId, analysisMode, conversionGoal).catch(() => null),
-  ]);
-  const brain = await resolveRichWorkspaceBrain(
-    { ...(data.workspaceBrain && typeof data.workspaceBrain === 'object' ? { brain: data.workspaceBrain } : {}), workspaceId: wsId },
-    wsId
-  );
-  const brainText = formatBrainContext(brain, { maxChars: 4200 });
+      isWorkspaceMember: !IS_VERCEL,
+      isWorkspaceOwner: false,
+    }));
 
-  // Check if a paired 24/7 Bridge device with Aside Browser is online for genuine Watch+Listen
-  const bridges = await listConnectedBridges(ctx).catch(() => []);
-  const asideBridges = bridges.filter((b) => Boolean(b.capabilities?.aside));
-  const canUseAsideBridge = Boolean(asideSettings.enabled && asideBridges.length > 0);
+    // Self-healing draft hydration when Firestore drafts_index was empty/throttled (fixes live 404 on ZeroDrive drafts!)
+    if (!draft || !Array.isArray(draft.versions) || !draft.versions.length) {
+      const dm = data.draftMeta && typeof data.draftMeta === 'object' ? data.draftMeta : null;
+      const dmVer = dm && Array.isArray(dm.versions) && dm.versions.length ? dm.versions[dm.versions.length - 1] : null;
+      const rawZdPath = String(
+        data.zeroDrivePath ||
+          data.mediaRef?.path ||
+          dmVer?.mediaRef?.path ||
+          dmVer?.objectKey ||
+          ''
+      ).trim();
+      const rawDriveId = String(
+        data.driveId ||
+          data.drive_id ||
+          data.mediaRef?.drive_id ||
+          dmVer?.mediaRef?.drive_id ||
+          ''
+      ).trim();
 
-  // Resolve a downloadable URL for the paired 24/7 Bridge computer:
-  // 1) ZeroDrive drafts -> mint a fresh direct 15-min presigned download URL
-  // 2) Direct external HTTPS URL -> use as-is
-  // 3) Server-hosted /clips/* or /data/drafts/* -> route through bridge-token-authenticated /api/bridge/media/:draftId
-  let videoDownloadUrl = '';
-  const origin = resolveRequestOrigin(req);
-  if (latestVer.storageProvider === 'zerodrive' || latestVer.mediaRef?.path) {
-    try {
-      const zdAdapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller: ctx.caller });
-      const streamInfo = await zdAdapter.getStreamUrl(latestVer.mediaRef?.path || latestVer.objectKey || '', {
-        driveId: latestVer.mediaRef?.drive_id || '',
-      });
-      if (streamInfo?.url && /^https?:\/\//i.test(String(streamInfo.url))) {
-        videoDownloadUrl = String(streamInfo.url);
+      if (rawZdPath) {
+        try {
+          const safePath = sanitizeZeroDrivePath(rawZdPath);
+          const mediaRef = normalizeMediaRef(
+            {
+              ...(dmVer?.mediaRef || data.mediaRef || {}),
+              path: safePath,
+              drive_id: rawDriveId || dmVer?.mediaRef?.drive_id || undefined,
+            },
+            safePath,
+            rawDriveId || 'primary'
+          );
+          const fname = String(dmVer?.originalName || dmVer?.filename || path.basename(safePath) || 'draft.mp4').slice(0, 160);
+          const nowIso = new Date().toISOString();
+          const driveIdQuery =
+            mediaRef.drive_id && mediaRef.drive_id !== 'primary'
+              ? `&driveId=${encodeURIComponent(mediaRef.drive_id)}`
+              : '';
+          draft = {
+            draftId,
+            workspaceId: wsId,
+            title: String(data.title || dm?.title || path.basename(fname, path.extname(fname)) || 'Untitled Draft').slice(0, 160),
+            analysisMode,
+            latestVersion: Number(dmVer?.version) || 1,
+            createdAt: dm?.createdAt || nowIso,
+            updatedAt: nowIso,
+            versions: [
+              {
+                version: Number(dmVer?.version) || 1,
+                filename: fname,
+                originalName: fname,
+                fileSize: Number(dmVer?.fileSize || mediaRef.size) || 0,
+                storageProvider: 'zerodrive',
+                mediaRef,
+                objectKey: mediaRef.path,
+                videoUrl: `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}${driveIdQuery}`,
+                transcript: String(dmVer?.transcript || ''),
+                createdAt: dmVer?.createdAt || nowIso,
+              },
+            ],
+          };
+          drafts.unshift(draft);
+        } catch {}
+      } else if (dmVer && /^https?:\/\//i.test(String(dmVer.videoUrl || ''))) {
+        const nowIso = new Date().toISOString();
+        draft = {
+          draftId,
+          workspaceId: wsId,
+          title: String(data.title || dm?.title || 'Untitled Draft').slice(0, 160),
+          analysisMode,
+          latestVersion: Number(dmVer.version) || 1,
+          createdAt: dm?.createdAt || nowIso,
+          updatedAt: nowIso,
+          versions: [
+            {
+              version: Number(dmVer.version) || 1,
+              filename: String(dmVer.filename || 'draft.mp4').slice(0, 160),
+              originalName: String(dmVer.originalName || dmVer.filename || 'draft.mp4').slice(0, 160),
+              fileSize: Number(dmVer.fileSize) || 0,
+              storageProvider: String(dmVer.storageProvider || ''),
+              videoUrl: String(dmVer.videoUrl),
+              transcript: String(dmVer.transcript || ''),
+              createdAt: dmVer.createdAt || nowIso,
+            },
+          ],
+        };
+        drafts.unshift(draft);
+      } else {
+        // Fallback: check connected ZeroDrive workspace video listing by title/filename if drafts_index missed it
+        try {
+          const zdAdapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller: ctx.caller });
+          const listed = await zdAdapter.listFiles('', { kind: 'video' });
+          const files = Array.isArray(listed?.items) ? listed.items : Array.isArray(listed?.files) ? listed.files : [];
+          const wantTitle = String(data.title || '').trim().toLowerCase();
+          const wantFile = String(data.filename || '').trim().toLowerCase();
+          const hit = files.find((f) => {
+            const name = String(f?.name || path.basename(f?.path || '')).toLowerCase();
+            const base = name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+            return (
+              (wantFile && name === wantFile) ||
+              (wantTitle && (base === wantTitle || name.includes(wantTitle))) ||
+              (files.length === 1 && draftsDegraded)
+            );
+          });
+          if (hit?.path) {
+            const safePath = sanitizeZeroDrivePath(hit.path);
+            const mediaRef = normalizeMediaRef(
+              { path: safePath, item_id: hit.item_id, revision: hit.revision, size: hit.size, drive_id: hit.drive_id },
+              safePath,
+              hit.drive_id || 'primary'
+            );
+            const fname = String(hit.name || path.basename(safePath) || 'draft.mp4').slice(0, 160);
+            const nowIso = new Date().toISOString();
+            const driveIdQuery =
+              mediaRef.drive_id && mediaRef.drive_id !== 'primary'
+                ? `&driveId=${encodeURIComponent(mediaRef.drive_id)}`
+                : '';
+            draft = {
+              draftId,
+              workspaceId: wsId,
+              title: String(data.title || path.basename(fname, path.extname(fname)) || 'Untitled Draft').slice(0, 160),
+              analysisMode,
+              latestVersion: 1,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              versions: [
+                {
+                  version: 1,
+                  filename: fname,
+                  originalName: fname,
+                  fileSize: Number(hit.size) || 0,
+                  storageProvider: 'zerodrive',
+                  mediaRef,
+                  objectKey: mediaRef.path,
+                  videoUrl: `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}${driveIdQuery}`,
+                  createdAt: nowIso,
+                },
+              ],
+            };
+            drafts.unshift(draft);
+          }
+        } catch {}
       }
-    } catch {}
-  }
-  if (!videoDownloadUrl && latestVer.videoUrl && /^https?:\/\//i.test(String(latestVer.videoUrl))) {
-    videoDownloadUrl = String(latestVer.videoUrl);
-  }
-  if (!videoDownloadUrl && latestVer.videoUrl && String(latestVer.videoUrl).startsWith('/')) {
-    videoDownloadUrl = `${origin}/api/bridge/media/${encodeURIComponent(draft.draftId)}`;
-  }
 
-  const modeSchema =
-    analysisMode === 'ad'
-      ? '"adRubric": { "thumbstop": number, "hold": number, "offerClarity": number, "proofStack": number, "directCta": number, "complianceRisk": "low"|"medium"|"high", "safeZoneRisk": "low"|"medium"|"high", "funnelStage": "cold_prospecting"|"warm_retargeting"|"bofu_offer", "estimatedCtrTier": "below_avg"|"average"|"strong"|"top_decile", "roasReadiness": "ready_to_test"|"needs_hook_variants"|"needs_offer_fix" }, '
-      : '"conversionSignals": { "stopRatePotential": number, "rewatchPotential": number, "shareability": number, "saveability": number, "followConversion": number, "primaryGoalFit": "strong"|"moderate"|"weak" }, ';
+      // Final fallback: if user pasted a script/transcript, allow script-only analysis instead of 404
+      if ((!draft || !draft.versions?.length) && scriptHint) {
+        const nowIso = new Date().toISOString();
+        draft = {
+          draftId,
+          workspaceId: wsId,
+          title: String(data.title || 'Script Draft').slice(0, 160),
+          analysisMode,
+          latestVersion: 1,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          versions: [
+            {
+              version: 1,
+              filename: 'script-draft.txt',
+              originalName: 'script-draft.txt',
+              fileSize: Buffer.byteLength(scriptHint, 'utf8'),
+              transcript: scriptHint,
+              createdAt: nowIso,
+            },
+          ],
+        };
+        drafts.unshift(draft);
+      }
+    }
 
-  const groundingBlocks = [
-    brainText ? `ACTIVE WORKSPACE BRAND CONTEXT:\n${brainText}` : '',
-    nichePkt?.promptText ? `GROUNDED NICHE BENCHMARKS (RECENCY & PEER-COHORT WEIGHTED):\n${nichePkt.promptText}` : '',
-    coachPkt?.promptText ? `PERSONALIZED SELF-CALIBRATING COACH MEMORY:\n${coachPkt.promptText}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+    if (!draft || !Array.isArray(draft.versions) || !draft.versions.length) {
+      return res.status(404).json({
+        ok: false,
+        storageDegraded: Boolean(draftsDegraded),
+        message: draftsDegraded
+          ? `Draft "${draftId}" could not be loaded because cloud storage quota is temporarily throttled. Re-pick the video from ZeroDrive or upload again to analyze immediately.`
+          : `Draft video not found for "${draftId}". Re-select the video from ZeroDrive or upload a new file.`,
+      });
+    }
 
-  const canonicalSchema = `{ "overallScore": number (0-100), "summary": string, "scores": { "hook": number, "pacing": number, "audio": number, "visuals": number, "cta": number }, ${modeSchema}"predictedViewsRange": { "low": number, "high": number, "confidence": "low"|"medium"|"high", "rationale": string }, "timeline": [{ "sec": number, "timeLabel": string, "score": number, "status": "strong"|"watch"|"dip", "note": string }], "fixesBeforePosting": [{ "priority": number, "timestamp": string, "issue": string, "fix": string }], "rewrittenHooks": [string, string, string], "rewrittenCtas": [string, string], "onScreenTextDetected": [string] }`;
+    const latestVer = draft.versions[draft.versions.length - 1];
+    const title = String(data.title || draft.title || 'Untitled Draft').trim().slice(0, 160);
+    draft.title = title;
 
-  // Refuse media-blind score fabrication if neither Aside Watch+Listen Bridge nor a script/transcript is available
-  if (!canUseAsideBridge && !scriptHint && !latestVer.transcript) {
-    return res.status(422).json({
-      ok: false,
-      mediaInspected: false,
-      visionInspected: false,
-      message:
-        'Connect your 24/7 Bridge (with Aside Browser) in Settings → AI Engine & Bridge to Watch + Listen to the actual video + audio on Google AI Studio ($0 API key), or paste a script/transcript brief for script-only review.',
-    });
-  }
+    const [config, asideSettings, nichePkt, coachPkt] = await Promise.all([
+      loadConfig().catch(() => ({})),
+      loadAsideSettingsDurable().catch(() => ({ enabled: true, aiStudioModel: 'gemini-4-neon', agenticVideoUnderstanding: true })),
+      buildGroundingPacket({
+        workspaceId: wsId,
+        topicHint: `${title} ${scriptHint.slice(0, 240)}`.trim(),
+        analysisMode,
+        conversionGoal,
+        myFollowers,
+        halfLifeDays,
+      }).catch(() => null),
+      formatCoachMemoryForPrompt(wsId, analysisMode, conversionGoal).catch(() => null),
+    ]);
+    const brain = await resolveRichWorkspaceBrain(
+      { ...(data.workspaceBrain && typeof data.workspaceBrain === 'object' ? { brain: data.workspaceBrain } : {}), workspaceId: wsId },
+      wsId
+    ).catch(() => ({}));
+    const brainText = formatBrainContext(brain, { maxChars: 4200 });
 
-  let parsed = null;
-  let engineUsed = '';
-  let watchedVideo = false;
-  let listenedAudio = false;
-  let visionInspected = false;
-  let twoPassUsed = false;
-  let perceptualLedger = null;
-  let visionError = '';
+    // Check if a paired 24/7 Bridge device with Aside Browser is online for genuine Watch+Listen
+    const bridges = await listConnectedBridges(ctx).catch(() => []);
+    const asideBridges = bridges.filter((b) => Boolean(b.capabilities?.aside));
+    const canUseAsideBridge = Boolean(asideSettings.enabled && asideBridges.length > 0);
 
-  const fullAuditPrompt = [
-    analysisMode === 'ad'
-      ? `You are a senior direct-response PAID ADS creative strategist auditing a PAID AD creative (Goal: ${conversionGoal}). Evaluate strictly on paid-media thumbstop, hold, offer clarity, visual proof, compliance/safe-zones, and direct-response CTA.`
-      : `You are a senior ORGANIC short-form creator coach auditing an ORGANIC REEL (Primary Conversion Goal: ${conversionGoal}). Evaluate strictly on organic stop rate, retention pacing, rewatch loop, vocal/audio energy, native authenticity, and shares/saves/comments/follows.`,
-    WHITE_LABEL_RULE,
-    ANTI_SLOP_CRAFT_STANDARD,
-    EDITING_VISUAL_RUBRIC,
-    analysisMode === 'ad' ? `${DIRECT_RESPONSE_DOCTRINE}\n\n${ADS_CRAFT_DOCTRINE}` : SHORT_FORM_MASTERY_DOCTRINE,
-    [
-      'SURGICAL AUDIT REQUIREMENTS:',
-      '- Every item in `fixesBeforePosting` MUST name an exact timestamp (e.g. "0:00–0:03", "0:14"), quote or cite the specific spoken line or visual beat causing drop-off in `issue`, and give a word-for-word cut/rewrite/visual swap in `fix` (ZERO generic advice like "improve energy" or "tighten pacing").',
-      '- Every item in `rewrittenHooks` (3) and `rewrittenCtas` (2) MUST be written strictly in the active Founder Persona\'s voice, citing the workspace\'s real Offer, Enemy, or Insider Language.',
-      '- Every `timeline` entry must correspond to a concrete second/beat with a specific retention diagnosis.',
-    ].join('\n'),
-    `Video Title: "${title}" (v${latestVer.version}, file "${latestVer.originalName || latestVer.filename}").`,
-    scriptHint || latestVer.transcript ? `Script / Transcript Notes:\n${scriptHint || latestVer.transcript}` : '',
-    groundingBlocks,
-    `Return ONLY STRICTLY VALID JSON (no markdown fences, no commentary) matching:\n${canonicalSchema}`,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
-  // Path 1 (Primary Cloud Watch+Listen): Dispatch directly to user's paired 24/7 Bridge -> Aside Browser (Gemini 4 Neon + Agentic Video Understanding)
-  const asyncOpts = resolveAsyncAiOptions(req);
-  if (canUseAsideBridge && (videoDownloadUrl || latestVer.localPath)) {
-    const aiStudioModel = asideSettings.aiStudioModel || 'gemini-4-neon';
-    const agenticVideo = asideSettings.agenticVideoUnderstanding !== false;
-    try {
-      if (twoPass) {
-        const ledgerPrompt = `Watch the entire uploaded video and listen carefully to its audio track. Record ONLY objective, timestamped observations (do NOT score yet). Return strictly valid JSON:\n{"opening3sVisual":"...","vocalToneAndDelivery":"...","musicAndSfx":"...","audioVisualSync":"...","onScreenTextDetected":["..."],"visualProof":["..."],"sceneBeats":[{"timeLabel":"0:00","visual":"...","audio":"...","patternInterrupt":"..."}],"frictionMoments":["..."]}`;
-        const p1 = await dispatchToBridge('bridge:aside_gemini', {
-          jobType: 'aside_video_analyze',
-          model: aiStudioModel,
-          prompt: ledgerPrompt,
-          payload: {
-            videoPath: latestVer.localPath || '',
-            videoDownloadUrl,
-            asideHost: asideSettings.asideHost || 'local',
-            asideProfile: asideSettings.asideProfile || '',
-            aiStudioModel,
-            agenticVideoUnderstanding: agenticVideo,
-          },
-          accessCtx: ctx,
-          targetBridgeId: asideSettings.preferredBridgeId || '',
-          timeoutMs: IS_VERCEL ? 55_000 : 180_000,
-          ...asyncOpts,
+    // Resolve a downloadable URL for the paired 24/7 Bridge computer:
+    // 1) ZeroDrive drafts -> mint a fresh direct 15-min presigned download URL
+    // 2) Direct external HTTPS URL -> use as-is
+    // 3) Server-hosted /clips/* or /data/drafts/* -> route through bridge-token-authenticated /api/bridge/media/:draftId
+    let videoDownloadUrl = '';
+    const origin = resolveRequestOrigin(req);
+    if (latestVer.storageProvider === 'zerodrive' || latestVer.mediaRef?.path) {
+      try {
+        const zdAdapter = new ZeroDriveStorageAdapter({ workspaceId: wsId, caller: ctx.caller });
+        const streamInfo = await zdAdapter.getStreamUrl(latestVer.mediaRef?.path || latestVer.objectKey || '', {
+          driveId: latestVer.mediaRef?.drive_id || '',
         });
-        perceptualLedger = extractJsonFromText(p1.text) || { opening3sVisual: String(p1.text || '').slice(0, 600) };
-        watchedVideo = true;
-        listenedAudio = true;
-        visionInspected = true;
+        if (streamInfo?.url && /^https?:\/\//i.test(String(streamInfo.url))) {
+          videoDownloadUrl = String(streamInfo.url);
+        }
+      } catch {}
+    }
+    if (!videoDownloadUrl && latestVer.videoUrl && /^https?:\/\//i.test(String(latestVer.videoUrl))) {
+      videoDownloadUrl = String(latestVer.videoUrl);
+    }
+    if (
+      !videoDownloadUrl &&
+      latestVer.videoUrl &&
+      String(latestVer.videoUrl).startsWith('/') &&
+      !String(latestVer.videoUrl).startsWith('/api/zerodrive/stream-url')
+    ) {
+      videoDownloadUrl = `${origin}/api/bridge/media/${encodeURIComponent(draft.draftId)}`;
+    }
 
-        const p2Prompt = `${fullAuditPrompt}\n\nPASS-1 VERIFIED WATCH+LISTEN PERCEPTUAL LEDGER (observed by ${p1.engine}):\n${JSON.stringify(perceptualLedger).slice(0, 4000)}`;
-        const p2 = await runTextCompletion({
+    const modeSchema =
+      analysisMode === 'ad'
+        ? '"adRubric": { "thumbstop": number, "hold": number, "offerClarity": number, "proofStack": number, "directCta": number, "complianceRisk": "low"|"medium"|"high", "safeZoneRisk": "low"|"medium"|"high", "funnelStage": "cold_prospecting"|"warm_retargeting"|"bofu_offer", "estimatedCtrTier": "below_avg"|"average"|"strong"|"top_decile", "roasReadiness": "ready_to_test"|"needs_hook_variants"|"needs_offer_fix" }, '
+        : '"conversionSignals": { "stopRatePotential": number, "rewatchPotential": number, "shareability": number, "saveability": number, "followConversion": number, "primaryGoalFit": "strong"|"moderate"|"weak" }, ';
+
+    const groundingBlocks = [
+      brainText ? `ACTIVE WORKSPACE BRAND CONTEXT:\n${brainText}` : '',
+      nichePkt?.promptText ? `GROUNDED NICHE BENCHMARKS (RECENCY & PEER-COHORT WEIGHTED):\n${nichePkt.promptText}` : '',
+      coachPkt?.promptText ? `PERSONALIZED SELF-CALIBRATING COACH MEMORY:\n${coachPkt.promptText}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const canonicalSchema = `{ "overallScore": number (0-100), "summary": string, "scores": { "hook": number, "pacing": number, "audio": number, "visuals": number, "cta": number }, ${modeSchema}"predictedViewsRange": { "low": number, "high": number, "confidence": "low"|"medium"|"high", "rationale": string }, "timeline": [{ "sec": number, "timeLabel": string, "score": number, "status": "strong"|"watch"|"dip", "note": string }], "fixesBeforePosting": [{ "priority": number, "timestamp": string, "issue": string, "fix": string }], "rewrittenHooks": [string, string, string], "rewrittenCtas": [string, string], "onScreenTextDetected": [string] }`;
+
+    // Refuse media-blind score fabrication if neither Aside Watch+Listen Bridge nor a script/transcript is available
+    if (!canUseAsideBridge && !scriptHint && !latestVer.transcript) {
+      return res.status(422).json({
+        ok: false,
+        mediaInspected: false,
+        visionInspected: false,
+        message:
+          'Connect your 24/7 Bridge (with Aside Browser) in Settings → AI Engine & Bridge to Watch + Listen to the actual video + audio on Google AI Studio ($0 API key), or paste a script/transcript brief for script-only review.',
+      });
+    }
+
+    let parsed = null;
+    let engineUsed = '';
+    let watchedVideo = false;
+    let listenedAudio = false;
+    let visionInspected = false;
+    let twoPassUsed = false;
+    let perceptualLedger = null;
+    let mediaTelemetry = null;
+    let visionError = '';
+
+    const fullAuditPrompt = [
+      analysisMode === 'ad'
+        ? `You are a senior direct-response PAID ADS creative strategist auditing a PAID AD creative (Goal: ${conversionGoal}). Evaluate strictly on paid-media thumbstop, hold, offer clarity, visual proof, compliance/safe-zones, and direct-response CTA.`
+        : `You are a senior ORGANIC short-form creator coach auditing an ORGANIC REEL (Primary Conversion Goal: ${conversionGoal}). Evaluate strictly on organic stop rate, retention pacing, rewatch loop, vocal/audio energy, native authenticity, and shares/saves/comments/follows.`,
+      WHITE_LABEL_RULE,
+      ANTI_SLOP_CRAFT_STANDARD,
+      EDITING_VISUAL_RUBRIC,
+      analysisMode === 'ad' ? `${DIRECT_RESPONSE_DOCTRINE}\n\n${ADS_CRAFT_DOCTRINE}` : SHORT_FORM_MASTERY_DOCTRINE,
+      [
+        'SURGICAL AUDIT REQUIREMENTS:',
+        '- Every item in `fixesBeforePosting` MUST name an exact timestamp (e.g. "0:00–0:03", "0:14"), quote or cite the specific spoken line or visual beat causing drop-off in `issue`, and give a word-for-word cut/rewrite/visual swap in `fix` (ZERO generic advice like "improve energy" or "tighten pacing").',
+        '- Every item in `rewrittenHooks` (3) and `rewrittenCtas` (2) MUST be written strictly in the active Founder Persona\'s voice, citing the workspace\'s real Offer, Enemy, or Insider Language.',
+        '- Every `timeline` entry must correspond to a concrete second/beat with a specific retention diagnosis.',
+      ].join('\n'),
+      `Video Title: "${title}" (v${latestVer.version}, file "${latestVer.originalName || latestVer.filename}").`,
+      scriptHint || latestVer.transcript ? `Script / Transcript Notes:\n${scriptHint || latestVer.transcript}` : '',
+      groundingBlocks,
+      `Return ONLY STRICTLY VALID JSON (no markdown fences, no commentary) matching:\n${canonicalSchema}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    // Path 1 (Primary Cloud Watch+Listen): Dispatch directly to user's paired 24/7 Bridge -> Aside Browser (Gemini 4 Neon + Agentic Video Understanding + fast ffprobe/ffmpeg telemetry)
+    const asyncOpts = resolveAsyncAiOptions(req);
+    if (canUseAsideBridge && (videoDownloadUrl || latestVer.localPath)) {
+      const aiStudioModel = asideSettings.aiStudioModel || 'gemini-4-neon';
+      const agenticVideo = asideSettings.agenticVideoUnderstanding !== false;
+      try {
+        if (twoPass) {
+          const ledgerPrompt = `Watch the entire uploaded video and listen carefully to its audio track. Record ONLY objective, timestamped observations (do NOT score yet). Return strictly valid JSON:\n{"opening3sVisual":"...","vocalToneAndDelivery":"...","musicAndSfx":"...","audioVisualSync":"...","onScreenTextDetected":["..."],"visualProof":["..."],"sceneBeats":[{"timeLabel":"0:00","visual":"...","audio":"...","patternInterrupt":"..."}],"frictionMoments":["..."]}`;
+          const p1 = await dispatchToBridge('bridge:aside_gemini', {
+            jobType: 'aside_video_analyze',
+            model: aiStudioModel,
+            prompt: ledgerPrompt,
+            payload: {
+              videoPath: latestVer.localPath || '',
+              videoDownloadUrl,
+              asideHost: asideSettings.asideHost || 'local',
+              asideProfile: asideSettings.asideProfile || '',
+              aiStudioModel,
+              agenticVideoUnderstanding: agenticVideo,
+            },
+            accessCtx: ctx,
+            targetBridgeId: asideSettings.preferredBridgeId || '',
+            timeoutMs: IS_VERCEL ? 55_000 : 180_000,
+            ...asyncOpts,
+          });
+          perceptualLedger = extractJsonFromText(p1.text) || { opening3sVisual: String(p1.text || '').slice(0, 600) };
+          mediaTelemetry = normalizeBridgeMediaTelemetry(p1.data?.mediaTelemetry || null);
+          watchedVideo = true;
+          listenedAudio = mediaTelemetry ? mediaTelemetry.hasAudio : true;
+          visionInspected = true;
+
+          const telemetryBlock = formatBridgeTelemetryForPrompt(mediaTelemetry);
+          const p2Prompt = [
+            fullAuditPrompt,
+            `PASS-1 VERIFIED WATCH+LISTEN PERCEPTUAL LEDGER (observed by ${p1.engine}):\n${JSON.stringify(perceptualLedger).slice(0, 4000)}`,
+            telemetryBlock,
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+          const p2 = await runTextCompletion({
+            provider: String(data.provider || 'auto'),
+            routingConfig: config.aiRouting,
+            prompt: p2Prompt,
+            jsonMode: true,
+            ...ctx,
+            ...asyncOpts,
+          });
+          parsed = extractJsonFromText(p2.text);
+          engineUsed = `${p1.engine} -> ${p2.engine} (2-pass)`;
+          twoPassUsed = true;
+        } else {
+          const asideOut = await dispatchToBridge('bridge:aside_gemini', {
+            jobType: 'aside_video_analyze',
+            model: aiStudioModel,
+            prompt: `Watch the entire uploaded video and listen closely to its audio track (vocal tone, pacing, music/SFX, captions, cuts, visual proof).\n\n${fullAuditPrompt}`,
+            payload: {
+              videoPath: latestVer.localPath || '',
+              videoDownloadUrl,
+              asideHost: asideSettings.asideHost || 'local',
+              asideProfile: asideSettings.asideProfile || '',
+              aiStudioModel,
+              agenticVideoUnderstanding: agenticVideo,
+            },
+            accessCtx: ctx,
+            targetBridgeId: asideSettings.preferredBridgeId || '',
+            timeoutMs: IS_VERCEL ? 55_000 : 180_000,
+            ...asyncOpts,
+          });
+          parsed = extractJsonFromText(asideOut.text);
+          mediaTelemetry = normalizeBridgeMediaTelemetry(asideOut.data?.mediaTelemetry || null);
+          engineUsed = asideOut.engine || `bridge:aside_gemini (${aiStudioModel})`;
+          watchedVideo = true;
+          listenedAudio = mediaTelemetry ? mediaTelemetry.hasAudio : true;
+          visionInspected = true;
+        }
+      } catch (asideErr) {
+        if (asideErr instanceof BridgeJobPendingError) {
+          const awaitingPass2 = Boolean(twoPass && !perceptualLedger);
+          return respondAsyncJobAccepted(res, asideErr, {
+            routeKind: 'analyzer_run',
+            ctx,
+            workspaceId: wsId,
+            meta: {
+              draftId: draft.draftId,
+              analysisMode,
+              conversionGoal,
+              isAside: true,
+              isWorkspaceMember: Boolean(ctx.isWorkspaceMember),
+              twoPassUsed: twoPass,
+              awaitingPass2,
+              ...(awaitingPass2
+                ? {
+                    fullAuditPrompt: fullAuditPrompt.slice(0, 24000),
+                    provider: String(data.provider || 'auto'),
+                  }
+                : {}),
+              perceptualLedger,
+              mediaTelemetry,
+              agenticVideo,
+              nicheBenchmarks: nichePkt?.summary || null,
+              coachMemoryMeta: coachPkt?.meta || null,
+              draftSnapshot: draft,
+            },
+          });
+        }
+        visionError = String(asideErr?.message || 'Aside Bridge watch+listen failed').slice(0, 280);
+        if (!scriptHint && !latestVer.transcript) {
+          return res.status(503).json({
+            ok: false,
+            visionInspected: false,
+            message: `Aside Watch+Listen failed: ${visionError}`,
+          });
+        }
+      }
+    }
+
+    // Path 2: Script/transcript fallback when Aside Bridge is offline or failed (only when real script/transcript exists)
+    if (!parsed) {
+      try {
+        const out = await runTextCompletion({
           provider: String(data.provider || 'auto'),
           routingConfig: config.aiRouting,
-          prompt: p2Prompt,
+          system: `You are Outlier Lab ${analysisMode === 'ad' ? 'Ads-Only Creative Analyzer' : 'Organic Reel Analyzer'}. IMPORTANT: You are auditing the provided script/transcript ONLY (video pixels & audio were not inspected). Return STRICTLY VALID JSON matching: ${canonicalSchema}`,
+          prompt: fullAuditPrompt,
           jsonMode: true,
           ...ctx,
           ...asyncOpts,
         });
-        parsed = extractJsonFromText(p2.text);
-        engineUsed = `${p1.engine} -> ${p2.engine} (2-pass)`;
-        twoPassUsed = true;
-      } else {
-        const asideOut = await dispatchToBridge('bridge:aside_gemini', {
-          jobType: 'aside_video_analyze',
-          model: aiStudioModel,
-          prompt: `Watch the entire uploaded video and listen closely to its audio track (vocal tone, pacing, music/SFX, captions, cuts, visual proof).\n\n${fullAuditPrompt}`,
-          payload: {
-            videoPath: latestVer.localPath || '',
-            videoDownloadUrl,
-            asideHost: asideSettings.asideHost || 'local',
-            asideProfile: asideSettings.asideProfile || '',
-            aiStudioModel,
-            agenticVideoUnderstanding: agenticVideo,
-          },
-          accessCtx: ctx,
-          targetBridgeId: asideSettings.preferredBridgeId || '',
-          timeoutMs: IS_VERCEL ? 55_000 : 180_000,
-          ...asyncOpts,
-        });
-        parsed = extractJsonFromText(asideOut.text);
-        engineUsed = asideOut.engine || `bridge:aside_gemini (${aiStudioModel})`;
-        watchedVideo = true;
-        listenedAudio = true;
-        visionInspected = true;
-      }
-    } catch (asideErr) {
-      if (asideErr instanceof BridgeJobPendingError) {
-        return respondAsyncJobAccepted(res, asideErr, {
-          routeKind: 'analyzer_run',
-          ctx,
-          workspaceId: wsId,
-          meta: {
-            draftId: draft.draftId,
-            analysisMode,
-            conversionGoal,
-            isAside: true,
-            twoPassUsed: twoPass,
-            perceptualLedger,
-            agenticVideo,
-            nicheBenchmarks: nichePkt?.summary || null,
-            coachMemoryMeta: coachPkt?.meta || null,
-          },
-        });
-      }
-      visionError = String(asideErr?.message || 'Aside Bridge watch+listen failed').slice(0, 280);
-      if (!scriptHint && !latestVer.transcript) {
-        return res.status(503).json({
+        parsed = extractJsonFromText(out.text);
+        engineUsed = `${out.engine} (script-only)`;
+      } catch (err) {
+        if (err instanceof BridgeJobPendingError) {
+          return respondAsyncJobAccepted(res, err, {
+            routeKind: 'analyzer_run',
+            ctx,
+            workspaceId: wsId,
+            meta: {
+              draftId: draft.draftId,
+              analysisMode,
+              conversionGoal,
+              isAside: false,
+              twoPassUsed: false,
+              perceptualLedger: null,
+              mediaTelemetry: null,
+              visionError,
+              nicheBenchmarks: nichePkt?.summary || null,
+              coachMemoryMeta: coachPkt?.meta || null,
+              draftSnapshot: draft,
+            },
+          });
+        }
+        return res.status(Number(err?.statusCode) || 503).json({
           ok: false,
-          visionInspected: false,
-          message: `Aside Watch+Listen failed: ${visionError}`,
+          message: String(err?.message || 'Draft analysis failed — connect your 24/7 Bridge or configure an AI provider in Settings.'),
+          ...(Array.isArray(err?.attempts) && err.attempts.length ? { attempts: err.attempts } : {}),
         });
       }
     }
+
+    const finalPayload = await finalizeAnalyzerRunResult({
+      draftId: draft.draftId,
+      analysisMode,
+      conversionGoal,
+      parsed,
+      engineUsed,
+      watchedVideo,
+      listenedAudio,
+      visionInspected,
+      twoPassUsed,
+      perceptualLedger,
+      visionError,
+      agenticVideo: watchedVideo && asideSettings.agenticVideoUnderstanding !== false,
+      nicheBenchmarks: nichePkt?.summary || null,
+      coachMemoryMeta: coachPkt?.meta || null,
+      mediaTelemetry,
+      draftFallback: draft,
+    });
+    return res.json(finalPayload);
+  } catch (outerErr) {
+    return res.status(503).json({
+      ok: false,
+      message: isQuotaThrottleError(outerErr)
+        ? 'Cloud storage daily quota is temporarily throttled while running Reel Analysis. Retry shortly or check Settings → AI Engine & Bridge.'
+        : String(outerErr?.message || 'Draft analysis failed unexpectedly.'),
+    });
   }
-
-  // Path 2: Script/transcript fallback when Aside Bridge is offline or failed (only when real script/transcript exists)
-  if (!parsed) {
-    try {
-      const out = await runTextCompletion({
-        provider: String(data.provider || 'auto'),
-        routingConfig: config.aiRouting,
-        system: `You are Outlier Lab ${analysisMode === 'ad' ? 'Ads-Only Creative Analyzer' : 'Organic Reel Analyzer'}. IMPORTANT: You are auditing the provided script/transcript ONLY (video pixels & audio were not inspected). Return STRICTLY VALID JSON matching: ${canonicalSchema}`,
-        prompt: fullAuditPrompt,
-        jsonMode: true,
-        ...ctx,
-        ...asyncOpts,
-      });
-      parsed = extractJsonFromText(out.text);
-      engineUsed = `${out.engine} (script-only)`;
-    } catch (err) {
-      if (err instanceof BridgeJobPendingError) {
-        return respondAsyncJobAccepted(res, err, {
-          routeKind: 'analyzer_run',
-          ctx,
-          workspaceId: wsId,
-          meta: {
-            draftId: draft.draftId,
-            analysisMode,
-            conversionGoal,
-            isAside: false,
-            twoPassUsed: false,
-            perceptualLedger: null,
-            visionError,
-            nicheBenchmarks: nichePkt?.summary || null,
-            coachMemoryMeta: coachPkt?.meta || null,
-          },
-        });
-      }
-      return res.status(503).json({
-        ok: false,
-        message: String(err?.message || 'Draft analysis failed — connect your 24/7 Bridge or configure an AI provider in Settings.'),
-      });
-    }
-  }
-
-  const rawScores = (parsed && (parsed.scores || parsed.dimensions)) || {};
-  const normScores = {
-    hook: Number(rawScores.hook ?? 70),
-    pacing: Number(rawScores.pacing ?? 70),
-    audio: Number(rawScores.audio ?? (listenedAudio ? 70 : 0)),
-    visuals: Number(rawScores.visuals ?? (watchedVideo ? 70 : 0)),
-    cta: Number(rawScores.cta ?? 70),
-  };
-  const analysis = {
-    analysisMode,
-    conversionGoal,
-    overallScore: Number(parsed?.overallScore ?? 70),
-    scores: normScores,
-    adRubric: analysisMode === 'ad' ? (parsed?.adRubric || null) : null,
-    conversionSignals: analysisMode === 'organic' ? (parsed?.conversionSignals || null) : null,
-    summary: String(parsed?.summary || '').slice(0, 600),
-    predictedViewsRange: parsed?.predictedViewsRange || {
-      low: nichePkt?.summary?.peerAnchors?.p25Views || 1500,
-      high: nichePkt?.summary?.peerAnchors?.p75Views || 8500,
-      confidence: watchedVideo ? 'medium' : 'low',
-      rationale: watchedVideo
-        ? 'Anchored in Watch+Listen inspection and recency-weighted peer-cohort benchmarks.'
-        : 'Script-only estimate — pair your 24/7 Bridge with Aside Browser for full Watch+Listen calibration.',
-    },
-    timeline: Array.isArray(parsed?.timeline) ? parsed.timeline : [],
-    fixesBeforePosting: Array.isArray(parsed?.fixesBeforePosting)
-      ? parsed.fixesBeforePosting
-      : Array.isArray(parsed?.fixBeforePosting)
-        ? parsed.fixBeforePosting
-        : [],
-    rewrittenHooks: Array.isArray(parsed?.rewrittenHooks) ? parsed.rewrittenHooks : [],
-    rewrittenCtas: Array.isArray(parsed?.rewrittenCtas) ? parsed.rewrittenCtas : [],
-    onScreenTextDetected: Array.isArray(parsed?.onScreenTextDetected)
-      ? parsed.onScreenTextDetected
-      : Array.isArray(perceptualLedger?.onScreenTextDetected)
-        ? perceptualLedger.onScreenTextDetected
-        : [],
-  };
-
-  const modalityCoverage = {
-    watchedVideo,
-    listenedAudio,
-    visionInspected,
-    twoPassUsed,
-    agenticVideo: watchedVideo && asideSettings.agenticVideoUnderstanding !== false,
-    framesInspected: watchedVideo ? 1 : 0,
-    hasAudio: listenedAudio,
-    engine: engineUsed,
-    visionError,
-  };
-
-  const nowIso = new Date().toISOString();
-  latestVer.analysis = analysis;
-  latestVer.analyzedAt = nowIso;
-  latestVer.engine = engineUsed;
-  latestVer.visionInspected = visionInspected;
-  latestVer.watchedVideo = watchedVideo;
-  latestVer.listenedAudio = listenedAudio;
-  latestVer.twoPassUsed = twoPassUsed;
-  latestVer.modalityCoverage = modalityCoverage;
-  latestVer.perceptualLedger = perceptualLedger;
-  latestVer.mediaInspected = watchedVideo;
-  draft.overallScore = analysis.overallScore ?? draft.overallScore;
-  draft.analysisMode = analysisMode;
-  draft.conversionGoal = conversionGoal;
-  draft.nicheBenchmarks = nichePkt?.summary || null;
-  draft.coachMemoryMeta = coachPkt?.meta || null;
-  draft.modalityCoverage = modalityCoverage;
-  draft.perceptualLedger = perceptualLedger;
-  draft.updatedAt = nowIso;
-  await saveDraftsIndex(drafts);
-
-  res.json({
-    ok: true,
-    draftId: draft.draftId,
-    version: latestVer.version,
-    analysisMode,
-    conversionGoal,
-    engine: engineUsed,
-    visionInspected,
-    watchedVideo,
-    listenedAudio,
-    twoPassUsed,
-    mediaInspected: watchedVideo,
-    modalityCoverage,
-    perceptualLedger,
-    nicheBenchmarks: draft.nicheBenchmarks,
-    coachMemoryMeta: draft.coachMemoryMeta,
-    draft,
-    analysis,
-  });
 });
 
 async function loadMcpServersDoc(workspaceId = 'aisimple') {
