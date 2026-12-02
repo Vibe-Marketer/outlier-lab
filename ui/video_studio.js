@@ -6276,6 +6276,7 @@
                       if (mc.watchedVideo && mc.listenedAudio) pills.push(`<span class="vs-pill vs-pill-green">✦ Watched + Listened (${esc(engLabel)})</span>`);
                       else if (visOk) pills.push(`<span class="vs-pill vs-pill-blue">👁 Keyframes Inspected (${esc(engLabel)})</span>`);
                       else if (engLabel) pills.push(`<span class="vs-pill vs-pill-amber" title="${esc(mc.visionError || activeVersionObj.visionError || "")}">⚠ Telemetry/Text Fallback (${esc(engLabel)})</span>`);
+                      if (mc.twoPassUsed || activeVersionObj.twoPassUsed) pills.push(`<span class="vs-pill vs-pill-purple">⇄ 2-Pass Perceptual→Strategist</span>`);
                       return pills.join("");
                     })()}
                   </div>
@@ -6359,6 +6360,41 @@
                 </div>
               </div>
             ` : ""}
+
+            ${(() => {
+              const mt = activeVersionObj.mediaTelemetry || activeDraft.mediaTelemetry || null;
+              const pl = activeVersionObj.perceptualLedger || activeDraft.perceptualLedger || null;
+              const blocks = [];
+              if (mt && typeof mt === "object") {
+                const vp = mt.visualPacing || {};
+                const ad = mt.audioDynamics || {};
+                const sp = mt.speechPacing || {};
+                blocks.push(`
+                  <div class="vs-subcard vs-stack-xs">
+                    <div class="vs-eyebrow">Objective Video &amp; Audio Telemetry</div>
+                    <div class="vs-chip-row vs-mt-4">
+                      <span class="vs-pill vs-pill-neutral">Cuts: <strong>${esc(String(vp.cutsPer10s ?? 0))}/10s</strong> (${esc(vp.visualPaceBand || "—")})</span>
+                      <span class="vs-pill ${Number(vp.longestStaticStretchSec || 0) > 6 ? "vs-pill-amber" : "vs-pill-neutral"}">Longest Static: <strong>${esc(String(vp.longestStaticStretchSec ?? 0))}s</strong></span>
+                      ${mt.hasAudio ? `
+                        <span class="vs-pill vs-pill-neutral">Loudness: <strong>${ad.measured ? `${esc(String(ad.integratedLufs))} LUFS` : "unmeasured"}</strong></span>
+                        <span class="vs-pill vs-pill-neutral">Speech: <strong>${esc(String(sp.wordsPerMinute ?? 0))} WPM</strong></span>
+                        ${sp.hookSpeechOnsetMs != null ? `<span class="vs-pill ${Number(sp.hookSpeechOnsetMs) > 900 ? "vs-pill-amber" : "vs-pill-green"}">Hook Speech Onset: <strong>${esc(String(sp.hookSpeechOnsetMs))}ms</strong></span>` : ""}
+                      ` : `<span class="vs-pill vs-pill-amber">🔇 No Audio Stream</span>`}
+                    </div>
+                  </div>`);
+              }
+              if (pl && typeof pl === "object" && (pl.opening3sVisual || pl.vocalToneAndDelivery)) {
+                blocks.push(`
+                  <div class="vs-subcard vs-stack-xs">
+                    <div class="vs-eyebrow">Pass-1 Objective Perceptual Ledger (Watch + Listen Observations)</div>
+                    ${pl.opening3sVisual ? `<div class="vs-muted-sm"><strong>0–3s Visual:</strong> ${esc(sanitizeLabel(pl.opening3sVisual))}</div>` : ""}
+                    ${pl.vocalToneAndDelivery ? `<div class="vs-muted-sm"><strong>Vocal Tone &amp; Delivery:</strong> ${esc(sanitizeLabel(pl.vocalToneAndDelivery))}</div>` : ""}
+                    ${pl.musicAndSfx ? `<div class="vs-muted-sm"><strong>Music / SFX:</strong> ${esc(sanitizeLabel(pl.musicAndSfx))}</div>` : ""}
+                    ${pl.audioVisualSync ? `<div class="vs-muted-sm"><strong>Audio-Visual Sync:</strong> ${esc(sanitizeLabel(pl.audioVisualSync))}</div>` : ""}
+                  </div>`);
+              }
+              return blocks.join("");
+            })()}
 
             ${analysis.summary ? `
               <div class="vs-summary-card">

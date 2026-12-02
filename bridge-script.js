@@ -73,13 +73,60 @@ async function detectOllama() {
     const timer = setTimeout(() => controller.abort(), 2000);
     const res = await fetch(\`\${OLLAMA_URL}/api/tags\`, { signal: controller.signal });
     clearTimeout(timer);
-    if (!res.ok) return { available: false, models: [] };
+    if (!res.ok) return { available: false, models: [], visionModels: [] };
     const data = await res.json();
     const models = Array.isArray(data?.models) ? data.models.map((m) => m.name).filter(Boolean) : [];
-    return { available: true, models };
+    const visionRe = /(gemma4|gemma3|qwen3\\.6|qwen2\\.5vl|qwen2-vl|llama3\\.2-vision|llava|minicpm-v|pixtral|moondream|vision)/i;
+    const visionModels = models.filter((m) => visionRe.test(m));
+    return { available: true, models, visionModels };
   } catch {
-    return { available: false, models: [] };
+    return { available: false, models: [], visionModels: [] };
   }
+}
+
+async function detectAside() {
+  const bin =
+    (await findCommand('aside')) ||
+    (await (async () => {
+      const cand = path.join(os.homedir(), '.local', 'bin', 'aside');
+      try {
+        await fs.access(cand);
+        return cand;
+      } catch {
+        return '';
+      }
+    })());
+  if (!bin) return { available: false, bin: '', profiles: [], hosts: [] };
+  let profiles = [];
+  let hosts = [];
+  try {
+    const { stdout } = await execFileAsync(bin, ['host', 'profiles', '--json'], { timeout: 6000 });
+    const doc = JSON.parse(String(stdout || '{}'));
+    if (Array.isArray(doc?.profiles)) {
+      profiles = doc.profiles.slice(0, 12).map((p) => ({
+        profileId: String(p.profileId || p.id || '').slice(0, 80),
+        label: String(p.label || p.name || '').slice(0, 80),
+        connected: Boolean(p.connected),
+      }));
+    }
+  } catch {}
+  try {
+    const { stdout } = await execFileAsync(bin, ['host', 'list'], { timeout: 5000 });
+    for (const line of String(stdout || '').split(/\\r?\\n/)) {
+      const s = line.trim();
+      if (!s || /^DEFAULT\\s/i.test(s)) continue;
+      const clean = s.startsWith('*') ? s.slice(1).trim() : s;
+      const parts = clean.split(/\\s{2,}/);
+      if (parts[0]) {
+        hosts.push({
+          id: parts[0].trim().slice(0, 80),
+          name: (parts[1] || parts[0]).trim().slice(0, 60),
+          status: (parts[2] || 'online').trim().toLowerCase().slice(0, 24),
+        });
+      }
+    }
+  } catch {}
+  return { available: true, bin, profiles, hosts };
 }
 
 async function detectZeroDrive() {
@@ -88,11 +135,12 @@ async function detectZeroDrive() {
 }
 
 async function scanCapabilities() {
-  const [codex, claude, geminiCli, ollama, zerodrive, ffmpeg] = await Promise.all([
+  const [codex, claude, geminiCli, ollama, aside, zerodrive, ffmpeg] = await Promise.all([
     commandExists('codex'),
     commandExists('claude'),
     commandExists('gemini'),
     detectOllama(),
+    detectAside(),
     detectZeroDrive(),
     commandExists('ffmpeg'),
   ]);
@@ -102,6 +150,10 @@ async function scanCapabilities() {
     gemini_cli: geminiCli,
     ollama: ollama.available,
     ollamaModels: ollama.models.slice(0, 20),
+    ollamaVisionModels: ollama.visionModels.slice(0, 10),
+    aside: aside.available,
+    asideProfiles: aside.profiles,
+    asideHosts: aside.hosts,
     zerodrive,
     ffmpeg,
     platform: process.platform,
@@ -169,9 +221,82 @@ async function executeZeroDriveUpload(job, capabilities) {
   };
 }
 
+async function executeAsideJob(job, capabilities) {
+  const started = Date.now();
+  const asideInfo = await detectAside();
+  if (!asideInfo.available || !asideInfo.bin) {
+    throw new Error('Aside CLI not found on this machine. Install Aside CLI to route aistudio.google.com Watch+Listen.');
+  }
+  const p = job?.payload && typeof job.payload === 'object' ? job.payload : {};
+  let videoPath = String(p.videoPath || '').trim();
+  let tempVideo = '';
+  try {
+    if (videoPath) {
+      try {
+        await fs.access(videoPath);
+      } catch {
+        videoPath = '';
+      }
+    }
+    if (!videoPath && p.videoDownloadUrl && /^https?:\\/\\//i.test(String(p.videoDownloadUrl))) {
+      const res = await fetch(String(p.videoDownloadUrl));
+      if (!res.ok) throw new Error(\`Could not download video for Aside analysis (HTTP \${res.status})\`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      tempVideo = path.join(os.tmpdir(), \`outlier-aside-\${Date.now()}.mp4\`);
+      await fs.writeFile(tempVideo, buf);
+      videoPath = tempVideo;
+    }
+
+    const asideHost = String(p.asideHost || '').trim();
+    const asideProfile = String(p.asideProfile || '').trim();
+    const aiModel = String(p.aiStudioModel || job.model || 'gemini-2.5-pro').trim();
+    const instruction =
+      String(p.instruction || '').trim() ||
+      (videoPath
+        ? \`Open https://aistudio.google.com/prompts/new_chat, select \${aiModel}, upload \${videoPath}, send this prompt and return ONLY the raw JSON response: \${job.prompt || ''}\`
+        : \`Confirm Aside Browser is reachable for Outlier Lab and reply concisely to: \${job.prompt || 'ping'}\`);
+
+    const cliArgs = [];
+    if (asideHost && asideHost !== 'auto' && asideHost !== 'default') {
+      cliArgs.push('--host', asideHost);
+    }
+    if (asideProfile) {
+      cliArgs.push('--profile', asideProfile);
+    }
+    cliArgs.push('exec', '--json', '--permission', 'full-access', '--timeout', '240s', instruction);
+
+    const { stdout, stderr } = await execFileAsync(asideInfo.bin, cliArgs, {
+      timeout: 265000,
+      maxBuffer: 12 * 1024 * 1024,
+      windowsHide: true,
+    });
+    const text = String(stdout || stderr || '').trim();
+    return {
+      text,
+      engine: \`bridge:aside_gemini (\${aiModel} on \${DEVICE_NAME})\`,
+      latencyMs: Date.now() - started,
+      data: {
+        watchedVideo: Boolean(videoPath),
+        listenedAudio: Boolean(videoPath),
+        deviceName: DEVICE_NAME,
+        asideHost: asideHost || 'local',
+        asideProfile,
+        aiStudioModel: aiModel,
+      },
+    };
+  } finally {
+    if (tempVideo) {
+      await fs.unlink(tempVideo).catch(() => {});
+    }
+  }
+}
+
 async function executeJob(job, capabilities) {
   if (job?.jobType === 'zerodrive_upload') {
     return executeZeroDriveUpload(job, capabilities);
+  }
+  if (job?.jobType === 'aside_video_analyze' || job?.provider === 'bridge:aside_gemini') {
+    return executeAsideJob(job, capabilities);
   }
 
   const started = Date.now();
@@ -185,6 +310,10 @@ async function executeJob(job, capabilities) {
     if (!capabilities.codex) throw new Error('codex CLI not found in PATH on this machine.');
     const cliArgs = ['exec', '--skip-git-repo-check'];
     if (model && /^[a-zA-Z0-9._:/-]+$/.test(model)) cliArgs.push('-m', model);
+    const imgs = Array.isArray(job?.payload?.imagePaths) ? job.payload.imagePaths.slice(0, 8) : [];
+    for (const imgPath of imgs) {
+      if (typeof imgPath === 'string' && imgPath.trim()) cliArgs.push('-i', imgPath.trim());
+    }
     cliArgs.push('-');
     const text = await runCliWithStdin('codex', cliArgs, combinedPrompt);
     return { text, engine: 'bridge:codex', latencyMs: Date.now() - started };
@@ -208,7 +337,29 @@ async function executeJob(job, capabilities) {
 
   if (provider === 'bridge:ollama') {
     if (!capabilities.ollama) throw new Error(\`Ollama not reachable at \${OLLAMA_URL}\`);
-    const chosenModel = model || (capabilities.ollamaModels && capabilities.ollamaModels[0]) || 'llama3.2';
+    const imagesB64 = Array.isArray(job?.payload?.imagesBase64) ? job.payload.imagesBase64.slice(0, 6) : [];
+    const chosenModel =
+      model ||
+      (imagesB64.length && capabilities.ollamaVisionModels && capabilities.ollamaVisionModels[0]) ||
+      (capabilities.ollamaModels && capabilities.ollamaModels[0]) ||
+      'llama3.2';
+    if (imagesB64.length) {
+      const messages = [];
+      if (system) messages.push({ role: 'system', content: system });
+      messages.push({ role: 'user', content: prompt, images: imagesB64 });
+      const res = await fetch(\`\${OLLAMA_URL}/api/chat\`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: chosenModel, messages, stream: false }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(\`Ollama vision error (\${res.status}): \${errText.slice(0, 300)}\`);
+      }
+      const data = await res.json();
+      const text = String(data?.message?.content || '').trim();
+      return { text, engine: \`bridge:ollama-vision (\${chosenModel})\`, latencyMs: Date.now() - started };
+    }
     const messages = [];
     if (system) messages.push({ role: 'system', content: system });
     messages.push({ role: 'user', content: prompt });
@@ -241,14 +392,16 @@ async function main() {
   console.log('\\n⚡ Outlier Lab Local Subscription Bridge');
   console.log(\`   Server : \${SERVER}\`);
   console.log(\`   Device : \${DEVICE_NAME}\`);
-  console.log('   Scanning local CLIs (codex, claude, gemini, ollama, zerodrive, ffmpeg)...');
+  console.log('   Scanning local CLIs (aside, codex, claude, gemini, ollama, zerodrive, ffmpeg)...');
 
   let capabilities = await scanCapabilities();
   const detected = Object.entries({
+    'Aside Browser (AI Studio Watch+Listen)': capabilities.aside,
     'Codex CLI': capabilities.codex,
     'Claude Code CLI': capabilities.claude,
     'Gemini CLI': capabilities.gemini_cli,
     'Ollama': capabilities.ollama,
+    'Ollama Vision': Boolean(capabilities.ollamaVisionModels && capabilities.ollamaVisionModels.length),
     'ZeroDrive CLI': capabilities.zerodrive,
     'ffmpeg': capabilities.ffmpeg,
   })

@@ -10,6 +10,7 @@ videos and published clips before or after posting.
 Pure stdlib — no pip installs required.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -18,10 +19,14 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import ai_engine
+import aside_bridge
 import media_capture
+import media_telemetry
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -314,8 +319,8 @@ def detect_audio_energy_dips(video_path, noise_db="-32dB", min_duration=0.6):
     return dips
 
 
-def extract_frames(video_path, out_dir, max_frames=8, prefix="frame"):
-    """Extract evenly spaced high-quality JPEG keyframes across the video."""
+def extract_frames(video_path, out_dir, max_frames=8, prefix="frame", dense_hook=True):
+    """Extract high-quality JPEG keyframes with dense 0-3.5s hook sampling + evenly spaced body beats."""
     vp = Path(video_path)
     if not vp.is_file():
         raise FileNotFoundError(f"Video file not found: {vp}")
@@ -330,7 +335,9 @@ def extract_frames(video_path, out_dir, max_frames=8, prefix="frame"):
     duration = float(meta.get("duration") or 0.0)
     count = max(1, min(12, int(max_frames or 8)))
 
-    if duration <= 0.4:
+    if dense_hook:
+        timestamps = media_telemetry.compute_dense_hook_timestamps(duration, max_frames=count)
+    elif duration <= 0.4:
         timestamps = [0.0]
     elif duration <= 1.2:
         n = min(count, 3)
@@ -567,6 +574,320 @@ def _call_claude_vision_json(prompt, image_paths, timeout=160, model="sonnet"):
     cleaned = ai_engine._check_cli_output_errors(stdout, f"Claude vision ({chosen_model})", returncode=proc.returncode)
     parsed = ai_engine._extract_json_object(cleaned)
     return (f"claude-vision:{chosen_model}", parsed)
+
+
+def _call_codex_vision_json(prompt, image_paths, timeout=160, model=""):
+    """Invoke local Codex CLI with native `-i <image>` multimodal vision flags and return strict JSON."""
+    info = ai_engine.detect_providers()
+    if not info.get("codex"):
+        raise RuntimeError("Codex CLI is not installed on this machine.")
+
+    valid_paths = [str(Path(p).resolve()) for p in (image_paths or []) if Path(p).is_file()][:8]
+    if not valid_paths:
+        raise RuntimeError("No extracted frame files available for Codex visual inspection.")
+
+    chosen_model = (model or info.get("codexModel") or "").strip()
+    out_file = tempfile.NamedTemporaryFile(prefix="outlier_codex_vis_", suffix=".txt", delete=False)
+    out_path = out_file.name
+    out_file.close()
+
+    try:
+        cmd = [
+            info["codexPath"],
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox", "read-only",
+            "-o", out_path,
+        ]
+        if chosen_model and chosen_model != "default":
+            cmd.extend(["-m", chosen_model])
+        for img_p in valid_paths:
+            cmd.extend(["-i", img_p])
+        cmd.append("-")
+
+        env = {**os.environ}
+        env["PATH"] = f"{Path(info['codexPath']).parent}:{env.get('PATH', '/usr/bin:/bin')}"
+
+        adapted_prompt = prompt.replace(
+            "STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:",
+            "STEP 1 (MANDATORY): Visually inspect ALL attached keyframe JPEG images provided alongside this prompt (listed below in chronological order) to see framing, lighting, text overlays, facial energy, cuts, and visual proof:",
+        ).replace(
+            "STEP 1 (MANDATORY): Call the Read tool on EVERY JPEG frame listed below to inspect the actual visuals, camera framing, movement, props, graphics, and on-screen text overlays:",
+            "STEP 1 (MANDATORY): Visually inspect ALL attached keyframe JPEG images provided alongside this prompt (listed below in chronological order) to inspect visuals, camera framing, movement, props, graphics, and on-screen text:",
+        )
+
+        proc = subprocess.run(
+            cmd,
+            input=adapted_prompt,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+            cwd=str(ROOT),
+        )
+        file_text = ""
+        if Path(out_path).is_file():
+            file_text = Path(out_path).read_text(encoding="utf-8", errors="ignore").strip()
+        stdout = file_text or (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode != 0 and not stdout:
+            raise RuntimeError((stderr or f"Codex vision CLI exited with code {proc.returncode}").strip()[:300])
+        cleaned = ai_engine._check_cli_output_errors(stdout or stderr, f"Codex vision ({chosen_model or 'default'})", returncode=proc.returncode)
+        parsed = ai_engine._extract_json_object(cleaned)
+        return (f"codex-vision:{chosen_model or 'default'}", parsed)
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+
+_OLLAMA_VISION_PATTERNS = (
+    "gemma4",
+    "gemma3",
+    "qwen3.6",
+    "qwen2.5vl",
+    "qwen2-vl",
+    "llama3.2-vision",
+    "llava",
+    "minicpm-v",
+    "pixtral",
+    "moondream",
+    "bakllava",
+    "vision",
+)
+
+
+def _detect_ollama_vision_models(ollama_url="http://127.0.0.1:11434", timeout=3):
+    base = str(os.environ.get("OLLAMA_HOST") or ollama_url or "http://127.0.0.1:11434").rstrip("/")
+    if not base.startswith("http"):
+        base = f"http://{base}"
+    try:
+        req = urllib.request.Request(f"{base}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models = [str(m.get("name") or "") for m in (doc.get("models") or []) if isinstance(m, dict) and m.get("name")]
+        vision = []
+        for pat in _OLLAMA_VISION_PATTERNS:
+            for m in models:
+                if pat in m.lower() and m not in vision:
+                    vision.append(m)
+        return base, vision
+    except Exception:
+        return base, []
+
+
+def _call_ollama_vision_json(prompt, image_paths, timeout=160, model=""):
+    """Invoke local Ollama vision model (e.g., gemma4:26b, qwen3.6, llava) via /api/chat with base64 frames."""
+    base, vision_models = _detect_ollama_vision_models()
+    chosen = (model or "").strip()
+    if not chosen:
+        if not vision_models:
+            raise RuntimeError("No local Ollama vision model available at " + base)
+        chosen = vision_models[0]
+
+    valid_paths = [Path(p).resolve() for p in (image_paths or []) if Path(p).is_file()][:6]
+    if not valid_paths:
+        raise RuntimeError("No extracted frame files available for Ollama vision inspection.")
+
+    images_b64 = [base64.b64encode(p.read_bytes()).decode("ascii") for p in valid_paths]
+    adapted_prompt = prompt.replace(
+        "STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:",
+        "STEP 1 (MANDATORY): Visually inspect ALL attached keyframe images in chronological order:",
+    ).replace(
+        "STEP 1 (MANDATORY): Call the Read tool on EVERY JPEG frame listed below to inspect the actual visuals, camera framing, movement, props, graphics, and on-screen text overlays:",
+        "STEP 1 (MANDATORY): Visually inspect ALL attached keyframe images in chronological order:",
+    )
+
+    payload = {
+        "model": chosen,
+        "stream": False,
+        "format": "json",
+        "messages": [
+            {
+                "role": "user",
+                "content": adapted_prompt,
+                "images": images_b64,
+            }
+        ],
+    }
+    req = urllib.request.Request(
+        f"{base}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+    content = str(((doc.get("message") or {}).get("content")) or doc.get("response") or "").strip()
+    if not content:
+        raise RuntimeError(f"Ollama vision ({chosen}) returned empty output.")
+    parsed = ai_engine._extract_json_object(content)
+    return (f"ollama-vision:{chosen}", parsed)
+
+
+def _call_multimodal_video_json(
+    prompt,
+    video_path,
+    image_paths,
+    provider="auto",
+    workspace_id="aisimple",
+    has_audio=True,
+    timeout=200,
+):
+    """
+    Resilient multimodal Watch+Listen -> Vision waterfall:
+      1. Aside Browser Google AI Studio (`aistudio.google.com`) via CLI Bridge or Local Aside CLI (TRUE Watch+Listen, $0 API key)
+      2. Google Gemini Files API (TRUE Watch+Listen via UI-saved Gemini key)
+      3. Claude CLI Vision (keyframe Read inspection)
+      4. Codex CLI Vision (`-i` keyframe inspection)
+      5. Local Ollama Vision (gemma4 / qwen3.6 / llava base64 keyframes)
+    Returns (engine_used, parsed_json, meta_dict).
+    """
+    req_prov = str(provider or "auto").strip().lower()
+    aside_cfg = aside_bridge.load_aside_settings()
+    attempts = []
+
+    def _want_aside():
+        if req_prov in {"aside", "bridge:aside_gemini", "aside_gemini", "aistudio"}:
+            return True
+        if req_prov != "auto":
+            return False
+        if not aside_cfg.get("enabled", True) or not aside_cfg.get("preferAsideOverApi", True):
+            return False
+        # Only attempt Aside automatically if a paired Aside bridge device is online OR local aside has a connected profile
+        st = aside_bridge.get_aside_status()
+        return bool(st.get("bridgeDevices")) or bool((st.get("local") or {}).get("connectedProfileCount", 0) > 0)
+
+    watch_listen_prompt = prompt.replace(
+        "STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:",
+        "STEP 1 (MANDATORY): WATCH THE ENTIRE ATTACHED VIDEO AND LISTEN TO ITS ACTUAL AUDIO TRACK (voice tone, pacing, music, SFX, pauses, visual cuts, facial expressions, and on-screen text). Reference the keyframe timestamps below:",
+    ).replace(
+        "STEP 1 (MANDATORY): Call the Read tool on EVERY JPEG frame listed below to inspect the actual visuals, camera framing, movement, props, graphics, and on-screen text overlays:",
+        "STEP 1 (MANDATORY): WATCH THE ENTIRE ATTACHED VIDEO AND LISTEN TO ITS ACTUAL AUDIO TRACK (voice delivery, audio cues, visual cuts, props, on-screen text). Reference the keyframe timestamps below:",
+    )
+
+    tiers = []
+    if req_prov in {"aside", "bridge:aside_gemini", "aside_gemini", "aistudio"}:
+        tiers = ["aside"]
+    elif req_prov in {"gemini", "gemini_files", "gemini_api"}:
+        tiers = ["gemini_files"]
+    elif req_prov in {"claude", "bridge:claude"}:
+        tiers = ["claude_vision"]
+    elif req_prov in {"codex", "bridge:codex"}:
+        tiers = ["codex_vision"]
+    elif req_prov in {"ollama", "bridge:ollama"}:
+        tiers = ["ollama_vision"]
+    else:
+        if _want_aside():
+            tiers.append("aside")
+        if aside_bridge.resolve_ui_gemini_key(workspace_id=workspace_id):
+            tiers.append("gemini_files")
+        tiers.extend(["claude_vision", "codex_vision", "ollama_vision"])
+
+    for tier in tiers:
+        t0 = time.time()
+        try:
+            if tier == "aside":
+                eng, parsed, meta = aside_bridge.run_aside_watch_listen(
+                    video_path,
+                    watch_listen_prompt,
+                    settings=aside_cfg,
+                    timeout=max(timeout, int(aside_cfg.get("timeoutSec") or 240)),
+                )
+                attempts.append({"provider": eng, "status": "ok", "latencyMs": int((time.time() - t0) * 1000)})
+                return eng, parsed, {
+                    "watchedVideo": True,
+                    "listenedAudio": bool(has_audio),
+                    "visionInspected": True,
+                    "transport": meta.get("transport", "aside"),
+                    "visionAttempts": attempts,
+                }
+            if tier == "gemini_files":
+                eng, parsed = aside_bridge.call_gemini_files_video_json(
+                    video_path,
+                    watch_listen_prompt,
+                    workspace_id=workspace_id,
+                    timeout=min(200, timeout),
+                )
+                attempts.append({"provider": eng, "status": "ok", "latencyMs": int((time.time() - t0) * 1000)})
+                return eng, parsed, {
+                    "watchedVideo": True,
+                    "listenedAudio": bool(has_audio),
+                    "visionInspected": True,
+                    "transport": "gemini_files_api",
+                    "visionAttempts": attempts,
+                }
+            if tier == "claude_vision":
+                eng, parsed = _call_claude_vision_json(prompt, image_paths, timeout=min(160, timeout), model="sonnet")
+                attempts.append({"provider": eng, "status": "ok", "latencyMs": int((time.time() - t0) * 1000)})
+                return eng, parsed, {
+                    "watchedVideo": False,
+                    "listenedAudio": False,
+                    "visionInspected": True,
+                    "transport": "claude_vision",
+                    "visionAttempts": attempts,
+                }
+            if tier == "codex_vision":
+                eng, parsed = _call_codex_vision_json(prompt, image_paths, timeout=min(160, timeout))
+                attempts.append({"provider": eng, "status": "ok", "latencyMs": int((time.time() - t0) * 1000)})
+                return eng, parsed, {
+                    "watchedVideo": False,
+                    "listenedAudio": False,
+                    "visionInspected": True,
+                    "transport": "codex_vision",
+                    "visionAttempts": attempts,
+                }
+            if tier == "ollama_vision":
+                eng, parsed = _call_ollama_vision_json(prompt, image_paths, timeout=min(160, timeout))
+                attempts.append({"provider": eng, "status": "ok", "latencyMs": int((time.time() - t0) * 1000)})
+                return eng, parsed, {
+                    "watchedVideo": False,
+                    "listenedAudio": False,
+                    "visionInspected": True,
+                    "transport": "ollama_vision",
+                    "visionAttempts": attempts,
+                }
+        except Exception as exc:
+            attempts.append({
+                "provider": tier,
+                "status": "error",
+                "latencyMs": int((time.time() - t0) * 1000),
+                "reason": str(exc)[:220],
+            })
+
+    summary_err = "; ".join(f"{a['provider']}: {a.get('reason', 'failed')}" for a in attempts)[:400]
+    err = RuntimeError(summary_err or "All multimodal Watch+Listen and vision providers failed.")
+    err.vision_attempts = attempts  # type: ignore[attr-defined]
+    raise err
+
+
+def _build_perceptual_ledger_prompt(frame_manifest, telemetry_block, duration, has_audio, transcript):
+    """Pass 1 prompt for Two-Pass Perceptual Ledger -> Strategist Synthesis."""
+    return f"""You are an objective multimodal video observer. DO NOT give advice or scores yet — ONLY record factual, timestamped observations of what literally happens visually and audibly.
+
+STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:
+{frame_manifest}
+
+MEASURED TELEMETRY:
+- Duration: {duration}s | Has Audio Stream: {has_audio}
+{telemetry_block}
+- Transcript excerpt: {(transcript or '(none)')[:1500]}
+
+STEP 2: Return ONLY strictly valid JSON matching this EXACT perceptual ledger schema:
+{{
+  "opening3sVisual": "Literal description of what happens visually from 0:00 to 0:03 (movement, framing, text, props, facial expression)",
+  "vocalToneAndDelivery": "Objective description of vocal energy, cadence, clarity, or 'NO AUDIO' if absent",
+  "musicAndSfx": "Observed background music, sound effects, rises, or silence gaps",
+  "audioVisualSync": "How tightly visual cuts/B-roll/overlays align with spoken beats",
+  "onScreenTextDetected": ["Exact text phrases visible in the video"],
+  "visualProof": ["Concrete visual proof items shown (screen recordings, metrics, demos, objects, expressions)"],
+  "sceneBeats": [
+    {{"timeLabel": "0:00", "visual": "What is seen", "audio": "What is heard/said", "patternInterrupt": "Yes/No + detail"}}
+  ],
+  "frictionMoments": ["Any dead air, illegible text, awkward framing, or static stretch observed with timestamp"]
+}}
+Return strict JSON only."""
 
 
 # ───────────────────────── pre-post reel analyzer ─────────────────────────
@@ -861,10 +1182,14 @@ def analyze_reel_draft(
     meta["integrityReason"] = integrity.get("reason") or "full_verified"
     audio_dips = detect_audio_energy_dips(vp)
     frames_dir = _draft_dir(did) / "frames"
-    frames = extract_frames(vp, frames_dir, max_frames=8, prefix=f"v{cur_version}_frame")
+    frames = extract_frames(vp, frames_dir, max_frames=8, prefix=f"v{cur_version}_frame", dense_hook=True)
     transcript, transcript_segments = transcribe_draft_local_detailed(vp)
     if not transcript and existing.get("sourceTranscript") and len(str(existing.get("sourceTranscript") or "").strip()) >= 12:
         transcript = str(existing.get("sourceTranscript") or "").strip()[:12000]
+    telemetry_packet = media_telemetry.collect_media_telemetry(
+        vp, meta, audio_dips, transcript=transcript, segments=transcript_segments
+    )
+    telemetry_block = media_telemetry.format_telemetry_for_prompt(telemetry_packet)
 
     brain_block = _summarize_brain(workspace_brain)
     frame_manifest = "\n".join(
@@ -878,13 +1203,25 @@ def analyze_reel_draft(
     else:
         dips_text = "None detected (continuous audio energy / no >=0.6s dead-air pauses)."
     prev_block = ""
-    if isinstance(prev_analysis, dict) and prev_analysis.get("overallScore") is not None:
+    if isinstance(prev_analysis, dict) and prev_analysis.get("overallScore") is not None and not blind_mode:
         prev_block = (
             f"\nPREVIOUS VERSION BENCHMARK:\n"
             f"Overall Score: {prev_analysis.get('overallScore')}\n"
             f"Sub-scores: {json.dumps(prev_analysis.get('scores', {}))}\n"
             f"Previous Fixes: {json.dumps((prev_analysis.get('fixesBeforePosting') or [])[:3])}\n"
         )
+
+    niche_block = ""
+    if isinstance(niche_context, str) and niche_context.strip():
+        niche_block = f"\nGROUNDED NICHE BENCHMARKS (RECENCY & PEER-COHORT WEIGHTED):\n{niche_context.strip()[:2600]}\n"
+    elif isinstance(niche_context, dict) and niche_context.get("promptText"):
+        niche_block = f"\nGROUNDED NICHE BENCHMARKS (RECENCY & PEER-COHORT WEIGHTED):\n{str(niche_context['promptText'])[:2600]}\n"
+
+    coach_block = ""
+    if isinstance(coach_memory, str) and coach_memory.strip():
+        coach_block = f"\nPERSONALIZED SELF-CALIBRATING COACH MEMORY:\n{coach_memory.strip()[:2200]}\n"
+    elif isinstance(coach_memory, dict) and coach_memory.get("promptText"):
+        coach_block = f"\nPERSONALIZED SELF-CALIBRATING COACH MEMORY:\n{str(coach_memory['promptText'])[:2200]}\n"
 
     if mode == "ad":
         role_header = (
@@ -932,18 +1269,19 @@ VIDEO TELEMETRY:
 - Primary Goal: {goal}
 - Title: {draft_title}
 - Duration: {meta['duration']}s | Resolution: {meta['width']}x{meta['height']} | FPS: {meta['fps']} | Has Audio: {meta['hasAudio']}
+{telemetry_block}
 - Detected Audio Energy Dips (silencedetect -32dB >=0.6s):
 {dips_text}
 - Local Audio Transcript: {transcript[:2500] or "(no local speech transcript detected)"}
 - Script / Notes Hint: {(script_hint or '')[:2000] or "(none provided)"}
-{f"{chr(10)}ACTIVE WORKSPACE BRAND CONTEXT:{chr(10)}{brain_block}" if brain_block else ""}{prev_block}
+{f"{chr(10)}ACTIVE WORKSPACE BRAND CONTEXT:{chr(10)}{brain_block}" if brain_block else ""}{niche_block}{coach_block}{prev_block}
 
 STEP 2: Return ONLY strictly valid JSON (no markdown fences, no commentary) matching this EXACT schema:
 {{
   "overallScore": 78,
   "scores": {{"hook": 82, "pacing": 71, "audio": 80, "visuals": 76, "cta": 74}},
 {extra_schema_fields}
-  "summary": "2-3 sentence executive diagnosis grounded in what you literally saw in the frames, text overlays, and audio pacing.",
+  "summary": "2-3 sentence executive diagnosis grounded in what you literally saw in the frames, heard in audio/pacing, and how it compares to recent organic peer benchmarks.",
   "onScreenTextDetected": ["Exact text overlay phrases read directly from the inspected frames"],
   "timeline": [
     {{"sec": 0.5, "timeLabel": "0:00", "frameUrl": "data/drafts/.../v1_frame_01.jpg", "score": 84, "status": "strong|watch|dip", "note": "Specific visual + retention critique of this exact frame"}}
@@ -959,31 +1297,87 @@ STEP 2: Return ONLY strictly valid JSON (no markdown fences, no commentary) matc
 
 Rules:
 - Provide one timeline entry per extracted frame in chronological order.
-- Reference concrete visual details from the actual frames you read (framing, text legibility, contrast, movement, pattern interrupts).
+- Reference concrete visual/audio details from the actual media (framing, text legibility, contrast, cuts/10s, vocal onset, movement, pattern interrupts).
 - Provide 3 to 5 prioritized fixesBeforePosting, 3 rewrittenHooks, and 2 rewrittenCtas tailored to the Brand Context and {"Paid Ad" if mode == "ad" else "Organic Reel"} mode.
 - Never mention third-party competitor tool names. Return valid JSON only.
 """
 
     engine_used = "telemetry-fallback"
     vision_inspected = False
+    watched_video = False
+    listened_audio = False
+    two_pass_used = False
+    perceptual_ledger = None
+    vision_attempts = []
     vision_error = ""
     raw_result = None
 
     try:
-        engine_used, raw_result = _call_claude_vision_json(
-            schema_prompt,
-            [f["path"] for f in frames],
-            timeout=160,
-            model="sonnet",
-        )
-        vision_inspected = True
+        if two_pass:
+            # Pass 1: Objective Perceptual Ledger from Watch+Listen / Vision model
+            ledger_prompt = _build_perceptual_ledger_prompt(
+                frame_manifest, telemetry_block, meta["duration"], bool(meta.get("hasAudio")), transcript
+            )
+            p1_engine, p1_ledger, p1_meta = _call_multimodal_video_json(
+                ledger_prompt,
+                vp,
+                [f["path"] for f in frames],
+                provider=provider,
+                workspace_id=ws_id,
+                has_audio=bool(meta.get("hasAudio")),
+                timeout=200,
+            )
+            perceptual_ledger = p1_ledger if isinstance(p1_ledger, dict) else {}
+            watched_video = bool(p1_meta.get("watchedVideo"))
+            listened_audio = bool(p1_meta.get("listenedAudio"))
+            vision_inspected = bool(p1_meta.get("visionInspected"))
+            vision_attempts = list(p1_meta.get("visionAttempts") or [])
+            # Pass 2: Strategist synthesis grounded strictly in Pass 1 Perceptual Ledger + Benchmarks + Coach Memory
+            ledger_json = json.dumps(perceptual_ledger, ensure_ascii=False)[:4200]
+            pass2_prompt = schema_prompt.replace(
+                "STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:",
+                f"PASS-1 VERIFIED PERCEPTUAL LEDGER (watched & observed by {p1_engine}):\n{ledger_json}\n\nEXTRACTED KEYFRAME TIMESTAMPS:",
+            )
+            try:
+                p2_engine, raw_result = ai_engine.call_llm_json(pass2_prompt, provider="auto", timeout=140)
+                engine_used = f"{p1_engine} -> {p2_engine} (2-pass)"
+                two_pass_used = True
+            except Exception:
+                # If text strategist unavailable, fall back to direct single-pass on multimodal engine
+                engine_used, raw_result, mm_meta = _call_multimodal_video_json(
+                    schema_prompt,
+                    vp,
+                    [f["path"] for f in frames],
+                    provider=provider,
+                    workspace_id=ws_id,
+                    has_audio=bool(meta.get("hasAudio")),
+                    timeout=200,
+                )
+                watched_video = watched_video or bool(mm_meta.get("watchedVideo"))
+                listened_audio = listened_audio or bool(mm_meta.get("listenedAudio"))
+                vision_inspected = vision_inspected or bool(mm_meta.get("visionInspected"))
+        else:
+            engine_used, raw_result, mm_meta = _call_multimodal_video_json(
+                schema_prompt,
+                vp,
+                [f["path"] for f in frames],
+                provider=provider,
+                workspace_id=ws_id,
+                has_audio=bool(meta.get("hasAudio")),
+                timeout=200,
+            )
+            watched_video = bool(mm_meta.get("watchedVideo"))
+            listened_audio = bool(mm_meta.get("listenedAudio"))
+            vision_inspected = bool(mm_meta.get("visionInspected"))
+            vision_attempts = list(mm_meta.get("visionAttempts") or [])
     except Exception as vis_exc:
-        vision_error = str(vis_exc)[:260]
+        vision_error = str(vis_exc)[:300]
+        vision_attempts = list(getattr(vis_exc, "vision_attempts", []) or [])
         # Clean fallback to text-only ai_engine.call_llm_json with full telemetry
         try:
             fallback_prompt = schema_prompt.replace(
                 "STEP 1 (MANDATORY): Use the Read tool to inspect EVERY extracted JPEG frame listed below so you actually see the framing, lighting, captions/on-screen text overlays, facial energy, B-roll cuts, and visual proof at each beat:",
-                "EXTRACTED FRAME TIMESTAMPS (vision tool unavailable — score strictly from video telemetry, audio dips, transcript, and script):",
+                "EXTRACTED FRAME TIMESTAMPS (multimodal vision unavailable — score strictly from video telemetry, audio dips, transcript, and script):",
             )
             engine_used, raw_result = ai_engine.call_llm_json(fallback_prompt, provider="auto", timeout=120)
             engine_used = f"{engine_used} (telemetry-fallback)"
@@ -992,19 +1386,25 @@ Rules:
             engine_used = "heuristic-telemetry"
 
     analysis = _normalize_draft_analysis(raw_result or {}, frames, prev_analysis, analysis_mode=mode, conversion_goal=goal)
+    if perceptual_ledger and not analysis.get("onScreenTextDetected"):
+        obs_txt = perceptual_ledger.get("onScreenTextDetected")
+        if isinstance(obs_txt, list):
+            analysis["onScreenTextDetected"] = [str(x).strip()[:200] for x in obs_txt if str(x).strip()][:20]
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     video_url = _rel_url(vp)
     modality_coverage = {
-        "watchedVideo": False,
-        "listenedAudio": False,
+        "watchedVideo": watched_video,
+        "listenedAudio": listened_audio,
         "visionInspected": vision_inspected,
-        "framesInspected": len(frames) if vision_inspected else 0,
+        "twoPassUsed": two_pass_used,
+        "framesInspected": len(frames) if (vision_inspected or watched_video) else 0,
         "framesExtracted": len(frames),
         "hasAudio": bool(meta.get("hasAudio")),
         "isPreviewStub": bool(meta.get("isPreviewStub")),
         "transcriptWords": len(transcript.split()) if transcript else 0,
         "engine": engine_used,
         "visionError": vision_error,
+        "visionAttempts": vision_attempts,
     }
 
     version_snapshot = {
@@ -1014,8 +1414,13 @@ Rules:
         "createdAt": now_iso,
         "engine": engine_used,
         "visionInspected": vision_inspected,
+        "watchedVideo": watched_video,
+        "listenedAudio": listened_audio,
+        "twoPassUsed": two_pass_used,
         "visionError": vision_error,
         "modalityCoverage": modality_coverage,
+        "mediaTelemetry": telemetry_packet,
+        "perceptualLedger": perceptual_ledger,
         "overallScore": analysis["overallScore"],
         "scores": analysis["scores"],
         "summary": analysis["summary"],
@@ -1029,6 +1434,9 @@ Rules:
     updated_versions = [v for v in existing_versions if int(v.get("version") or 0) != cur_version]
     updated_versions.append(version_snapshot)
     updated_versions.sort(key=lambda v: int(v.get("version") or 0))
+
+    niche_summary = niche_context.get("summary") if isinstance(niche_context, dict) else None
+    coach_meta = coach_memory.get("meta") if isinstance(coach_memory, dict) else None
 
     record = {
         "draftId": did,
@@ -1044,6 +1452,10 @@ Rules:
         "transcript": transcript,
         "transcriptSegments": transcript_segments[:150],
         "meta": meta,
+        "mediaTelemetry": telemetry_packet,
+        "perceptualLedger": perceptual_ledger,
+        "nicheBenchmarks": niche_summary,
+        "coachMemoryMeta": coach_meta,
         "audioDips": audio_dips,
         "frames": [
             {"index": f["index"], "sec": f["sec"], "timeLabel": f["timeLabel"], "url": f["relUrl"]}
@@ -1051,6 +1463,9 @@ Rules:
         ],
         "engine": engine_used,
         "visionInspected": vision_inspected,
+        "watchedVideo": watched_video,
+        "listenedAudio": listened_audio,
+        "twoPassUsed": two_pass_used,
         "visionError": vision_error,
         "modalityCoverage": modality_coverage,
         "analysis": analysis,
@@ -1126,7 +1541,7 @@ def watch_published_video_frames(short_code, reel_meta=None, force=False, auto_c
     meta["isPreviewStub"] = is_preview_stub
     audio_dips = detect_audio_energy_dips(clip_path)
     THUMBS_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
-    raw_frames = extract_frames(clip_path, THUMBS_FRAMES_DIR, max_frames=6, prefix=f"{sc}_v")
+    raw_frames = extract_frames(clip_path, THUMBS_FRAMES_DIR, max_frames=6, prefix=f"{sc}_v", dense_hook=True)
 
     # Rename to exact <short_code>_v{i}.jpg convention cleanly
     frames = []
@@ -1145,10 +1560,15 @@ def watch_published_video_frames(short_code, reel_meta=None, force=False, auto_c
 
     caption = str(rm.get("caption") or rm.get("hook") or rm.get("title") or "").strip()[:800]
     transcript = str(rm.get("transcript") or "").strip()[:1800]
+    transcript_segs = []
     if meta.get("hasAudio") and len(transcript) < 15:
-        local_tr = transcribe_draft_local(clip_path, timeout=75)
+        local_tr, transcript_segs = transcribe_draft_local_detailed(clip_path, timeout=75)
         if local_tr and len(local_tr) > len(transcript):
             transcript = local_tr[:1800]
+    telemetry_packet = media_telemetry.collect_media_telemetry(
+        clip_path, meta, audio_dips, transcript=transcript, segments=transcript_segs
+    )
+    telemetry_block = media_telemetry.format_telemetry_for_prompt(telemetry_packet)
     creator = str(rm.get("creator_username") or rm.get("creator") or rm.get("ownerUsername") or "").strip()
 
     frame_manifest = "\n".join(
@@ -1163,7 +1583,8 @@ STEP 1 (MANDATORY): Call the Read tool on EVERY JPEG frame listed below to inspe
 
 PUBLISHED CLIP CONTEXT:
 - ShortCode: {sc} | Creator: {creator or "unknown"}
-- Duration: {meta['duration']}s | Resolution: {meta['width']}x{meta['height']} | FPS: {meta['fps']} | Audio Dips: {len(audio_dips)}
+- Duration: {meta['duration']}s | Resolution: {meta['width']}x{meta['height']} | FPS: {meta['fps']} | Has Audio: {meta['hasAudio']} | Audio Dips: {len(audio_dips)}
+{telemetry_block}
 - Caption/Title: {caption or "(none provided)"}
 - Transcript: {transcript or "(none provided)"}
 
@@ -1184,26 +1605,35 @@ STEP 2: Return ONLY strictly valid JSON (no markdown fences, no prose) matching 
 }}
 
 Rules:
-- Ground every observation in the actual JPEG frames you opened with Read.
+- Ground every observation in the actual video/frames you inspected.
 - Include one frameNotes entry for each extracted frame.
 - Never mention competitor brand names. Return strict JSON only.
 """
 
     engine_used = "telemetry-fallback"
     vision_inspected = False
+    watched_video = False
+    listened_audio = False
+    vision_attempts = []
     vision_error = ""
     parsed = None
 
     try:
-        engine_used, parsed = _call_claude_vision_json(
+        engine_used, parsed, mm_meta = _call_multimodal_video_json(
             prompt,
+            clip_path,
             [f["path"] for f in frames],
-            timeout=150,
-            model="sonnet",
+            provider="auto",
+            has_audio=bool(meta.get("hasAudio")),
+            timeout=180,
         )
-        vision_inspected = True
+        vision_inspected = bool(mm_meta.get("visionInspected"))
+        watched_video = bool(mm_meta.get("watchedVideo"))
+        listened_audio = bool(mm_meta.get("listenedAudio"))
+        vision_attempts = list(mm_meta.get("visionAttempts") or [])
     except Exception as vis_exc:
-        vision_error = str(vis_exc)[:260]
+        vision_error = str(vis_exc)[:300]
+        vision_attempts = list(getattr(vis_exc, "vision_attempts", []) or [])
         try:
             fb_prompt = prompt.replace(
                 "STEP 1 (MANDATORY): Call the Read tool on EVERY JPEG frame listed below to inspect the actual visuals, camera framing, movement, props, graphics, and on-screen text overlays:",
@@ -1261,10 +1691,14 @@ Rules:
         "shortCode": sc,
         "engine": engine_used,
         "visionInspected": vision_inspected,
+        "watchedVideo": watched_video,
+        "listenedAudio": listened_audio,
         "visionError": vision_error,
+        "visionAttempts": vision_attempts,
         "isPreviewStub": is_preview_stub,
         "cached": False,
         "meta": meta,
+        "mediaTelemetry": telemetry_packet,
         "audioDips": audio_dips,
         "transcript": transcript,
         "frames": [

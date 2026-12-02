@@ -22,7 +22,19 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 from catalog import select_creators, scopes_for
-import content_classifier
+try:
+    import content_classifier
+except ImportError:
+    content_classifier = None
+
+
+def _classify_posts_safe(posts):
+    if content_classifier is not None:
+        return content_classifier.classify_creator_posts(posts)
+    return [
+        {"contentClass": "organic", "isCommercial": False, "commercialConfidence": 0.0, "commercialReasons": []}
+        for _ in (posts or [])
+    ]
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -6553,7 +6565,7 @@ def main():
 
     for handle in CREATORS:
         posts, details = load_creator(handle)
-        classifications = content_classifier.classify_creator_posts(posts)
+        classifications = _classify_posts_safe(posts)
         organic_views_list = [
             (p.get("videoPlayCount") or p.get("videoViewCount") or 0)
             for p, c in zip(posts, classifications)
@@ -6652,7 +6664,7 @@ def main():
             plat = doc.get("platform") or "youtube"
             handle = (doc.get("handle") or "account").lstrip("@")
             raw_soc_items = [it for it in (doc.get("items") or []) if isinstance(it, dict)]
-            soc_classes = content_classifier.classify_creator_posts(raw_soc_items)
+            soc_classes = _classify_posts_safe(raw_soc_items)
             norm_items = []
             for it, cls_info in zip(raw_soc_items, soc_classes):
                 sc = it.get("shortCode") or it.get("id")

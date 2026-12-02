@@ -82,6 +82,22 @@ const VALID_MODALITIES = new Set(MODALITY_LANES.map((m) => m.id));
 
 export const PROVIDER_CATALOG = [
   {
+    id: 'bridge:aside_gemini',
+    label: 'Aside Browser · Google AI Studio (Watch+Listen)',
+    shortLabel: 'Bridge · Aside AI Studio',
+    tier: 'bridge',
+    capabilityKey: 'aside',
+    description: 'Uses your signed-in Aside browser on a computer of your choosing to run full video + audio Gemini analysis on aistudio.google.com ($0 API key).',
+    defaultModel: 'gemini-2.5-pro',
+    models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    modalities: ['text', 'vision'],
+    modelsByModality: {
+      text: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+      vision: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    },
+    allowCustomModel: true,
+  },
+  {
     id: 'bridge:codex',
     label: 'Codex CLI (Local Bridge)',
     shortLabel: 'Bridge · Codex CLI',
@@ -131,16 +147,17 @@ export const PROVIDER_CATALOG = [
   },
   {
     id: 'bridge:ollama',
-    label: 'Ollama / Local LLM (Local Bridge)',
+    label: 'Ollama / Local LLM & Vision (Local Bridge)',
     shortLabel: 'Bridge · Ollama',
     tier: 'bridge',
     capabilityKey: 'ollama',
-    description: 'Routes locally to Ollama on your machine ($0 API, 100% private).',
+    description: 'Routes locally to Ollama on your machine ($0 API, 100% private — supports local vision models like gemma4, qwen3.6, llava).',
     defaultModel: 'llama3.2',
-    models: ['llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
-    modalities: ['text'],
+    models: ['gemma4:26b', 'llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+    modalities: ['text', 'vision'],
     modelsByModality: {
-      text: ['llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+      text: ['llama3.2', 'gemma4:26b', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+      vision: ['gemma4:26b', 'qwen2.5vl', 'llama3.2-vision', 'llava'],
     },
     allowCustomModel: true,
   },
@@ -276,6 +293,9 @@ export const PROVIDER_CATALOG = [
 const PROVIDER_BY_ID = new Map(PROVIDER_CATALOG.map((p) => [p.id, p]));
 const PROVIDER_ALIASES = {
   'bridge:gemini_cli': 'bridge:gemini',
+  aside: 'bridge:aside_gemini',
+  aside_gemini: 'bridge:aside_gemini',
+  aistudio: 'bridge:aside_gemini',
   anthropic_api: 'anthropic',
   openai_api: 'openai',
   gemini_api: 'gemini',
@@ -629,6 +649,24 @@ function sanitizeCapabilities(raw) {
     ollamaModels: Array.isArray(c.ollamaModels)
       ? c.ollamaModels.map((m) => String(m).slice(0, 80)).slice(0, 20)
       : [],
+    ollamaVisionModels: Array.isArray(c.ollamaVisionModels)
+      ? c.ollamaVisionModels.map((m) => String(m).slice(0, 80)).slice(0, 10)
+      : [],
+    aside: Boolean(c.aside),
+    asideProfiles: Array.isArray(c.asideProfiles)
+      ? c.asideProfiles.slice(0, 12).map((p) => ({
+          profileId: String(p?.profileId || p?.id || '').slice(0, 80),
+          label: String(p?.label || p?.name || '').slice(0, 80),
+          connected: Boolean(p?.connected),
+        }))
+      : [],
+    asideHosts: Array.isArray(c.asideHosts)
+      ? c.asideHosts.slice(0, 12).map((h) => ({
+          id: String(h?.id || '').slice(0, 80),
+          name: String(h?.name || '').slice(0, 60),
+          status: String(h?.status || '').slice(0, 24),
+        }))
+      : [],
     zerodrive: Boolean(c.zerodrive),
     ffmpeg: Boolean(c.ffmpeg),
     platform: String(c.platform || '').slice(0, 32),
@@ -904,28 +942,34 @@ export async function disconnectBridge(bridgeId) {
   return removed;
 }
 
-async function findBridgeForProvider(providerId, cachedDevices = null, accessCtx = null) {
+async function findBridgeForProvider(providerId, cachedDevices = null, accessCtx = null, targetBridgeId = '') {
   const canon = canonicalProviderId(providerId);
   const meta = PROVIDER_BY_ID.get(canon);
   if (!meta || meta.tier !== 'bridge') return null;
   const devices = cachedDevices || (await listDevices());
   const now = Date.now();
+  const eligible = [];
   for (const b of devices) {
     if (b.lastSeenAt && now - b.lastSeenAt > BRIDGE_TTL_MS) continue;
     if (!isDeviceAccessibleToCaller(b, accessCtx)) continue;
     if (b.capabilities && b.capabilities[meta.capabilityKey]) {
-      return b;
+      eligible.push(b);
     }
   }
-  return null;
+  if (!eligible.length) return null;
+  if (targetBridgeId) {
+    const exact = eligible.find((b) => b.bridgeId === targetBridgeId);
+    if (exact) return exact;
+  }
+  return eligible[0];
 }
 
 export async function dispatchToBridge(
   providerId,
-  { prompt = '', system = '', model = '', jobType = 'text', payload = null, accessCtx = null }
+  { prompt = '', system = '', model = '', jobType = 'text', payload = null, accessCtx = null, targetBridgeId = '' }
 ) {
   const canon = canonicalProviderId(providerId);
-  const bridge = await findBridgeForProvider(canon, null, accessCtx);
+  const bridge = await findBridgeForProvider(canon, null, accessCtx, targetBridgeId);
   if (!bridge) {
     throw new Error(`No connected Local Bridge reporting "${canon || providerId}" online.`);
   }
@@ -1190,6 +1234,7 @@ export async function buildAiStatus(
 
   return {
     // Legacy & canonical top-level compatibility flags
+    asideGemini: isReady('bridge:aside_gemini'),
     claude: isReady('bridge:claude'),
     codex: isReady('bridge:codex'),
     geminiCli: isReady('bridge:gemini'),

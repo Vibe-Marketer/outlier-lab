@@ -39,6 +39,7 @@ from creator_jobs import ProfileJobs
 from storage import write_json, file_lock, update_env
 from tokscript import load_key as load_tokscript_key
 import ai_engine
+import aside_bridge
 import social_sync
 import vidiq_engine
 import zerodrive_bridge
@@ -81,6 +82,22 @@ _MODALITY_LANES = [
 ]
 
 _AI_PROVIDER_CATALOG = [
+    {
+        "id": "bridge:aside_gemini",
+        "label": "Aside Browser · Google AI Studio (Watch+Listen)",
+        "shortLabel": "Bridge · Aside AI Studio",
+        "tier": "bridge",
+        "capabilityKey": "aside",
+        "description": "Uses your signed-in Aside browser on a computer of your choosing to run full video + audio Gemini analysis on aistudio.google.com ($0 API key).",
+        "defaultModel": "gemini-2.5-pro",
+        "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+        "modalities": ["text", "vision"],
+        "modelsByModality": {
+            "text": ["gemini-2.5-pro", "gemini-2.5-flash"],
+            "vision": ["gemini-2.5-pro", "gemini-2.5-flash"],
+        },
+        "allowCustomModel": True,
+    },
     {
         "id": "bridge:codex",
         "label": "Codex CLI (Local Bridge)",
@@ -131,16 +148,17 @@ _AI_PROVIDER_CATALOG = [
     },
     {
         "id": "bridge:ollama",
-        "label": "Ollama / Local LLM (Local Bridge)",
+        "label": "Ollama / Local LLM & Vision (Local Bridge)",
         "shortLabel": "Bridge · Ollama",
         "tier": "bridge",
         "capabilityKey": "ollama",
-        "description": "Routes locally to Ollama on your machine ($0 API, 100% private).",
+        "description": "Routes locally to Ollama on your machine ($0 API, 100% private — supports local vision models like gemma4, qwen3.6, llava).",
         "defaultModel": "llama3.2",
-        "models": ["llama3.2", "qwen2.5:14b", "deepseek-r1:14b", "mistral"],
-        "modalities": ["text"],
+        "models": ["gemma4:26b", "llama3.2", "qwen2.5:14b", "deepseek-r1:14b", "mistral"],
+        "modalities": ["text", "vision"],
         "modelsByModality": {
-            "text": ["llama3.2", "qwen2.5:14b", "deepseek-r1:14b", "mistral"],
+            "text": ["llama3.2", "gemma4:26b", "qwen2.5:14b", "deepseek-r1:14b", "mistral"],
+            "vision": ["gemma4:26b", "qwen2.5vl", "llama3.2-vision", "llava"],
         },
         "allowCustomModel": True,
     },
@@ -276,6 +294,9 @@ _AI_PROVIDER_CATALOG = [
 _AI_PROVIDER_BY_ID = {p["id"]: p for p in _AI_PROVIDER_CATALOG}
 _AI_PROVIDER_ALIASES = {
     "bridge:gemini_cli": "bridge:gemini",
+    "aside": "bridge:aside_gemini",
+    "aside_gemini": "bridge:aside_gemini",
+    "aistudio": "bridge:aside_gemini",
     "anthropic_api": "anthropic",
     "openai_api": "openai",
     "gemini_api": "gemini",
@@ -981,12 +1002,25 @@ def _build_enriched_ai_status(ws_id="aisimple"):
     def _has_bridge_cap(cap_key):
         return any(bool((b.get("capabilities") or {}).get(cap_key)) for b in bridges)
 
+    aside_local_ready = False
+    try:
+        aside_st = aside_bridge.get_aside_status()
+        aside_local_ready = bool(aside_st.get("ready"))
+    except Exception:
+        aside_local_ready = False
+    _, local_ollama_vis = reel_analyzer._detect_ollama_vision_models(timeout=1)
+
     providers_list = []
     for meta in _AI_PROVIDER_CATALOG:
         pid = meta["id"]
         pref = routing["providers"].get(pid, {"enabled": True, "model": meta["defaultModel"]})
         if meta["tier"] == "bridge":
-            local_ok = (pid == "bridge:claude" and bool(local_det.get("claude"))) or (pid == "bridge:codex" and bool(local_det.get("codex")))
+            local_ok = (
+                (pid == "bridge:claude" and bool(local_det.get("claude")))
+                or (pid == "bridge:codex" and bool(local_det.get("codex")))
+                or (pid == "bridge:aside_gemini" and aside_local_ready)
+                or (pid == "bridge:ollama" and bool(local_ollama_vis))
+            )
             ready = _has_bridge_cap(meta["capabilityKey"]) or local_ok
             providers_list.append({
                 **meta,
@@ -1038,8 +1072,9 @@ def _build_enriched_ai_status(ws_id="aisimple"):
         **local_det,
         "claude": bool(local_det.get("claude") or _has_bridge_cap("claude")),
         "codex": bool(local_det.get("codex") or _has_bridge_cap("codex")),
+        "asideGemini": bool(aside_local_ready or _has_bridge_cap("aside")),
         "geminiCli": _has_bridge_cap("gemini_cli"),
-        "ollama": _has_bridge_cap("ollama"),
+        "ollama": bool(local_ollama_vis or _has_bridge_cap("ollama")),
         "gemini": ready_by_id.get("gemini", False),
         "anthropic": ready_by_id.get("anthropic", False),
         "anthropic_api": ready_by_id.get("anthropic", False),
@@ -1109,6 +1144,10 @@ def _bridge_register(pair_code, device_name="", capabilities=None):
             "gemini_cli": bool(caps.get("gemini_cli") or caps.get("gemini")),
             "ollama": bool(caps.get("ollama")),
             "ollamaModels": [str(m)[:80] for m in (caps.get("ollamaModels") or [])[:20]] if isinstance(caps.get("ollamaModels"), list) else [],
+            "ollamaVisionModels": [str(m)[:80] for m in (caps.get("ollamaVisionModels") or [])[:10]] if isinstance(caps.get("ollamaVisionModels"), list) else [],
+            "aside": bool(caps.get("aside")),
+            "asideProfiles": [p for p in (caps.get("asideProfiles") or [])[:12] if isinstance(p, dict)] if isinstance(caps.get("asideProfiles"), list) else [],
+            "asideHosts": [h for h in (caps.get("asideHosts") or [])[:12] if isinstance(h, dict)] if isinstance(caps.get("asideHosts"), list) else [],
             "zerodrive": bool(caps.get("zerodrive")),
             "ffmpeg": bool(caps.get("ffmpeg")),
             "platform": str(caps.get("platform") or "")[:32],
@@ -1145,6 +1184,11 @@ def _bridge_poll(device, capabilities=None):
                     "claude": bool(capabilities.get("claude")),
                     "gemini_cli": bool(capabilities.get("gemini_cli") or capabilities.get("gemini")),
                     "ollama": bool(capabilities.get("ollama")),
+                    "ollamaModels": [str(m)[:80] for m in (capabilities.get("ollamaModels") or [])[:20]] if isinstance(capabilities.get("ollamaModels"), list) else (dev.get("capabilities") or {}).get("ollamaModels", []),
+                    "ollamaVisionModels": [str(m)[:80] for m in (capabilities.get("ollamaVisionModels") or [])[:10]] if isinstance(capabilities.get("ollamaVisionModels"), list) else (dev.get("capabilities") or {}).get("ollamaVisionModels", []),
+                    "aside": bool(capabilities.get("aside")),
+                    "asideProfiles": [p for p in (capabilities.get("asideProfiles") or [])[:12] if isinstance(p, dict)] if isinstance(capabilities.get("asideProfiles"), list) else (dev.get("capabilities") or {}).get("asideProfiles", []),
+                    "asideHosts": [h for h in (capabilities.get("asideHosts") or [])[:12] if isinstance(h, dict)] if isinstance(capabilities.get("asideHosts"), list) else (dev.get("capabilities") or {}).get("asideHosts", []),
                     "zerodrive": bool(capabilities.get("zerodrive")),
                     "ffmpeg": bool(capabilities.get("ffmpeg")),
                 }
@@ -1219,6 +1263,26 @@ def _bridge_disconnect(bridge_id):
 def _test_ai_provider_local(provider="auto", modality="", ws_id="aisimple"):
     t0 = time.time()
     cid = _canon_provider(provider)
+    if cid == "bridge:aside_gemini":
+        res = aside_bridge.test_aside_connection()
+        ms = int(res.get("latencyMs") or (time.time() - t0) * 1000)
+        if res.get("ok"):
+            return 200, {
+                "ok": True,
+                "engine": f"bridge:aside_gemini ({res.get('mode')})",
+                "providerId": "bridge:aside_gemini",
+                "tier": "bridge",
+                "modality": modality or "vision",
+                "latencyMs": ms,
+                "reply": res.get("message") or "Aside Browser ready for aistudio.google.com Watch+Listen.",
+                "attempts": [{"provider": "bridge:aside_gemini", "status": "ok", "latencyMs": ms}],
+            }
+        return 503, {
+            "ok": False,
+            "latencyMs": ms,
+            "message": res.get("message") or "Aside Browser unavailable.",
+            "attempts": [{"provider": "bridge:aside_gemini", "status": "error", "latencyMs": ms, "reason": res.get("message", "unavailable")}],
+        }
     if cid == "fal":
         key = _resolve_cloud_api_key_local("fal", ws_id=ws_id)
         if not key:
@@ -1596,6 +1660,14 @@ class AdminHandler(BaseHTTPRequestHandler):
 
         if path == "/api/media/settings":
             self._json(200, {"ok": True, "settings": media_capture.load_media_settings()})
+            return
+
+        if path == "/api/aside/status":
+            self._json(200, aside_bridge.get_aside_status())
+            return
+
+        if path == "/api/aside/settings":
+            self._json(200, {"ok": True, "settings": aside_bridge.load_aside_settings()})
             return
 
         if path == "/api/analyzer/drafts":
@@ -3103,6 +3175,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             data = self._body()
             saved = media_capture.save_media_settings(data if isinstance(data, dict) else {})
             self._json(200, {"ok": True, "settings": saved})
+            return
+
+        if path == "/api/aside/settings":
+            data = self._body()
+            saved = aside_bridge.save_aside_settings(data if isinstance(data, dict) else {})
+            self._json(200, {"ok": True, "settings": saved, "status": aside_bridge.get_aside_status()})
+            return
+
+        if path == "/api/aside/test":
+            data = self._body()
+            res = aside_bridge.test_aside_connection(data if isinstance(data, dict) else None)
+            self._json(200 if res.get("ok") else 503, res)
             return
 
         if path == "/api/media/capture":

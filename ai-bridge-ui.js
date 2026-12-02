@@ -63,6 +63,26 @@
 
   const DEFAULT_PROVIDERS = [
     {
+      id: 'bridge:aside_gemini',
+      label: 'Aside Browser · Google AI Studio (Watch+Listen)',
+      shortLabel: 'Bridge · Aside AI Studio',
+      tier: 'bridge',
+      capabilityKey: 'aside',
+      description: 'Runs full video + audio Gemini analysis in your signed-in Aside browser on a computer of your choosing ($0 API key).',
+      defaultModel: 'gemini-2.5-pro',
+      model: 'gemini-2.5-pro',
+      models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+      modalities: ['text', 'vision'],
+      modelsByModality: {
+        text: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+        vision: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      priority: 1,
+    },
+    {
       id: 'bridge:codex',
       label: 'Codex CLI (Local Bridge)',
       shortLabel: 'Bridge · Codex CLI',
@@ -124,22 +144,23 @@
     },
     {
       id: 'bridge:ollama',
-      label: 'Ollama / Local LLM (Local Bridge)',
+      label: 'Ollama / Local LLM & Vision (Local Bridge)',
       shortLabel: 'Bridge · Ollama',
       tier: 'bridge',
       capabilityKey: 'ollama',
-      description: 'Runs 100% locally via Ollama on your paired machine ($0 API cost).',
+      description: 'Runs 100% locally via Ollama on your paired machine ($0 API cost — supports vision models like gemma4, qwen3.6, llava).',
       defaultModel: 'llama3.2',
       model: 'llama3.2',
-      models: ['llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
-      modalities: ['text'],
+      models: ['gemma4:26b', 'llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+      modalities: ['text', 'vision'],
       modelsByModality: {
-        text: ['llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+        text: ['llama3.2', 'gemma4:26b', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+        vision: ['gemma4:26b', 'qwen2.5vl', 'llama3.2-vision', 'llava'],
       },
       allowCustomModel: true,
       enabled: true,
       ready: false,
-      priority: 4,
+      priority: 5,
     },
     {
       id: 'anthropic',
@@ -863,6 +884,8 @@
   let latestAiStatus = null;
   let latestAiConfig = null;
   let latestVideoProviders = null;
+  let latestAsideStatus = null;
+  let latestMediaSettings = null;
   let latestStorageStatus = null;
   let latestZeroDriveStatus = null;
   let serverReachable = true;
@@ -1299,6 +1322,10 @@
     testingId: null, // 'auto' or provider id
     testingVideoProvider: null,
     videoProviderTests: {}, // { tokscript: { ok, latencyMs, message }, ... }
+    testingAside: false,
+    asideTestResult: null,
+    savingAside: false,
+    savingMediaSettings: false,
     editingCustomModelId: null,
     testResult: null,
     pollTimer: null,
@@ -1368,12 +1395,14 @@
     const wsId = getActiveWorkspaceId();
     const scope = uiState.keyScope === 'workspace' ? 'workspace' : 'user';
     try {
-      const [st, cfg, storage, zdSt, videoProviders] = await Promise.all([
+      const [st, cfg, storage, zdSt, videoProviders, asideSt, mediaSet] = await Promise.all([
         apiJson(`/api/ai/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/ai/config?scope=${encodeURIComponent(scope)}&workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/storage/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/zerodrive/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/video-providers?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+        apiJson('/api/aside/status').catch(() => null),
+        apiJson('/api/media/settings').catch(() => null),
       ]);
       if (st) {
         serverReachable = true;
@@ -1386,6 +1415,8 @@
       if (storage && typeof storage === 'object') latestStorageStatus = storage;
       if (zdSt && typeof zdSt === 'object') latestZeroDriveStatus = zdSt;
       latestVideoProviders = videoProviders && videoProviders.ok ? videoProviders : null;
+      if (asideSt && asideSt.ok) latestAsideStatus = asideSt;
+      if (mediaSet && mediaSet.ok && mediaSet.settings) latestMediaSettings = mediaSet.settings;
       if (latestAiStatus) updateSidebarBadge(latestAiStatus);
       else syncChatEngineControls();
       return latestAiStatus;
@@ -1845,6 +1876,7 @@
             ${bridges.length ? bridges.map((b) => {
               const caps = b.capabilities || {};
               const capBadges = [
+                { key: 'aside', label: 'Aside Browser', providerId: 'bridge:aside_gemini' },
                 { key: 'codex', label: 'Codex CLI', providerId: 'bridge:codex' },
                 { key: 'claude', label: 'Claude Code', providerId: 'bridge:claude' },
                 { key: 'gemini_cli', label: 'Gemini CLI', providerId: 'bridge:gemini' },
@@ -1883,6 +1915,134 @@
           <div class="olb-eyebrow" style="margin-bottom:8px;">Local CLI Subscription Providers (Tier 1)</div>
           ${bridgeProviders.map(renderProviderCard).join('')}
         </div>
+
+        <!-- 1B. Aside Browser (Google AI Studio Watch + Listen · $0 API Key) & Full-Audio Media Capture -->
+        ${(() => {
+          const ast = latestAsideStatus || { ready: false, settings: {}, local: { available: false, hosts: [], profiles: [] }, bridgeDevices: [] };
+          const aset = {
+            enabled: true,
+            preferredBridgeId: '',
+            asideHost: 'local',
+            asideProfile: '',
+            aiStudioModel: 'gemini-2.5-pro',
+            preferAsideOverApi: true,
+            fallbackToLocalAside: true,
+            ...(ast.settings || {}),
+          };
+          const aBridgeDevs = Array.isArray(ast.bridgeDevices) ? ast.bridgeDevices : [];
+          const aHosts = Array.isArray(ast.local && ast.local.hosts) && ast.local.hosts.length
+            ? ast.local.hosts
+            : [{ id: 'local', name: '(this machine)', status: 'online' }];
+          const bridgeProfiles = aBridgeDevs.flatMap((d) => Array.isArray(d.asideProfiles) ? d.asideProfiles : []);
+          const localProfiles = Array.isArray(ast.local && ast.local.profiles) ? ast.local.profiles : [];
+          const aProfiles = [...localProfiles, ...bridgeProfiles.filter((bp) => !localProfiles.some((lp) => lp.profileId === bp.profileId))];
+          const mset = {
+            cookieBrowser: 'auto',
+            allowApifyFallback: true,
+            allowPreviewFallback: false,
+            ...(latestMediaSettings || {}),
+          };
+          const asideReady = Boolean(ast.ready);
+          return `
+        <div class="olb-card" id="ol-aside-media-card">
+          <div class="olb-row" style="align-items:flex-start;margin-bottom:12px;">
+            <div style="flex:1;min-width:250px;">
+              <div class="olb-row-start" style="margin-bottom:5px;">
+                <h4 class="olb-title" style="margin:0;">1B. Aside Browser Watch+Listen (Google AI Studio · $0 API Key)</h4>
+                <span class="olb-pill ${asideReady ? 'olb-pill--ok' : 'olb-pill--warn'}">${asideReady ? '✓ Watch+Listen Ready' : 'Not Connected'}</span>
+                <span class="olb-pill olb-pill--blue">No API Key · Zero .env</span>
+              </div>
+              <p class="olb-sub">
+                Route full video + audio Gemini analysis directly through your signed-in <strong>Aside Browser</strong> on <code>aistudio.google.com</code> — on any paired CLI Bridge computer or connected Aside host/profile of your choosing.
+              </p>
+            </div>
+            <div class="olb-row-start">
+              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-aside-test-btn" ${uiState.testingAside ? 'disabled' : ''}>
+                ${uiState.testingAside ? 'Testing Aside…' : '⚡ Test Aside Watch+Listen'}
+              </button>
+            </div>
+          </div>
+
+          <div class="olb-grid-2" style="margin-bottom:12px;">
+            <div class="olb-card olb-card--soft" style="padding:12px 14px;">
+              <label class="olb-eyebrow" style="display:block;margin-bottom:5px;">Preferred Paired Computer (CLI Bridge)</label>
+              <select class="olb-select" id="ol-aside-bridge-sel" style="width:100%;">
+                <option value="" ${!aset.preferredBridgeId ? 'selected' : ''}>Auto (Best Online Aside Bridge → Local Aside)</option>
+                ${aBridgeDevs.map((d) => `<option value="${esc(d.bridgeId)}" ${aset.preferredBridgeId === d.bridgeId ? 'selected' : ''}>${esc(d.deviceName)} (${esc(d.bridgeId)}) ● Online</option>`).join('')}
+                ${bridges.filter((b) => !aBridgeDevs.some((d) => d.bridgeId === b.bridgeId)).map((b) => `<option value="${esc(b.bridgeId)}" ${aset.preferredBridgeId === b.bridgeId ? 'selected' : ''}>${esc(b.deviceName)} (Aside CLI not detected)</option>`).join('')}
+              </select>
+              <div class="olb-muted" style="margin-top:5px;">Pick the exact paired computer you want running Google AI Studio video+audio jobs.</div>
+            </div>
+
+            <div class="olb-card olb-card--soft" style="padding:12px 14px;">
+              <label class="olb-eyebrow" style="display:block;margin-bottom:5px;">Aside Host (Local or Remote Machine)</label>
+              <select class="olb-select" id="ol-aside-host-sel" style="width:100%;">
+                ${aHosts.map((h) => `<option value="${esc(h.id)}" ${aset.asideHost === h.id ? 'selected' : ''}>${esc(h.name || h.id)} [${esc(h.id)}] · ${esc(h.status || 'online')}</option>`).join('')}
+                ${aset.asideHost && !aHosts.some((h) => h.id === aset.asideHost) ? `<option value="${esc(aset.asideHost)}" selected>${esc(aset.asideHost)}</option>` : ''}
+              </select>
+              <div class="olb-muted" style="margin-top:5px;">Detected automatically from <code>aside host list</code> (supports local + remote Aside hosts).</div>
+            </div>
+
+            <div class="olb-card olb-card--soft" style="padding:12px 14px;">
+              <label class="olb-eyebrow" style="display:block;margin-bottom:5px;">Aside Browser Profile (Signed-in Google Account)</label>
+              <select class="olb-select" id="ol-aside-profile-sel" style="width:100%;">
+                <option value="" ${!aset.asideProfile ? 'selected' : ''}>Default Connected Profile</option>
+                ${aProfiles.map((pr) => `<option value="${esc(pr.profileId)}" ${aset.asideProfile === pr.profileId ? 'selected' : ''}>${esc(pr.label || pr.profileId)} ${pr.connected ? '● Connected' : '○ Idle'}</option>`).join('')}
+              </select>
+              <div class="olb-muted" style="margin-top:5px;">Uses your own signed-in Chrome/Aside profile — never asks for a Gemini API key.</div>
+            </div>
+
+            <div class="olb-card olb-card--soft" style="padding:12px 14px;">
+              <label class="olb-eyebrow" style="display:block;margin-bottom:5px;">Google AI Studio Model</label>
+              <select class="olb-select" id="ol-aside-model-sel" style="width:100%;">
+                ${['gemini-2.5-pro', 'gemini-2.5-flash'].map((m) => `<option value="${esc(m)}" ${aset.aiStudioModel === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+              </select>
+              <div class="olb-row-start" style="margin-top:8px;">
+                <label class="olb-toggle-lbl"><input type="checkbox" id="ol-aside-enabled-chk" ${aset.enabled ? 'checked' : ''}><span>Enable Aside Watch+Listen</span></label>
+                <label class="olb-toggle-lbl"><input type="checkbox" id="ol-aside-prefer-chk" ${aset.preferAsideOverApi ? 'checked' : ''}><span>Prefer Aside over API Key</span></label>
+              </div>
+            </div>
+          </div>
+
+          ${uiState.asideTestResult ? `
+            <div class="olb-card olb-card--soft" style="padding:10px 14px;margin-bottom:12px;">
+              <div class="olb-row-start">
+                <span class="olb-pill ${uiState.asideTestResult.ok ? 'olb-pill--ok' : 'olb-pill--err'}">${uiState.asideTestResult.ok ? 'ASIDE READY' : 'ASIDE CHECK FAILED'}</span>
+                <span class="olb-muted">${esc(extractMsg(uiState.asideTestResult.message, ''))}</span>
+              </div>
+            </div>
+          ` : ''}
+
+          <!-- Full-Audio Media Capture Settings (In-UI, Zero .env) -->
+          <div class="olb-card olb-card--soft" style="padding:12px 14px;">
+            <div class="olb-row" style="gap:10px;">
+              <div style="flex:1;min-width:220px;">
+                <strong style="font-size:13px;">Full-Audio Clip Capture (Browser Cookies &amp; Fresh URL Recovery)</strong>
+                <div class="olb-muted">Used when capturing live IG / TikTok / YouTube reels so the analyzer gets full video + audio instead of 3s muted hover stubs.</div>
+              </div>
+              <div class="olb-row-start">
+                <select class="olb-select" id="ol-media-browser-sel" aria-label="Browser Cookies for Media Capture">
+                  ${[
+                    { v: 'auto', l: 'Auto-detect Browser Cookies' },
+                    { v: 'chrome', l: 'Google Chrome' },
+                    { v: 'brave', l: 'Brave Browser' },
+                    { v: 'arc', l: 'Arc Browser' },
+                    { v: 'safari', l: 'Safari' },
+                    { v: 'firefox', l: 'Firefox' },
+                    { v: 'edge', l: 'Microsoft Edge' },
+                    { v: 'none', l: 'Disabled (No Browser Cookies)' },
+                  ].map((o) => `<option value="${esc(o.v)}" ${mset.cookieBrowser === o.v ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}
+                </select>
+                <label class="olb-toggle-lbl">
+                  <input type="checkbox" id="ol-media-apify-chk" ${mset.allowApifyFallback !== false ? 'checked' : ''}>
+                  <span>Apify Fresh-URL Fallback</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+          `;
+        })()}
 
         <!-- 2. Routing Policy & Priority Mode -->
         <div class="olb-card">
@@ -2289,6 +2449,82 @@
     };
 
     panelEl.querySelector('#ol-test-auto-route')?.addEventListener('click', () => runProviderTest('auto'));
+
+    const saveAsidePatch = async (patch, msg) => {
+      uiState.savingAside = true;
+      try {
+        const res = await apiJson('/api/aside/settings', patch);
+        if (res && res.ok) {
+          if (res.status) latestAsideStatus = res.status;
+          else if (latestAsideStatus) latestAsideStatus.settings = { ...(latestAsideStatus.settings || {}), ...(res.settings || patch) };
+          await refreshAllStatus();
+          toast(msg || 'Aside Browser settings saved', 'success');
+        }
+      } catch (err) {
+        toast(`Aside save failed: ${extractMsg(err)}`, 'error');
+      } finally {
+        uiState.savingAside = false;
+        renderBridgePanel(panelEl, latestAiStatus);
+      }
+    };
+
+    panelEl.querySelector('#ol-aside-bridge-sel')?.addEventListener('change', (e) => {
+      saveAsidePatch({ preferredBridgeId: e.target.value }, 'Preferred CLI Bridge computer updated');
+    });
+    panelEl.querySelector('#ol-aside-host-sel')?.addEventListener('change', (e) => {
+      saveAsidePatch({ asideHost: e.target.value }, 'Aside host machine updated');
+    });
+    panelEl.querySelector('#ol-aside-profile-sel')?.addEventListener('change', (e) => {
+      saveAsidePatch({ asideProfile: e.target.value }, 'Aside browser profile updated');
+    });
+    panelEl.querySelector('#ol-aside-model-sel')?.addEventListener('change', (e) => {
+      saveAsidePatch({ aiStudioModel: e.target.value }, 'Google AI Studio model updated');
+    });
+    panelEl.querySelector('#ol-aside-enabled-chk')?.addEventListener('change', (e) => {
+      saveAsidePatch({ enabled: Boolean(e.target.checked) }, e.target.checked ? 'Aside Watch+Listen enabled' : 'Aside Watch+Listen paused');
+    });
+    panelEl.querySelector('#ol-aside-prefer-chk')?.addEventListener('change', (e) => {
+      saveAsidePatch({ preferAsideOverApi: Boolean(e.target.checked) }, 'Aside priority preference updated');
+    });
+    panelEl.querySelector('#ol-aside-test-btn')?.addEventListener('click', async () => {
+      uiState.testingAside = true;
+      renderBridgePanel(panelEl, latestAiStatus);
+      try {
+        const res = await apiJson('/api/aside/test', {});
+        uiState.asideTestResult = res;
+        toast(extractMsg(res.message, res.ok ? 'Aside Browser verified' : 'Aside Browser check failed'), res.ok ? 'success' : 'error');
+      } catch (err) {
+        const msg = extractMsg(err, 'Aside test failed');
+        uiState.asideTestResult = { ok: false, message: msg };
+        toast(msg, 'error');
+      } finally {
+        uiState.testingAside = false;
+        renderBridgePanel(panelEl, latestAiStatus);
+      }
+    });
+
+    const saveMediaPatch = async (patch, msg) => {
+      uiState.savingMediaSettings = true;
+      try {
+        const res = await apiJson('/api/media/settings', patch);
+        if (res && res.ok && res.settings) {
+          latestMediaSettings = res.settings;
+          toast(msg || 'Media capture settings saved', 'success');
+        }
+      } catch (err) {
+        toast(`Media settings save failed: ${extractMsg(err)}`, 'error');
+      } finally {
+        uiState.savingMediaSettings = false;
+        renderBridgePanel(panelEl, latestAiStatus);
+      }
+    };
+
+    panelEl.querySelector('#ol-media-browser-sel')?.addEventListener('change', (e) => {
+      saveMediaPatch({ cookieBrowser: e.target.value }, 'Full-audio capture browser cookies updated');
+    });
+    panelEl.querySelector('#ol-media-apify-chk')?.addEventListener('change', (e) => {
+      saveMediaPatch({ allowApifyFallback: Boolean(e.target.checked) }, 'Apify fresh-URL fallback updated');
+    });
 
     panelEl.querySelector('#ol-refresh-bridge-status')?.addEventListener('click', async () => {
       const refreshed = await refreshAllStatus();

@@ -608,6 +608,146 @@ app.post('/api/video-providers', async (req, res) => {
   catch { res.status(503).json({ ok: false, message: 'Video credential storage is unavailable.' }); }
 });
 
+// ───────────────────────── Aside Browser & Media Capture Settings Routes ─────────────────────────
+
+const ASIDE_SETTINGS_FILE = path.join(__dirname, '.cache', 'aside-settings.json');
+const MEDIA_SETTINGS_FILE = path.join(__dirname, '.cache', 'media-settings.json');
+const DEFAULT_ASIDE_SETTINGS = {
+  enabled: true,
+  preferredBridgeId: '',
+  asideHost: 'local',
+  asideProfile: '',
+  aiStudioModel: 'gemini-2.5-pro',
+  preferAsideOverApi: true,
+  fallbackToLocalAside: true,
+  timeoutSec: 240,
+};
+const DEFAULT_MEDIA_SETTINGS = {
+  cookieBrowser: 'auto',
+  allowApifyFallback: true,
+  allowPreviewFallback: false,
+};
+
+async function readLocalSettingsJson(filePath, defaults) {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? { ...defaults, ...parsed } : { ...defaults };
+  } catch {
+    return { ...defaults };
+  }
+}
+
+async function writeLocalSettingsJson(filePath, data) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  return data;
+}
+
+app.get('/api/aside/settings', async (_req, res) => {
+  const settings = await readLocalSettingsJson(ASIDE_SETTINGS_FILE, DEFAULT_ASIDE_SETTINGS);
+  res.set('Cache-Control', 'no-store');
+  res.json({ ok: true, settings });
+});
+
+app.post('/api/aside/settings', async (req, res) => {
+  const cur = await readLocalSettingsJson(ASIDE_SETTINGS_FILE, DEFAULT_ASIDE_SETTINGS);
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const next = {
+    ...cur,
+    ...(body.enabled !== undefined ? { enabled: Boolean(body.enabled) } : {}),
+    ...(body.preferredBridgeId !== undefined ? { preferredBridgeId: String(body.preferredBridgeId || '').trim().slice(0, 80) } : {}),
+    ...(body.asideHost !== undefined ? { asideHost: String(body.asideHost || 'local').trim().slice(0, 120) || 'local' } : {}),
+    ...(body.asideProfile !== undefined ? { asideProfile: String(body.asideProfile || '').trim().slice(0, 120) } : {}),
+    ...(body.aiStudioModel !== undefined ? { aiStudioModel: String(body.aiStudioModel || 'gemini-2.5-pro').trim().slice(0, 80) || 'gemini-2.5-pro' } : {}),
+    ...(body.preferAsideOverApi !== undefined ? { preferAsideOverApi: Boolean(body.preferAsideOverApi) } : {}),
+    ...(body.fallbackToLocalAside !== undefined ? { fallbackToLocalAside: Boolean(body.fallbackToLocalAside) } : {}),
+  };
+  await writeLocalSettingsJson(ASIDE_SETTINGS_FILE, next);
+  res.json({ ok: true, settings: next });
+});
+
+app.get('/api/aside/status', async (req, res) => {
+  try {
+    const [settings, ctx] = await Promise.all([
+      readLocalSettingsJson(ASIDE_SETTINGS_FILE, DEFAULT_ASIDE_SETTINGS),
+      resolveAiRequestContext(req),
+    ]);
+    const bridges = await listConnectedBridges(ctx).catch(() => []);
+    const asideBridges = bridges
+      .filter((b) => Boolean(b.capabilities?.aside))
+      .map((b) => ({
+        bridgeId: b.bridgeId,
+        deviceName: b.deviceName,
+        asideProfiles: b.capabilities?.asideProfiles || [],
+        asideHosts: b.capabilities?.asideHosts || [],
+        platform: b.capabilities?.platform || '',
+      }));
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      ready: Boolean(settings.enabled) && asideBridges.length > 0,
+      settings,
+      local: { available: false, path: '', hosts: [], profiles: [], connectedProfileCount: 0 },
+      bridgeDevices: asideBridges,
+      preferredBridgeOnline: settings.preferredBridgeId
+        ? asideBridges.some((d) => d.bridgeId === settings.preferredBridgeId)
+        : asideBridges.length > 0,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Aside status error') });
+  }
+});
+
+app.post('/api/aside/test', async (req, res) => {
+  try {
+    const [settings, ctx] = await Promise.all([
+      readLocalSettingsJson(ASIDE_SETTINGS_FILE, DEFAULT_ASIDE_SETTINGS),
+      resolveAiRequestContext(req),
+    ]);
+    const bridges = await listConnectedBridges(ctx).catch(() => []);
+    const asideBridges = bridges.filter((b) => Boolean(b.capabilities?.aside));
+    if (!asideBridges.length) {
+      return res.status(503).json({
+        ok: false,
+        mode: 'unavailable',
+        message: 'No paired Local CLI Bridge computer with Aside CLI is currently online. Run outlier-bridge.mjs on your machine with Aside installed.',
+      });
+    }
+    const chosen = asideBridges.find((b) => b.bridgeId === settings.preferredBridgeId) || asideBridges[0];
+    return res.json({
+      ok: true,
+      mode: 'cli_bridge',
+      bridgeId: chosen.bridgeId,
+      deviceName: chosen.deviceName,
+      profiles: chosen.capabilities?.asideProfiles || [],
+      message: `Aside Browser ready via CLI Bridge on ${chosen.deviceName} ($0 API key).`,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Aside test failed') });
+  }
+});
+
+app.get('/api/media/settings', async (_req, res) => {
+  const settings = await readLocalSettingsJson(MEDIA_SETTINGS_FILE, DEFAULT_MEDIA_SETTINGS);
+  res.set('Cache-Control', 'no-store');
+  res.json({ ok: true, settings });
+});
+
+app.post('/api/media/settings', async (req, res) => {
+  const cur = await readLocalSettingsJson(MEDIA_SETTINGS_FILE, DEFAULT_MEDIA_SETTINGS);
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const allowedBrowsers = new Set(['auto', 'chrome', 'brave', 'arc', 'safari', 'firefox', 'edge', 'chromium', 'none']);
+  const browser = String(body.cookieBrowser || cur.cookieBrowser || 'auto').trim().toLowerCase();
+  const next = {
+    cookieBrowser: allowedBrowsers.has(browser) ? browser : cur.cookieBrowser,
+    allowApifyFallback: body.allowApifyFallback !== undefined ? Boolean(body.allowApifyFallback) : cur.allowApifyFallback,
+    allowPreviewFallback: body.allowPreviewFallback !== undefined ? Boolean(body.allowPreviewFallback) : cur.allowPreviewFallback,
+  };
+  await writeLocalSettingsJson(MEDIA_SETTINGS_FILE, next);
+  res.json({ ok: true, settings: next });
+});
+
 // ───────────────────────── AI Router & Configuration Routes ─────────────────────────
 
 app.get('/api/ai/status', async (req, res) => {
