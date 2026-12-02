@@ -2113,7 +2113,36 @@
 
   /* ───────────────────────────── 1. DASHBOARD ────────────────────────────── */
 
-  const dashState = { channel: "all", range: "all", auditDim: "Topics", contentFilter: "organic" };
+  function getOwnedMaxFollowers() {
+    const socials = getWorkspaceSocials();
+    let best = 0;
+    for (const s of socials) {
+      const f = Number(s.followerCount || s.followers || 0);
+      if (Number.isFinite(f) && f > best) best = f;
+    }
+    return best;
+  }
+
+  function computeVelocityScore(reel, halfLifeDays = 30, myFollowers = 0) {
+    if (!reel || reel.isCommercial || reel.isUnverifiedSwipe) return 0;
+    const plays = Number(reel.plays || 0);
+    if (!plays) return 0;
+    const er = getEngRate(reel);
+    if (er <= 0 && plays >= 1000) return 0;
+    const ratio = Math.max(0.1, Number(reel.ratio || 1));
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ts = Number(reel.posted_ts || reel.ts || 0);
+    const ageDays = ts > 1e9 ? Math.max(0, (nowSec - ts) / 86400) : (reel.ageDays != null ? Number(reel.ageDays) : 120);
+    const wRec = Math.pow(0.5, ageDays / Math.max(3, Number(halfLifeDays || 30)));
+    const pf = Number(reel.creator_followers || 0);
+    const wSize = (myFollowers > 0 && pf > 0)
+      ? Math.exp(-Math.abs(Math.log10(Math.max(pf, 500) / Math.max(myFollowers, 500))) / 0.85)
+      : 1.0;
+    const erMult = 0.70 + 0.55 * Math.min(2.2, er / 3.0);
+    return Math.log2(1 + ratio) * wRec * wSize * erMult * 100;
+  }
+
+  const dashState = { channel: "all", range: "all", auditDim: "Topics", contentFilter: "organic", halfLife: 30, peerMode: "weighted" };
 
   function renderDashboard(container) {
     const ws = activeWorkspace();
@@ -2174,7 +2203,16 @@
 
     const outliersCount = filtered.filter((r) => Number(r.ratio || 0) >= 2).length;
     const totalViews = filtered.reduce((acc, r) => acc + Number(r.plays || 0), 0);
-    const top8 = [...filtered].sort((a, b) => b.ratio - a.ratio || b.plays - a.plays).slice(0, 8);
+    const myFollowersRef = dashState.peerMode === "weighted" ? getOwnedMaxFollowers() : 0;
+    const halfLifeVal = Number(dashState.halfLife || 30);
+    const top8 = [...filtered].sort((a, b) => {
+      if (dashState.contentFilter === "organic") {
+        const va = computeVelocityScore(a, halfLifeVal, myFollowersRef);
+        const vb = computeVelocityScore(b, halfLifeVal, myFollowersRef);
+        if (vb !== va) return vb - va;
+      }
+      return b.ratio - a.ratio || b.plays - a.plays;
+    }).slice(0, 8);
     const auditBars = computeDimensionMetrics(filtered, dashState.auditDim).slice(0, 5);
     const maxBar = Math.max(1, ...auditBars.map((b) => b.avgRatio));
 
@@ -2183,13 +2221,23 @@
         <header class="vs-page-head">
           <div>
             <h1 class="vs-h1">Welcome back · ${esc(ws.name)}</h1>
-            <p class="vs-sub">Live performance snapshot across ${filtered.length} tracked videos in this workspace.</p>
+            <p class="vs-sub">Live performance snapshot across ${filtered.length} tracked videos · Recency half-life ${halfLifeVal}d${myFollowersRef ? ` · Peer-weighted to ${fmtNum(myFollowersRef)} followers` : ""}.</p>
           </div>
           <div class="vs-head-controls">
             <select id="vs-dash-content" class="vs-select" aria-label="Content type filter">
               <option value="organic" ${dashState.contentFilter === "organic" ? "selected" : ""}>🌱 Organic Only (${commercialCount} ads &amp; ${unverifiedSwipeCount} swipes quarantined)</option>
               <option value="all" ${dashState.contentFilter === "all" ? "selected" : ""}>All Tracked Content (${allRows.length})</option>
               <option value="commercial" ${dashState.contentFilter === "commercial" ? "selected" : ""}>💰 Sponsored &amp; Paid Boosts Only (${commercialCount})</option>
+            </select>
+            <select id="vs-dash-halflife" class="vs-select" aria-label="Recency decay half-life">
+              <option value="7" ${halfLifeVal === 7 ? "selected" : ""}>⚡ Recency: 7d Half-Life</option>
+              <option value="14" ${halfLifeVal === 14 ? "selected" : ""}>🔥 Recency: 14d Half-Life</option>
+              <option value="30" ${halfLifeVal === 30 ? "selected" : ""}>📈 Recency: 30d Half-Life</option>
+              <option value="90" ${halfLifeVal === 90 ? "selected" : ""}>🗓 Recency: 90d Half-Life</option>
+            </select>
+            <select id="vs-dash-peer" class="vs-select" aria-label="Account size peer weighting">
+              <option value="weighted" ${dashState.peerMode === "weighted" ? "selected" : ""}>⚖️ Peer-Size Weighted${myFollowersRef ? ` (~${fmtNum(myFollowersRef)})` : ""}</option>
+              <option value="all" ${dashState.peerMode === "all" ? "selected" : ""}>All Account Sizes</option>
             </select>
             <select id="vs-dash-channel" class="vs-select" aria-label="Filter by channel">
               <option value="all">All channels (${creators.length})</option>
@@ -2268,6 +2316,8 @@
 
     bindVideoCardClicks(container, top8);
     container.querySelector("#vs-dash-content")?.addEventListener("change", (e) => { dashState.contentFilter = e.target.value; renderDashboard(container); });
+    container.querySelector("#vs-dash-halflife")?.addEventListener("change", (e) => { dashState.halfLife = Number(e.target.value || 30); renderDashboard(container); });
+    container.querySelector("#vs-dash-peer")?.addEventListener("change", (e) => { dashState.peerMode = e.target.value; renderDashboard(container); });
     container.querySelector("#vs-dash-channel")?.addEventListener("change", (e) => { dashState.channel = e.target.value; renderDashboard(container); });
     container.querySelector("#vs-dash-range")?.addEventListener("change", (e) => { dashState.range = e.target.value; renderDashboard(container); });
     container.querySelector("#vs-dash-audit-dim")?.addEventListener("change", (e) => { dashState.auditDim = e.target.value; renderDashboard(container); });
@@ -6413,6 +6463,35 @@
                 ${predRange.confidence ? `<span class="vs-pill vs-pill-blue">${esc(String(predRange.confidence))} confidence</span>` : ""}
               </div>
             ` : ""}
+
+            ${(() => {
+              const nb = activeDraft.nicheBenchmarks || null;
+              if (!nb || typeof nb !== "object") return "";
+              const pa = nb.peerAnchors || {};
+              const winners = Array.isArray(nb.topPeerWinners) ? nb.topPeerWinners : [];
+              const hooks = Array.isArray(nb.activePatterns?.topHookTypes) ? nb.activePatterns.topHookTypes : [];
+              return `
+              <div class="vs-subcard vs-stack-xs">
+                <div class="vs-row-between vs-wrap">
+                  <div class="vs-eyebrow">Grounded Niche &amp; Peer-Cohort Benchmarks (${esc(String(nb.halfLifeDays || 30))}d Half-Life)</div>
+                  <div class="vs-chip-row">
+                    <span class="vs-pill vs-pill-green">Peer Median: <strong>${esc(fmtNum(pa.medianViews || 0))}</strong> views (${esc(String(pa.medianEngRatePct || 0))}% ER)</span>
+                    <span class="vs-pill vs-pill-neutral">P25–P75: ${esc(fmtNum(pa.p25Views || 0))}–${esc(fmtNum(pa.p75Views || 0))}</span>
+                    ${nb.quarantinedCommercialCount ? `<span class="vs-pill vs-pill-amber">${esc(String(nb.quarantinedCommercialCount))} ads excluded</span>` : ""}
+                  </div>
+                </div>
+                ${hooks.length ? `<div class="vs-muted-xs">Winning hook archetypes right now: ${hooks.map((h) => `<strong>${esc(h.name)}</strong> (${esc(String(h.sharePct))}%)`).join(" · ")}</div>` : ""}
+                ${winners.length ? `
+                  <div class="vs-stack-xs vs-mt-4">
+                    ${winners.slice(0, 3).map((w) => `
+                      <div class="vs-muted-xs">
+                        <strong>@${esc(w.creator)}</strong> (${esc(w.followerTier || "peer")}, ${esc(String(w.ageDays ?? "—"))}d ago) · <strong>${esc(fmtNum(w.plays || 0))}</strong> views (${esc(String(w.ratio || 1))}×, ${esc(String(w.engRate || 0))}% ER, ${esc(w.conversionIntent || "balanced")}): “${esc(String(w.hook || "").slice(0, 95))}”
+                      </div>
+                    `).join("")}
+                  </div>
+                ` : ""}
+              </div>`;
+            })()}
 
             ${activeVersionObj.videoUrl ? `
               <details class="vs-subcard">

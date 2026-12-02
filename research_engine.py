@@ -30,6 +30,7 @@ from pathlib import Path
 
 import ai_engine
 import content_classifier
+import niche_benchmarks
 import social_sync
 
 ROOT = Path(__file__).resolve().parent
@@ -919,22 +920,36 @@ def find_lookalike_creators(seed_handle_or_topic, platform="all", limit=12, know
         card["styleMatchRationale"] = " · ".join(rationale_parts)
         by_key[key] = card
 
-    # Rank strictly by median views + breakout potential + multi-query relevance (NEVER follower count!)
+    # Estimate seed follower tier for peer-cohort weighting (never rank raw mega-creators above true peers)
+    seed_followers = 0
+    for p in posts:
+        try:
+            f = int(float(p.get("creator_followers") or p.get("followers") or 0))
+            if f > seed_followers:
+                seed_followers = f
+        except (TypeError, ValueError):
+            pass
+
+    # Rank by median views + breakout potential + peer-cohort similarity + multi-query relevance
     def _rank_key(item):
         med = float(item.get("medianViews") or 0)
         mx = float(item.get("maxViews") or 0)
         br = min(8.0, float(item.get("breakoutRatio") or 1.0))
         hits = int(item.get("queryHits") or 1)
         overlap_n = len(item.get("topicOverlap") or [])
-        # Composite score emphasizing real median reach & breakout upside
-        reach_score = math.log10(med + 10.0) * 20.0 + math.log10(mx + 10.0) * 8.0
-        breakout_bonus = (br - 1.0) * 6.5
-        relevance_bonus = hits * 8.0 + overlap_n * 4.0
-        return (1 if med > 0 else 0, reach_score + breakout_bonus + relevance_bonus)
+        cand_followers = float(item.get("followers") or item.get("subscriberCount") or 0)
+        peer_w = niche_benchmarks.peer_cohort_weight(cand_followers, seed_followers) if seed_followers > 0 else 1.0
+        reach_score = math.log10(med + 10.0) * 18.0 + math.log10(mx + 10.0) * 7.0
+        breakout_bonus = (br - 1.0) * 7.0
+        relevance_bonus = hits * 8.0 + overlap_n * 4.5
+        return (1 if med > 0 else 0, (reach_score + breakout_bonus + relevance_bonus) * (0.65 + 0.35 * peer_w))
 
     ranked = sorted(by_key.values(), key=_rank_key, reverse=True)[:lim]
     for idx, item in enumerate(ranked, start=1):
         item["rank"] = idx
+        cand_f = int(float(item.get("followers") or item.get("subscriberCount") or 0))
+        item["followerTier"] = niche_benchmarks.follower_tier(cand_f)
+        item["peerSimilarityWeight"] = niche_benchmarks.peer_cohort_weight(cand_f, seed_followers) if seed_followers > 0 else 1.0
         item["breakoutScore"] = min(
             100,
             int(round(

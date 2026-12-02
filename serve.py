@@ -46,6 +46,7 @@ import zerodrive_bridge
 import composio_bridge
 import media_capture
 import mcp_bridge
+import niche_benchmarks
 import reel_analyzer
 import research_engine
 
@@ -1668,6 +1669,33 @@ class AdminHandler(BaseHTTPRequestHandler):
 
         if path == "/api/aside/settings":
             self._json(200, {"ok": True, "settings": aside_bridge.load_aside_settings()})
+            return
+
+        if path == "/api/niche/benchmarks":
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            mode = (query.get("mode") or query.get("analysisMode") or ["organic"])[0]
+            goal = (query.get("goal") or query.get("conversionGoal") or ["balanced"])[0]
+            topic = (query.get("topic") or [""])[0]
+            try:
+                half_life = float((query.get("halfLifeDays") or ["30"])[0] or 30)
+            except ValueError:
+                half_life = 30.0
+            try:
+                my_f = int(float((query.get("myFollowers") or ["0"])[0] or 0))
+            except ValueError:
+                my_f = 0
+            try:
+                pkt = niche_benchmarks.build_grounding_packet(
+                    workspace_id=ws_id,
+                    topic_hint=topic,
+                    analysis_mode=mode,
+                    conversion_goal=goal,
+                    my_followers=my_f,
+                    half_life_days=half_life,
+                )
+                self._json(200, pkt)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
             return
 
         if path == "/api/analyzer/drafts":
@@ -3370,6 +3398,14 @@ class AdminHandler(BaseHTTPRequestHandler):
             conversion_goal = (data.get("conversionGoal") or data.get("goal") or "balanced").strip()
             provider = (data.get("provider") or "auto").strip()
             two_pass = bool(data.get("twoPass"))
+            try:
+                half_life_days = float(data.get("halfLifeDays") or 30.0)
+            except (TypeError, ValueError):
+                half_life_days = 30.0
+            try:
+                my_followers = int(float(data.get("myFollowers") or 0))
+            except (TypeError, ValueError):
+                my_followers = 0
             if not draft_id:
                 self._json(400, {"ok": False, "message": "Provide a draftId."})
                 return
@@ -3378,6 +3414,17 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._json(404, {"ok": False, "message": f"Draft video not found for '{draft_id}'."})
                 return
             brain = data.get("workspaceBrain") if isinstance(data.get("workspaceBrain"), dict) else _load_workspace_brain(ws_id)
+            try:
+                niche_ctx = niche_benchmarks.build_grounding_packet(
+                    workspace_id=ws_id,
+                    topic_hint=f"{title} {script_hint[:240]}".strip(),
+                    analysis_mode=analysis_mode,
+                    conversion_goal=conversion_goal,
+                    my_followers=my_followers,
+                    half_life_days=half_life_days,
+                )
+            except Exception:
+                niche_ctx = None
             try:
                 res = reel_analyzer.analyze_reel_draft(
                     draft_id=draft_id,
@@ -3388,6 +3435,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                     workspace_id=ws_id,
                     analysis_mode=analysis_mode,
                     conversion_goal=conversion_goal,
+                    niche_context=niche_ctx,
                     provider=provider,
                     two_pass=two_pass,
                 )

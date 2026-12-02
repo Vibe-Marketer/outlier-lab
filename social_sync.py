@@ -579,6 +579,7 @@ def _normalize_ytdlp_entry(entry, platform, display_handle):
         "duration": dur,
         "timestamp": iso_ts,
         "thumbUrl": thumb_url,
+        "isSponsored": bool(entry.get("paid_promotion") or entry.get("is_paid_promotion") or entry.get("sponsored")),
     }
 
 
@@ -616,6 +617,8 @@ def _merge_enriched_entry(item, enriched):
     iso_ts, has_real_ts = _format_entry_timestamp(enriched)
     if has_real_ts:
         item["timestamp"] = iso_ts
+    if enriched.get("paid_promotion") or enriched.get("is_paid_promotion") or enriched.get("sponsored"):
+        item["isSponsored"] = True
     creator_name = enriched.get("channel") or enriched.get("uploader")
     if creator_name:
         item["creator_name"] = creator_name
@@ -635,7 +638,7 @@ def _merge_enriched_entry(item, enriched):
     return item
 
 
-def _enrich_items_parallel(raw_pairs, platform, max_enrich=8, max_workers=4, per_video_timeout=15):
+def _enrich_items_parallel(raw_pairs, platform, max_enrich=18, max_workers=6, per_video_timeout=15):
     """
     Parallel single-video enrichment for TikTok, YouTube, and Facebook.
     Returns (enriched_count, follower_count, detected_creator_name).
@@ -829,8 +832,8 @@ def sync_social_account(platform, handle_or_url, workspace_id="aisimple", role="
         enriched_count, follower_count, detected_name = _enrich_items_parallel(
             raw_pairs,
             plat,
-            max_enrich=8,
-            max_workers=4,
+            max_enrich=max(12, limit),
+            max_workers=6,
             per_video_timeout=15,
         )
         items = [it for _, it in raw_pairs]
@@ -846,7 +849,7 @@ def sync_social_account(platform, handle_or_url, workspace_id="aisimple", role="
             follower_count = _fetch_profile_followers(plat, display_handle, urls[0] if urls else "")
 
         if not items and plat == "facebook":
-            note = "Facebook saved — public Page Reels sync automatically; personal profiles or login-gated Pages require setting OUTLIER_COOKIES_BROWSER=chrome in .env."
+            note = "Facebook saved — public Page Reels sync automatically; personal profiles or login-gated Pages require selecting your signed-in browser in Settings → AI Engine & Bridge → Full-Audio Media Capture."
         elif not items and last_err:
             note = f"Account connected, but live video fetch returned no public videos ({last_err[:140]})."
 

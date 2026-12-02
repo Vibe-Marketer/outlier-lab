@@ -26,6 +26,10 @@ try:
     import content_classifier
 except ImportError:
     content_classifier = None
+try:
+    import niche_benchmarks
+except ImportError:
+    niche_benchmarks = None
 
 
 def _classify_posts_safe(posts):
@@ -35,6 +39,12 @@ def _classify_posts_safe(posts):
         {"contentClass": "organic", "isCommercial": False, "commercialConfidence": 0.0, "commercialReasons": []}
         for _ in (posts or [])
     ]
+
+
+def _enrich_row_safe(row, my_followers=0):
+    if niche_benchmarks is not None:
+        return niche_benchmarks.enrich_row_intelligence(row, my_followers=my_followers)
+    return row
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -6728,8 +6738,16 @@ def main():
                     "items": norm_items,
                 })
 
-    all_rows.sort(key=lambda r: (r["ratio"], r["posted_ts"]), reverse=True)
-    outliers = [r for r in all_rows if r["ratio"] >= 2]
+    my_followers_ref = max([int(s.get("followerCount") or 0) for s in synced_own_socials] or [0])
+    enriched_rows = []
+    for r in all_rows:
+        if r.get("posted_ts") and not r.get("ts"):
+            r["ts"] = r["posted_ts"]
+        enriched_rows.append(_enrich_row_safe(r, my_followers=my_followers_ref))
+    all_rows = enriched_rows
+
+    all_rows.sort(key=lambda r: (r.get("organicVelocityScore", 0), r["ratio"], r["posted_ts"]), reverse=True)
+    outliers = [r for r in all_rows if r["ratio"] >= 2 and not r.get("isCommercial") and r.get("contentClass") != "unverified_swipe"]
     transcribed_count = sum(1 for r in all_rows if (r["transcript"] or "").strip())
 
     today = datetime.now().strftime("%A %B %-d, %Y")
