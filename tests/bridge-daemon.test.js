@@ -102,3 +102,108 @@ test('2. Pairing returns 24/7 --install commands and paired devices reconnect cl
     assert.equal(revoked, null);
   `);
 });
+
+test('3. Live CLI & Cloud /models discovery caches 10m, refreshes on refresh=1, hydrates buildAiStatus, and omits -m on default', () => {
+  const script = generateBridgeScript();
+  assert.ok(script.includes('discoverCodexModels'), 'bridge-script must discover Codex models');
+  assert.ok(script.includes('discoverClaudeModels'), 'bridge-script must discover Claude aliases');
+  assert.ok(script.includes('discoverGeminiCliModels'), 'bridge-script must discover Gemini CLI bundle models');
+  assert.ok(script.includes("model !== 'default' && model !== 'auto'"), 'must omit -m/--model for default/auto');
+
+  runIsolated(`
+    import assert from 'node:assert/strict';
+    import { createPairingCode, registerBridge, discoverLiveModels, buildAiStatus } from './ai-router.js';
+
+    const origFetch = globalThis.fetch;
+    let orCalls = 0;
+    let falCalls = 0;
+    globalThis.fetch = async (url, init) => {
+      const s = String(url);
+      if (s.startsWith('https://openrouter.ai/api/v1/models')) {
+        orCalls += 1;
+        return Response.json({
+          data: [
+            { id: 'anthropic/claude-fable-preview', created: 2000, architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
+            { id: 'google/gemini-3.1-pro', created: 1900, architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
+            { id: 'black-forest-labs/flux-2', created: 1800, architecture: { input_modalities: ['text'], output_modalities: ['image'] } },
+          ],
+        });
+      }
+      if (s.startsWith('https://api.fal.ai/v1/models')) {
+        falCalls += 1;
+        return Response.json({
+          models: [
+            { endpoint_id: 'fal-ai/flux-2/pro', metadata: { category: 'text-to-image', updated_at: '2026-12-01T00:00:00Z' } },
+            { endpoint_id: 'fal-ai/veo3.1/text-to-video', metadata: { category: 'text-to-video', updated_at: '2026-12-01T00:00:00Z' } },
+            { endpoint_id: 'fal-ai/kling-3/image-to-video', metadata: { category: 'image-to-video', updated_at: '2026-12-01T00:00:00Z' } },
+            { endpoint_id: 'fal-ai/kling-3/video-to-video', metadata: { category: 'video-to-video', updated_at: '2026-12-01T00:00:00Z' } },
+          ],
+        });
+      }
+      if (s.includes('127.0.0.1:11434')) {
+        return Response.json({ models: [{ name: 'gemma4:26b' }] });
+      }
+      return origFetch(url, init);
+    };
+
+    try {
+      const pair = await createPairingCode('Dev Mac', 'https://outlier.aisimple.co', { ownerUid: 'local_owner', workspaceId: 'aisimple' });
+      const reg = await registerBridge({
+        pairCode: pair.code,
+        deviceName: 'Dev Mac',
+        capabilities: {
+          codex: true,
+          claude: true,
+          gemini_cli: true,
+          ollama: true,
+          ollamaModels: ['gemma4:26b'],
+          cliModels: {
+            codex: { version: '0.172.0', defaultModel: 'default', models: ['default', 'gpt-6.2-sol', 'gpt-6.2-astra'], visionModels: ['default', 'gpt-6.2-sol'], source: 'live_cli' },
+            claude: { version: '2.1.331', defaultModel: 'default', models: ['default', 'fable', 'opus', 'sonnet', 'haiku'], visionModels: ['default', 'fable', 'opus'], source: 'live_cli' },
+            gemini_cli: { version: '0.42.0', defaultModel: 'default', models: ['default', 'auto-gemini-3', 'gemini-3.1-pro'], visionModels: ['default', 'gemini-3.1-pro'], source: 'live_cli' },
+          },
+        },
+      });
+      assert.equal(reg.ok, true);
+
+      const ctx = { caller: { userId: 'local_owner', provider: 'local' }, workspaceId: 'aisimple', isWorkspaceMember: true, isWorkspaceOwner: true };
+      const first = await discoverLiveModels(null, ctx);
+      assert.equal(first.ok, true);
+      assert.equal(first.cached, false);
+      assert.equal(first.providers['bridge:codex'].source, 'live_cli');
+      assert.equal(first.providers['bridge:codex'].version, '0.172.0');
+      assert.ok(first.providers['bridge:codex'].models.includes('gpt-6.2-sol'));
+      assert.ok(first.providers['bridge:claude'].models.includes('fable'));
+      assert.ok(first.providers['bridge:gemini'].models.includes('gemini-3.1-pro'));
+      assert.equal(first.providers.openrouter.source, 'live_api');
+      assert.ok(first.providers.openrouter.modelsByModality.text.includes('anthropic/claude-fable-preview'));
+      assert.ok(first.providers.openrouter.modelsByModality.image.includes('black-forest-labs/flux-2'));
+      assert.equal(first.providers.fal.source, 'live_api');
+      assert.ok(first.providers.fal.modelsByModality.text_to_video.includes('fal-ai/veo3.1/text-to-video'));
+      assert.equal(orCalls, 1);
+      assert.equal(falCalls, 1);
+
+      // Second call hits 10-minute cache
+      const second = await discoverLiveModels(null, ctx);
+      assert.equal(second.cached, true);
+      assert.equal(orCalls, 1);
+
+      // refresh=true bypasses cache
+      const refreshed = await discoverLiveModels(null, { ...ctx, refresh: true });
+      assert.equal(refreshed.cached, false);
+      assert.equal(orCalls, 2);
+
+      // buildAiStatus hydrates provider models from bridge + warm cache
+      const st = await buildAiStatus(null, ctx);
+      const codexP = st.providers.find((p) => p.id === 'bridge:codex');
+      assert.equal(codexP.modelSource, 'live_cli');
+      assert.equal(codexP.cliVersion, '0.172.0');
+      assert.ok(codexP.models.includes('gpt-6.2-sol'));
+      const falP = st.providers.find((p) => p.id === 'fal');
+      assert.equal(falP.modelSource, 'live_api');
+      assert.ok(falP.modelsByModality.text_to_video.includes('fal-ai/veo3.1/text-to-video'));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  `);
+});

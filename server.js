@@ -13,6 +13,7 @@ import {
   completeBridgeJob,
   createPairingCode,
   disconnectBridge,
+  discoverLiveModels,
   dispatchToBridge,
   extractBridgeTokenFromHeaders,
   extractJsonFromText,
@@ -980,6 +981,18 @@ app.get('/api/ai/status', async (req, res) => {
     res.json(status);
   } catch (err) {
     sendAiError(res, err, 'Failed loading AI status');
+  }
+});
+
+app.get('/api/ai/models', async (req, res) => {
+  try {
+    const refresh = ['1', 'true', 'yes'].includes(String(req.query.refresh || '').trim().toLowerCase());
+    const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
+    const models = await discoverLiveModels(config.aiRouting, { ...ctx, refresh });
+    res.set('Cache-Control', 'no-store');
+    res.json(models);
+  } catch (err) {
+    sendAiError(res, err, 'Failed discovering live AI models');
   }
 });
 

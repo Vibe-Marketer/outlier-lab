@@ -489,23 +489,214 @@ async function detectZeroDrive() {
   return Boolean(bin);
 }
 
+async function execShortOutput(bin, cliArgs, timeoutMs = 3000) {
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, cliArgs, {
+      timeout: timeoutMs,
+      maxBuffer: 512 * 1024,
+      windowsHide: true,
+      env: { ...process.env, PATH: ENHANCED_PATH },
+    });
+    return String(stdout || stderr || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function dedupeCleanModels(list, limit = 40) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of list || []) {
+    const s = String(raw || '').trim();
+    if (!s || s.length > 120 || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function parseVersionToken(text) {
+  const m = String(text || '').match(/(\\d+\\.\\d+(?:\\.\\d+)?(?:-[a-zA-Z0-9._-]+)?)/);
+  return m ? m[1] : '';
+}
+
+async function discoverCodexModels(codexBin) {
+  if (!codexBin) return null;
+  const versionRaw = await execShortOutput(codexBin, ['--version'], 3000);
+  const version = parseVersionToken(versionRaw);
+  let configuredModel = '';
+  try {
+    const toml = await fs.readFile(path.join(HOME_DIR, '.codex', 'config.toml'), 'utf8');
+    const m = toml.match(/^\\s*model\\s*=\\s*["']([^"']+)["']/m);
+    if (m && m[1]) configuredModel = m[1].trim();
+  } catch {}
+
+  const discovered = [];
+  const discoveredVision = [];
+  try {
+    const cacheDoc = await readJsonSafe(path.join(HOME_DIR, '.codex', 'models_cache.json'));
+    const rawModels = Array.isArray(cacheDoc?.models) ? cacheDoc.models : [];
+    const listed = rawModels.filter((m) => m && typeof m.slug === 'string' && (!m.visibility || m.visibility === 'list'));
+    const pool = listed.length ? listed : rawModels.filter((m) => m && typeof m.slug === 'string');
+    pool.sort((a, b) => (Number(a.priority ?? 999) || 999) - (Number(b.priority ?? 999) || 999));
+    for (const item of pool) {
+      const slug = item.slug.trim();
+      if (!slug) continue;
+      discovered.push(slug);
+      const mods = Array.isArray(item.input_modalities) ? item.input_modalities : null;
+      if (!mods || mods.includes('image')) discoveredVision.push(slug);
+    }
+  } catch {}
+
+  const models = dedupeCleanModels(['default', ...(configuredModel ? [configuredModel] : []), ...discovered], 40);
+  const visionModels = dedupeCleanModels(
+    ['default', ...(configuredModel ? [configuredModel] : []), ...(discoveredVision.length ? discoveredVision : discovered)],
+    40
+  );
+  return {
+    version,
+    defaultModel: 'default',
+    configuredModel,
+    models,
+    visionModels,
+    source: discovered.length ? 'live_cli' : 'fallback',
+  };
+}
+
+async function discoverClaudeModels(claudeBin) {
+  if (!claudeBin) return null;
+  const [versionRaw, helpRaw, settingsDoc] = await Promise.all([
+    execShortOutput(claudeBin, ['--version'], 3000),
+    execShortOutput(claudeBin, ['--help'], 3000),
+    readJsonSafe(path.join(HOME_DIR, '.claude', 'settings.json')),
+  ]);
+  const version = parseVersionToken(versionRaw);
+  const configuredModel = typeof settingsDoc?.model === 'string' ? settingsDoc.model.trim() : '';
+
+  const parsedAliases = [];
+  const modelLine = helpRaw.split(/\\r?\\n/).find((l) => /--model\\b/.test(l)) || '';
+  for (const m of modelLine.matchAll(/'([a-z0-9._-]+)'/gi)) {
+    if (m[1]) parsedAliases.push(m[1].trim());
+  }
+  const models = dedupeCleanModels(
+    ['default', ...(configuredModel ? [configuredModel] : []), ...parsedAliases, 'fable', 'opus', 'sonnet', 'haiku'],
+    20
+  );
+  return {
+    version,
+    defaultModel: 'default',
+    configuredModel,
+    models,
+    visionModels: models,
+    source: 'live_cli',
+  };
+}
+
+async function discoverGeminiCliModels(geminiBin) {
+  if (!geminiBin) return null;
+  const [versionRaw, settingsDoc] = await Promise.all([
+    execShortOutput(geminiBin, ['--version'], 3000),
+    readJsonSafe(path.join(HOME_DIR, '.gemini', 'settings.json')),
+  ]);
+  const version = parseVersionToken(versionRaw);
+  let configuredModel = '';
+  if (typeof settingsDoc?.model === 'string') configuredModel = settingsDoc.model.trim();
+  else if (typeof settingsDoc?.model?.name === 'string') configuredModel = settingsDoc.model.name.trim();
+
+  const foundText = new Set();
+  const foundImage = new Set();
+  const excludeRe = /(super-duper|-base$|computer-use|live-preview|embedding|robotics|tts|audio|exp-|thinking-exp)/i;
+  const slugRe = /\\b(?:auto-gemini-\\d+(?:\\.\\d+)?|gemini-\\d+(?:\\.\\d+)?-[a-z0-9._-]+)\\b/g;
+
+  const scanFile = async (filePath) => {
+    try {
+      const st = await fs.stat(filePath);
+      if (!st.isFile() || st.size > 24 * 1024 * 1024) return;
+      const text = await fs.readFile(filePath, 'utf8');
+      for (const m of text.matchAll(slugRe)) {
+        const slug = m[0].replace(/[.,;:]+$/, '');
+        if (slug.length > 48 || excludeRe.test(slug)) continue;
+        if (/-image/i.test(slug)) foundImage.add(slug);
+        else foundText.add(slug);
+      }
+    } catch {}
+  };
+
+  try {
+    const realBin = await fs.realpath(geminiBin);
+    await scanFile(realBin);
+    const dir = path.dirname(realBin);
+    for (const candidateDir of [dir, path.join(dir, 'bundle'), path.join(dir, '..', 'bundle')]) {
+      try {
+        const ents = await fs.readdir(candidateDir);
+        for (const name of ents) {
+          if (name.endsWith('.js') || name.endsWith('.mjs')) {
+            await scanFile(path.join(candidateDir, name));
+          }
+        }
+      } catch {}
+    }
+  } catch {}
+
+  const scoreGemini = (slug) => {
+    const vm = slug.match(/gemini-(\\d+(?:\\.\\d+)?)/);
+    const ver = vm ? parseFloat(vm[1]) : 0;
+    const isAuto = slug.startsWith('auto-') ? 100 : 0;
+    const isPro = slug.includes('-pro') ? 3 : slug.includes('-flash-lite') ? 1 : slug.includes('-flash') ? 2 : 0;
+    const isStable = slug.includes('preview') ? 0 : 0.5;
+    return ver * 1000 + isAuto + isPro * 10 + isStable;
+  };
+
+  const sortedText = [...foundText].sort((a, b) => scoreGemini(b) - scoreGemini(a));
+  const sortedImage = [...foundImage].sort((a, b) => scoreGemini(b) - scoreGemini(a));
+  const models = dedupeCleanModels(['default', ...(configuredModel ? [configuredModel] : []), ...sortedText], 40);
+  return {
+    version,
+    defaultModel: 'default',
+    configuredModel,
+    models,
+    visionModels: models,
+    imageModels: dedupeCleanModels(sortedImage, 20),
+    source: sortedText.length ? 'live_cli' : 'fallback',
+  };
+}
+
 async function scanCapabilities(ollamaUrl) {
-  const [codex, claude, geminiCli, ollama, aside, zerodrive, ffmpeg] = await Promise.all([
-    commandExists('codex'),
-    commandExists('claude'),
-    commandExists('gemini'),
+  const [codexBin, claudeBin, geminiBin, ollama, aside, zerodrive, ffmpeg] = await Promise.all([
+    findCommand('codex'),
+    findCommand('claude'),
+    findCommand('gemini'),
     detectOllama(ollamaUrl),
     detectAside(),
     detectZeroDrive(),
     commandExists('ffmpeg'),
   ]);
+  const [codexModels, claudeModels, geminiModels] = await Promise.all([
+    discoverCodexModels(codexBin),
+    discoverClaudeModels(claudeBin),
+    discoverGeminiCliModels(geminiBin),
+  ]);
+  const cliModels = {};
+  if (codexModels) cliModels.codex = codexModels;
+  if (claudeModels) cliModels.claude = claudeModels;
+  if (geminiModels) cliModels.gemini_cli = geminiModels;
+  if (ollama.available) {
+    cliModels.ollama = {
+      defaultModel: ollama.models[0] || '',
+      models: dedupeCleanModels(ollama.models, 40),
+      visionModels: dedupeCleanModels(ollama.visionModels, 20),
+      source: 'ollama_local',
+    };
+  }
   return {
-    codex,
-    claude,
-    gemini_cli: geminiCli,
+    codex: Boolean(codexBin),
+    claude: Boolean(claudeBin),
+    gemini_cli: Boolean(geminiBin),
     ollama: ollama.available,
     ollamaModels: ollama.models.slice(0, 20),
     ollamaVisionModels: ollama.visionModels.slice(0, 10),
+    cliModels,
     aside: aside.available,
     asideProfiles: aside.profiles,
     asideHosts: aside.hosts,
@@ -921,12 +1112,14 @@ async function executeJob(job, capabilities, ollamaUrl, conn = {}) {
   const prompt = String(job.prompt || '');
   const system = String(job.system || '');
   const model = String(job.model || '').trim();
+  const explicitModel =
+    model && model !== 'default' && model !== 'auto' && /^[a-zA-Z0-9._:/-]+$/.test(model) ? model : '';
   const combinedPrompt = system ? \`SYSTEM INSTRUCTIONS:\\n\${system}\\n\\nUSER REQUEST:\\n\${prompt}\` : prompt;
 
   if (provider === 'bridge:codex') {
     if (!capabilities.codex) throw new Error('codex CLI not found in PATH on this machine.');
     const cliArgs = ['exec', '--skip-git-repo-check'];
-    if (model && /^[a-zA-Z0-9._:/-]+$/.test(model)) cliArgs.push('-m', model);
+    if (explicitModel) cliArgs.push('-m', explicitModel);
     const imgs = Array.isArray(job?.payload?.imagePaths) ? job.payload.imagePaths.slice(0, 8) : [];
     for (const imgPath of imgs) {
       if (typeof imgPath === 'string' && imgPath.trim()) cliArgs.push('-i', imgPath.trim());
@@ -939,7 +1132,7 @@ async function executeJob(job, capabilities, ollamaUrl, conn = {}) {
   if (provider === 'bridge:claude') {
     if (!capabilities.claude) throw new Error('claude CLI not found in PATH on this machine.');
     const cliArgs = ['-p', '--output-format', 'text'];
-    if (model && /^[a-zA-Z0-9._:/-]+$/.test(model)) cliArgs.push('--model', model);
+    if (explicitModel) cliArgs.push('--model', explicitModel);
     const text = await runCliWithStdin('claude', cliArgs, combinedPrompt);
     return { text, engine: 'bridge:claude', latencyMs: Date.now() - started };
   }
@@ -947,7 +1140,7 @@ async function executeJob(job, capabilities, ollamaUrl, conn = {}) {
   if (provider === 'bridge:gemini' || provider === 'bridge:gemini_cli') {
     if (!capabilities.gemini_cli) throw new Error('gemini CLI not found in PATH on this machine.');
     const cliArgs = ['-p', combinedPrompt];
-    if (model && /^[a-zA-Z0-9._:/-]+$/.test(model)) cliArgs.unshift('-m', model);
+    if (explicitModel) cliArgs.unshift('-m', explicitModel);
     const text = await runCliWithStdin('gemini', cliArgs, '');
     return { text, engine: 'bridge:gemini', latencyMs: Date.now() - started };
   }
@@ -956,10 +1149,10 @@ async function executeJob(job, capabilities, ollamaUrl, conn = {}) {
     if (!capabilities.ollama) throw new Error(\`Ollama not reachable at \${ollamaUrl}\`);
     const imagesB64 = Array.isArray(job?.payload?.imagesBase64) ? job.payload.imagesBase64.slice(0, 6) : [];
     const chosenModel =
-      model ||
+      explicitModel ||
       (imagesB64.length && capabilities.ollamaVisionModels && capabilities.ollamaVisionModels[0]) ||
       (capabilities.ollamaModels && capabilities.ollamaModels[0]) ||
-      'llama3.2';
+      'gemma4:26b';
     if (imagesB64.length) {
       const messages = [];
       if (system) messages.push({ role: 'system', content: system });

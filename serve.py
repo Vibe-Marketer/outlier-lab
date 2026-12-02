@@ -108,11 +108,11 @@ _AI_PROVIDER_CATALOG = [
         "capabilityKey": "codex",
         "description": "Uses your local ChatGPT / Codex CLI subscription via the Local Subscription Bridge ($0 API).",
         "defaultModel": "default",
-        "models": ["default", "gpt-5-codex", "o4-mini", "gpt-4.1"],
+        "models": ["default", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol"],
         "modalities": ["text", "vision"],
         "modelsByModality": {
-            "text": ["default", "gpt-5-codex", "o4-mini", "gpt-4.1"],
-            "vision": ["default", "gpt-5-codex", "gpt-4.1"],
+            "text": ["default", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol"],
+            "vision": ["default", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"],
         },
         "allowCustomModel": True,
     },
@@ -123,12 +123,12 @@ _AI_PROVIDER_CATALOG = [
         "tier": "bridge",
         "capabilityKey": "claude",
         "description": "Uses your local Claude Pro / Max subscription via the Local Subscription Bridge ($0 API).",
-        "defaultModel": "sonnet",
-        "models": ["sonnet", "opus", "haiku"],
+        "defaultModel": "default",
+        "models": ["default", "fable", "opus", "sonnet", "haiku"],
         "modalities": ["text", "vision"],
         "modelsByModality": {
-            "text": ["sonnet", "opus", "haiku"],
-            "vision": ["sonnet", "opus"],
+            "text": ["default", "fable", "opus", "sonnet", "haiku"],
+            "vision": ["default", "fable", "opus", "sonnet"],
         },
         "allowCustomModel": True,
     },
@@ -140,11 +140,11 @@ _AI_PROVIDER_CATALOG = [
         "capabilityKey": "gemini_cli",
         "description": "Uses your local Gemini CLI subscription via the Local Subscription Bridge ($0 API).",
         "defaultModel": "default",
-        "models": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+        "models": ["default", "auto-gemini-3", "gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3-pro", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
         "modalities": ["text", "vision"],
         "modelsByModality": {
-            "text": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
-            "vision": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+            "text": ["default", "auto-gemini-3", "gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3-pro", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
+            "vision": ["default", "auto-gemini-3", "gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3-pro", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
         },
         "allowCustomModel": True,
     },
@@ -155,12 +155,12 @@ _AI_PROVIDER_CATALOG = [
         "tier": "bridge",
         "capabilityKey": "ollama",
         "description": "Routes locally to Ollama on your machine ($0 API, 100% private — supports local vision models like gemma4, qwen3.6, llava).",
-        "defaultModel": "llama3.2",
-        "models": ["gemma4:26b", "llama3.2", "qwen2.5:14b", "deepseek-r1:14b", "mistral"],
+        "defaultModel": "gemma4:26b",
+        "models": ["gemma4:26b", "huihui_ai/Qwen3.6-abliterated:27b", "llama3.2", "qwen2.5:14b"],
         "modalities": ["text", "vision"],
         "modelsByModality": {
-            "text": ["llama3.2", "gemma4:26b", "qwen2.5:14b", "deepseek-r1:14b", "mistral"],
-            "vision": ["gemma4:26b", "qwen2.5vl", "llama3.2-vision", "llava"],
+            "text": ["gemma4:26b", "huihui_ai/Qwen3.6-abliterated:27b", "llama3.2", "qwen2.5:14b"],
+            "vision": ["gemma4:26b", "huihui_ai/Qwen3.6-abliterated:27b", "qwen2.5vl", "llama3.2-vision", "llava"],
         },
         "allowCustomModel": True,
     },
@@ -996,6 +996,392 @@ def _build_storage_status():
     }
 
 
+_LIVE_MODELS_CACHE = {}
+_LIVE_MODELS_TTL_SEC = 600.0
+
+
+def _dedupe_models(items, limit=40):
+    out = []
+    seen = set()
+    for raw in (items or []):
+        s = str(raw or "").strip()[:120]
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _sanitize_cli_models(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key in ("codex", "claude", "gemini_cli", "ollama"):
+        ent = raw.get(key)
+        if not isinstance(ent, dict):
+            continue
+        models = _dedupe_models(ent.get("models"), 40)
+        vision = _dedupe_models(ent.get("visionModels"), 40) or models
+        image = _dedupe_models(ent.get("imageModels"), 20)
+        if not models and not ent.get("version"):
+            continue
+        item = {
+            "version": str(ent.get("version") or "").strip()[:32],
+            "defaultModel": str(ent.get("defaultModel") or (models[0] if key == "ollama" and models else "default")).strip()[:120],
+            "configuredModel": str(ent.get("configuredModel") or "").strip()[:120],
+            "models": models,
+            "visionModels": vision,
+            "source": str(ent.get("source") or ("ollama_local" if key == "ollama" else "live_cli")).strip()[:24],
+        }
+        if image:
+            item["imageModels"] = image
+        out[key] = item
+    return out
+
+
+def _run_short_cli(cmd, timeout=2.5):
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (proc.stdout or proc.stderr or "").strip()
+    except Exception:
+        return ""
+
+
+def _parse_ver_token(text):
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9._-]+)?)", str(text or ""))
+    return m.group(1) if m else ""
+
+
+def _http_get_json(url, headers=None, timeout=5.0):
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json", **(headers or {})}, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+    except Exception:
+        return None
+
+
+def _scan_local_cli_models():
+    home = Path.home()
+    out = {}
+    # 1. Codex
+    try:
+        cfg_model = ""
+        cfg_p = home / ".codex" / "config.toml"
+        if cfg_p.is_file():
+            m = re.search(r'^\s*model\s*=\s*["\']([^"\']+)["\']', cfg_p.read_text(encoding="utf-8", errors="replace"), re.M)
+            if m:
+                cfg_model = m.group(1).strip()
+        cache_p = home / ".codex" / "models_cache.json"
+        disc, vis = [], []
+        if cache_p.is_file():
+            doc = json.loads(cache_p.read_text(encoding="utf-8", errors="replace"))
+            raw_m = doc.get("models") if isinstance(doc, dict) and isinstance(doc.get("models"), list) else []
+            listed = [x for x in raw_m if isinstance(x, dict) and x.get("slug") and (not x.get("visibility") or x.get("visibility") == "list")]
+            pool = listed or [x for x in raw_m if isinstance(x, dict) and x.get("slug")]
+            pool.sort(key=lambda x: int(x.get("priority", 999)) if str(x.get("priority", "")).isdigit() else 999)
+            for item in pool:
+                slug = str(item["slug"]).strip()
+                if not slug:
+                    continue
+                disc.append(slug)
+                mods = item.get("input_modalities")
+                if not isinstance(mods, list) or "image" in mods:
+                    vis.append(slug)
+        codex_bin = shutil.which("codex")
+        ver = _parse_ver_token(_run_short_cli([codex_bin, "--version"])) if codex_bin else ""
+        if disc or ver:
+            models = _dedupe_models(["default"] + ([cfg_model] if cfg_model else []) + disc, 40)
+            out["codex"] = {
+                "version": ver,
+                "defaultModel": "default",
+                "configuredModel": cfg_model,
+                "models": models,
+                "visionModels": _dedupe_models(["default"] + ([cfg_model] if cfg_model else []) + (vis or disc), 40),
+                "source": "live_cli" if disc else "fallback",
+            }
+    except Exception:
+        pass
+
+    # 2. Claude Code
+    try:
+        claude_bin = shutil.which("claude")
+        cfg_model = ""
+        sp = home / ".claude" / "settings.json"
+        if sp.is_file():
+            sdoc = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(sdoc, dict) and isinstance(sdoc.get("model"), str):
+                cfg_model = sdoc["model"].strip()
+        ver = _parse_ver_token(_run_short_cli([claude_bin, "--version"])) if claude_bin else ""
+        help_txt = _run_short_cli([claude_bin, "--help"]) if claude_bin else ""
+        if ver or cfg_model:
+            aliases = []
+            for line in help_txt.splitlines():
+                if "--model" in line:
+                    aliases.extend(re.findall(r"'([a-zA-Z0-9._-]+)'", line))
+            models = _dedupe_models(["default"] + ([cfg_model] if cfg_model else []) + aliases + ["fable", "opus", "sonnet", "haiku"], 20)
+            out["claude"] = {
+                "version": ver,
+                "defaultModel": "default",
+                "configuredModel": cfg_model,
+                "models": models,
+                "visionModels": models,
+                "source": "live_cli",
+            }
+    except Exception:
+        pass
+
+    # 3. Gemini CLI
+    try:
+        gem_bin = shutil.which("gemini")
+        if gem_bin:
+            ver = _parse_ver_token(_run_short_cli([gem_bin, "--version"]))
+            cfg_model = ""
+            gp = home / ".gemini" / "settings.json"
+            if gp.is_file():
+                gdoc = json.loads(gp.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(gdoc, dict):
+                    mv = gdoc.get("model")
+                    if isinstance(mv, str):
+                        cfg_model = mv.strip()
+                    elif isinstance(mv, dict) and isinstance(mv.get("name"), str):
+                        cfg_model = mv["name"].strip()
+            found_text, found_img = set(), set()
+            excl = re.compile(r"(super-duper|-base$|computer-use|live-preview|embedding|robotics|tts|audio|exp-|thinking-exp)", re.I)
+            slug_re = re.compile(r"\b(?:auto-gemini-\d+(?:\.\d+)?|gemini-\d+(?:\.\d+)?-[a-z0-9._-]+)\b")
+            real_p = Path(gem_bin).resolve()
+            scan_paths = [real_p]
+            for d in (real_p.parent, real_p.parent / "bundle", real_p.parent.parent / "bundle"):
+                if d.is_dir():
+                    scan_paths.extend(p for p in d.iterdir() if p.is_file() and p.suffix in {".js", ".mjs"})
+            for fp in scan_paths:
+                try:
+                    if not fp.is_file() or fp.stat().st_size > 24 * 1024 * 1024:
+                        continue
+                    txt = fp.read_text(encoding="utf-8", errors="ignore")
+                    for slug in slug_re.findall(txt):
+                        slug = slug.rstrip(".,;:")
+                        if len(slug) > 48 or excl.search(slug):
+                            continue
+                        if "-image" in slug.lower():
+                            found_img.add(slug)
+                        else:
+                            found_text.add(slug)
+                except Exception:
+                    pass
+            def _score_g(s):
+                vm = re.search(r"gemini-(\d+(?:\.\d+)?)", s)
+                v = float(vm.group(1)) if vm else 0.0
+                return v * 1000 + (100 if s.startswith("auto-") else 0) + (30 if "-pro" in s else 10 if "-flash-lite" in s else 20 if "-flash" in s else 0) + (0 if "preview" in s else 5)
+            sorted_t = sorted(found_text, key=_score_g, reverse=True)
+            models = _dedupe_models(["default"] + ([cfg_model] if cfg_model else []) + sorted_t, 40)
+            out["gemini_cli"] = {
+                "version": ver,
+                "defaultModel": "default",
+                "configuredModel": cfg_model,
+                "models": models,
+                "visionModels": models,
+                "imageModels": _dedupe_models(sorted(found_img, key=_score_g, reverse=True), 20),
+                "source": "live_cli" if sorted_t else "fallback",
+            }
+    except Exception:
+        pass
+
+    # 4. Local Ollama
+    try:
+        ollama_host = (_env_get("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
+        data = _http_get_json(f"{ollama_host}/api/tags", timeout=1.5)
+        raw_m = data.get("models") if isinstance(data, dict) and isinstance(data.get("models"), list) else []
+        models = _dedupe_models([m.get("name") for m in raw_m if isinstance(m, dict)], 40)
+        if models:
+            vis_re = re.compile(r"(gemma4|gemma3|qwen3|qwen.*vl|llava|vision|pixtral|minicpm-v|moondream|llama3\.2-vision)", re.I)
+            vis = [m for m in models if vis_re.search(m)] or models
+            out["ollama"] = {"defaultModel": models[0], "models": models, "visionModels": vis, "source": "ollama_local"}
+    except Exception:
+        pass
+    return out
+
+
+def _discover_live_models_local(ws_id="aisimple", refresh=False):
+    now = time.time()
+    cached = _LIVE_MODELS_CACHE.get(ws_id)
+    if not refresh and cached and cached["expires"] > now:
+        return {**cached["payload"], "cached": True}
+
+    bridges = _bridge_list_devices()
+    local_cli = _scan_local_cli_models()
+
+    def _fallback_entry(pid):
+        base = _AI_PROVIDER_BY_ID.get(pid) or {}
+        return {
+            "source": "fallback",
+            "count": len(base.get("models") or []),
+            "defaultModel": base.get("defaultModel", ""),
+            "models": list(base.get("models") or []),
+            "modelsByModality": dict(base.get("modelsByModality") or {}),
+        }
+
+    def _cli_entry(pid):
+        base = _AI_PROVIDER_BY_ID.get(pid) or {}
+        cap_key = base.get("capabilityKey")
+        from_br = []
+        for b in bridges:
+            cm = ((b.get("capabilities") or {}).get("cliModels") or {}).get(cap_key)
+            if isinstance(cm, dict) and cm.get("models"):
+                from_br.append(cm)
+        chosen = from_br[0] if from_br else local_cli.get(cap_key)
+        if isinstance(chosen, dict) and chosen.get("models"):
+            models = _dedupe_models(chosen["models"], 40)
+            vis = _dedupe_models(chosen.get("visionModels") or models, 40)
+            mbm = {"text": models, "vision": vis}
+            if chosen.get("imageModels"):
+                mbm["image"] = _dedupe_models(chosen["imageModels"], 20)
+            res = {
+                "source": chosen.get("source") or ("ollama_local" if cap_key == "ollama" else "live_cli"),
+                "count": len(models),
+                "defaultModel": chosen.get("defaultModel") or models[0],
+                "models": models,
+                "modelsByModality": mbm,
+            }
+            if chosen.get("version"):
+                res["version"] = chosen["version"]
+            return res
+        return _fallback_entry(pid)
+
+    providers = {
+        "bridge:aside_gemini": _fallback_entry("bridge:aside_gemini"),
+        "bridge:codex": _cli_entry("bridge:codex"),
+        "bridge:claude": _cli_entry("bridge:claude"),
+        "bridge:gemini": _cli_entry("bridge:gemini"),
+        "bridge:ollama": _cli_entry("bridge:ollama"),
+        "anthropic": _fallback_entry("anthropic"),
+        "openai": _fallback_entry("openai"),
+        "gemini": _fallback_entry("gemini"),
+        "openrouter": _fallback_entry("openrouter"),
+        "fal": _fallback_entry("fal"),
+    }
+
+    # Public OpenRouter /models
+    or_data = _http_get_json("https://openrouter.ai/api/v1/models", timeout=5.0)
+    if isinstance(or_data, dict) and isinstance(or_data.get("data"), list) and or_data["data"]:
+        rows = sorted(or_data["data"], key=lambda x: int(x.get("created") or 0) if isinstance(x, dict) else 0, reverse=True)
+        txt, vis, img = [], [], []
+        for m in rows:
+            if not isinstance(m, dict) or not m.get("id"):
+                continue
+            mid = str(m["id"]).strip()
+            arch = m.get("architecture") if isinstance(m.get("architecture"), dict) else {}
+            in_m = arch.get("input_modalities") if isinstance(arch.get("input_modalities"), list) else []
+            out_m = arch.get("output_modalities") if isinstance(arch.get("output_modalities"), list) else []
+            if "image" in out_m and len(img) < 18:
+                img.append(mid)
+            if "image" in in_m and len(vis) < 25:
+                vis.append(mid)
+            if (not in_m or "text" in in_m) and len(txt) < 35:
+                txt.append(mid)
+        base_or = _AI_PROVIDER_BY_ID["openrouter"]
+        m_txt = _dedupe_models(txt + base_or["modelsByModality"]["text"], 40)
+        m_vis = _dedupe_models(vis + base_or["modelsByModality"]["vision"], 30)
+        mbm = {"text": m_txt, "vision": m_vis}
+        if img:
+            mbm["image"] = _dedupe_models(img, 20)
+        providers["openrouter"] = {"source": "live_api", "count": len(m_txt), "defaultModel": m_txt[0], "models": m_txt, "modelsByModality": mbm}
+
+    # Public Fal.ai /v1/models
+    fal_key = _resolve_cloud_api_key_local("fal", ws_id=ws_id)
+    fal_hdr = {"Authorization": f"Key {fal_key}"} if fal_key else {}
+    fal_data = _http_get_json("https://api.fal.ai/v1/models?status=active&limit=100", headers=fal_hdr, timeout=5.0)
+    fal_rows = (fal_data.get("models") or fal_data.get("data")) if isinstance(fal_data, dict) else None
+    if isinstance(fal_rows, list) and fal_rows:
+        buckets = {"image": [], "text_to_video": [], "image_to_video": [], "video_to_video": []}
+        for item in fal_rows:
+            if not isinstance(item, dict):
+                continue
+            eid = str(item.get("endpoint_id") or item.get("id") or "").strip()
+            cat = str((item.get("metadata") or {}).get("category") or "").lower()
+            if not eid:
+                continue
+            if cat in {"text-to-image", "image-to-image"}:
+                buckets["image"].append(eid)
+            elif cat == "text-to-video":
+                buckets["text_to_video"].append(eid)
+            elif cat == "image-to-video":
+                buckets["image_to_video"].append(eid)
+            elif cat == "video-to-video":
+                buckets["video_to_video"].append(eid)
+        base_fal = _AI_PROVIDER_BY_ID["fal"]
+        mbm = {k: _dedupe_models(buckets[k][:20] + base_fal["modelsByModality"].get(k, []), 24) for k in buckets}
+        all_f = _dedupe_models(mbm["image"] + mbm["text_to_video"] + mbm["image_to_video"] + mbm["video_to_video"], 60)
+        providers["fal"] = {"source": "live_api", "count": len(all_f), "defaultModel": mbm["image"][0], "models": all_f, "modelsByModality": mbm}
+
+    # Configured OpenAI / Anthropic / Gemini
+    oai_key = _resolve_cloud_api_key_local("openai", ws_id=ws_id)
+    if oai_key:
+        oai_d = _http_get_json("https://api.openai.com/v1/models", headers={"Authorization": f"Bearer {oai_key}"}, timeout=5.0)
+        if isinstance(oai_d, dict) and isinstance(oai_d.get("data"), list) and oai_d["data"]:
+            rows = sorted(oai_d["data"], key=lambda x: int(x.get("created") or 0) if isinstance(x, dict) else 0, reverse=True)
+            txt, img, t2v = [], [], []
+            skip = re.compile(r"(audio|realtime|tts|whisper|embedding|moderation|transcribe|search)", re.I)
+            for m in rows:
+                mid = str(m.get("id") or "").strip() if isinstance(m, dict) else ""
+                if not mid:
+                    continue
+                if re.match(r"^(gpt-image|dall-e)", mid, re.I):
+                    img.append(mid)
+                elif re.match(r"^sora", mid, re.I):
+                    t2v.append(mid)
+                elif re.match(r"^(gpt-|o1|o3|o4|chatgpt-)", mid, re.I) and not skip.search(mid):
+                    txt.append(mid)
+            base_o = _AI_PROVIDER_BY_ID["openai"]
+            m_txt = _dedupe_models(txt[:25] + base_o["modelsByModality"]["text"], 30)
+            m_img = _dedupe_models(img[:10] + base_o["modelsByModality"]["image"], 12)
+            mbm = {"text": m_txt, "vision": m_txt, "image": m_img}
+            if t2v:
+                mbm["text_to_video"] = _dedupe_models(t2v, 10)
+            all_o = _dedupe_models(m_txt + m_img + t2v, 40)
+            providers["openai"] = {"source": "live_api", "count": len(all_o), "defaultModel": m_txt[0], "models": all_o, "modelsByModality": mbm}
+
+    ant_key = _resolve_cloud_api_key_local("anthropic", ws_id=ws_id)
+    if ant_key:
+        ant_d = _http_get_json("https://api.anthropic.com/v1/models?limit=100", headers={"x-api-key": ant_key, "anthropic-version": "2023-06-01"}, timeout=5.0)
+        if isinstance(ant_d, dict) and isinstance(ant_d.get("data"), list) and ant_d["data"]:
+            ids = _dedupe_models([m.get("id") for m in ant_d["data"] if isinstance(m, dict)] + _AI_PROVIDER_BY_ID["anthropic"]["models"], 30)
+            providers["anthropic"] = {"source": "live_api", "count": len(ids), "defaultModel": ids[0], "models": ids, "modelsByModality": {"text": ids, "vision": ids}}
+
+    gem_key = _resolve_cloud_api_key_local("gemini", ws_id=ws_id)
+    if gem_key:
+        gem_d = _http_get_json(f"https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key={urllib.parse.quote(gem_key, safe='')}", timeout=5.0)
+        if isinstance(gem_d, dict) and isinstance(gem_d.get("models"), list) and gem_d["models"]:
+            txt, img, vid = [], [], []
+            for m in gem_d["models"]:
+                mid = str(m.get("name") or "").replace("models/", "", 1).strip() if isinstance(m, dict) else ""
+                if not mid or re.search(r"(embedding|aqa|bison|gecko)", mid, re.I):
+                    continue
+                if re.match(r"^(imagen-|.*-image)", mid, re.I):
+                    img.append(mid)
+                elif re.match(r"^veo-", mid, re.I):
+                    vid.append(mid)
+                elif re.match(r"^gemini-", mid, re.I):
+                    txt.append(mid)
+            base_g = _AI_PROVIDER_BY_ID["gemini"]
+            m_txt = _dedupe_models(txt[:25] + base_g["modelsByModality"]["text"], 30)
+            m_img = _dedupe_models(img[:12] + base_g["modelsByModality"]["image"], 15)
+            m_vid = _dedupe_models(vid[:10] + base_g["modelsByModality"]["text_to_video"], 12)
+            all_g = _dedupe_models(m_txt + m_img + m_vid, 40)
+            providers["gemini"] = {"source": "live_api", "count": len(all_g), "defaultModel": m_txt[0], "models": all_g, "modelsByModality": {"text": m_txt, "vision": m_txt, "image": m_img, "text_to_video": m_vid, "image_to_video": m_vid}}
+
+    payload = {
+        "ok": True,
+        "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "cached": False,
+        "providers": providers,
+    }
+    _LIVE_MODELS_CACHE[ws_id] = {"expires": now + _LIVE_MODELS_TTL_SEC, "payload": payload}
+    return payload
+
+
 def _build_enriched_ai_status(ws_id="aisimple"):
     local_det = ai_engine.detect_providers()
     doc = _load_ai_config_doc("user", ws_id=ws_id)
@@ -1015,10 +1401,25 @@ def _build_enriched_ai_status(ws_id="aisimple"):
         aside_local_ready = False
     _, local_ollama_vis = reel_analyzer._detect_ollama_vision_models(timeout=1)
 
+    warm_models = ((_LIVE_MODELS_CACHE.get(ws_id) or {}).get("payload") or {}).get("providers") or {}
     providers_list = []
     for meta in _AI_PROVIDER_CATALOG:
         pid = meta["id"]
         pref = routing["providers"].get(pid, {"enabled": True, "model": meta["defaultModel"]})
+        live_m = warm_models.get(pid) if isinstance(warm_models.get(pid), dict) else None
+        hydrated = dict(meta)
+        if live_m:
+            if live_m.get("models"):
+                hydrated["models"] = live_m["models"]
+            if live_m.get("modelsByModality"):
+                hydrated["modelsByModality"] = {**(meta.get("modelsByModality") or {}), **live_m["modelsByModality"]}
+            if live_m.get("defaultModel"):
+                hydrated["defaultModel"] = live_m["defaultModel"]
+            hydrated["modelSource"] = live_m.get("source") or "fallback"
+            if live_m.get("version"):
+                hydrated["cliVersion"] = live_m["version"]
+        else:
+            hydrated["modelSource"] = "fallback"
         if meta["tier"] == "bridge":
             local_ok = (
                 (pid == "bridge:claude" and bool(local_det.get("claude")))
@@ -1028,7 +1429,7 @@ def _build_enriched_ai_status(ws_id="aisimple"):
             )
             ready = _has_bridge_cap(meta["capabilityKey"]) or local_ok
             providers_list.append({
-                **meta,
+                **hydrated,
                 "configured": ready,
                 "keySource": "bridge" if _has_bridge_cap(meta["capabilityKey"]) else ("local_cli" if local_ok else "none"),
                 "maskedKey": "",
@@ -1040,7 +1441,7 @@ def _build_enriched_ai_status(ws_id="aisimple"):
         else:
             kinfo = keys.get(pid, {"configured": False, "masked": "", "source": "none"})
             providers_list.append({
-                **meta,
+                **hydrated,
                 "configured": kinfo["configured"],
                 "keySource": kinfo["source"],
                 "maskedKey": kinfo["masked"],
@@ -1150,8 +1551,9 @@ def _bridge_register(pair_code, device_name="", capabilities=None):
             "claude": bool(caps.get("claude")),
             "gemini_cli": bool(caps.get("gemini_cli") or caps.get("gemini")),
             "ollama": bool(caps.get("ollama")),
-            "ollamaModels": [str(m)[:80] for m in (caps.get("ollamaModels") or [])[:20]] if isinstance(caps.get("ollamaModels"), list) else [],
-            "ollamaVisionModels": [str(m)[:80] for m in (caps.get("ollamaVisionModels") or [])[:10]] if isinstance(caps.get("ollamaVisionModels"), list) else [],
+            "ollamaModels": [str(m)[:120] for m in (caps.get("ollamaModels") or [])[:40]] if isinstance(caps.get("ollamaModels"), list) else [],
+            "ollamaVisionModels": [str(m)[:120] for m in (caps.get("ollamaVisionModels") or [])[:20]] if isinstance(caps.get("ollamaVisionModels"), list) else [],
+            "cliModels": _sanitize_cli_models(caps.get("cliModels")),
             "aside": bool(caps.get("aside")),
             "asideProfiles": [p for p in (caps.get("asideProfiles") or [])[:12] if isinstance(p, dict)] if isinstance(caps.get("asideProfiles"), list) else [],
             "asideHosts": [h for h in (caps.get("asideHosts") or [])[:12] if isinstance(h, dict)] if isinstance(caps.get("asideHosts"), list) else [],
@@ -1191,7 +1593,8 @@ def _bridge_poll(device, capabilities=None):
                     "claude": bool(capabilities.get("claude")),
                     "gemini_cli": bool(capabilities.get("gemini_cli") or capabilities.get("gemini")),
                     "ollama": bool(capabilities.get("ollama")),
-                    "ollamaModels": [str(m)[:80] for m in (capabilities.get("ollamaModels") or [])[:20]] if isinstance(capabilities.get("ollamaModels"), list) else (dev.get("capabilities") or {}).get("ollamaModels", []),
+                    "ollamaModels": [str(m)[:120] for m in (capabilities.get("ollamaModels") or [])[:40]] if isinstance(capabilities.get("ollamaModels"), list) else (dev.get("capabilities") or {}).get("ollamaModels", []),
+                    "cliModels": _sanitize_cli_models(capabilities.get("cliModels")) if isinstance(capabilities.get("cliModels"), dict) else (dev.get("capabilities") or {}).get("cliModels", {}),
                     "ollamaVisionModels": [str(m)[:80] for m in (capabilities.get("ollamaVisionModels") or [])[:10]] if isinstance(capabilities.get("ollamaVisionModels"), list) else (dev.get("capabilities") or {}).get("ollamaVisionModels", []),
                     "aside": bool(capabilities.get("aside")),
                     "asideProfiles": [p for p in (capabilities.get("asideProfiles") or [])[:12] if isinstance(p, dict)] if isinstance(capabilities.get("asideProfiles"), list) else (dev.get("capabilities") or {}).get("asideProfiles", []),
@@ -1555,6 +1958,12 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/api/ai/status":
             ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
             self._json(200, _build_enriched_ai_status(ws_id=ws_id))
+            return
+
+        if path == "/api/ai/models":
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            refresh = str((query.get("refresh") or [""])[0]).strip().lower() in {"1", "true", "yes"}
+            self._json(200, _discover_live_models_local(ws_id=ws_id, refresh=refresh))
             return
 
         if path == "/api/ai/config":

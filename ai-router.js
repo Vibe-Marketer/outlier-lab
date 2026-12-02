@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { GoogleGenAI } from '@google/genai';
+
+const execFileAsync = promisify(execFile);
 import {
   IS_VERCEL,
   buildKeyAad,
@@ -105,11 +112,11 @@ export const PROVIDER_CATALOG = [
     capabilityKey: 'codex',
     description: 'Uses your local ChatGPT / Codex CLI subscription via the Local Subscription Bridge ($0 API).',
     defaultModel: 'default',
-    models: ['default', 'gpt-5-codex', 'o4-mini', 'gpt-4.1'],
+    models: ['default', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol'],
     modalities: ['text', 'vision'],
     modelsByModality: {
-      text: ['default', 'gpt-5-codex', 'o4-mini', 'gpt-4.1'],
-      vision: ['default', 'gpt-5-codex', 'gpt-4.1'],
+      text: ['default', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-5.6-sol'],
+      vision: ['default', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra'],
     },
     allowCustomModel: true,
   },
@@ -120,12 +127,12 @@ export const PROVIDER_CATALOG = [
     tier: 'bridge',
     capabilityKey: 'claude',
     description: 'Uses your local Claude Pro / Max subscription via the Local Subscription Bridge ($0 API).',
-    defaultModel: 'sonnet',
-    models: ['sonnet', 'opus', 'haiku'],
+    defaultModel: 'default',
+    models: ['default', 'fable', 'opus', 'sonnet', 'haiku'],
     modalities: ['text', 'vision'],
     modelsByModality: {
-      text: ['sonnet', 'opus', 'haiku'],
-      vision: ['sonnet', 'opus'],
+      text: ['default', 'fable', 'opus', 'sonnet', 'haiku'],
+      vision: ['default', 'fable', 'opus', 'sonnet'],
     },
     allowCustomModel: true,
   },
@@ -137,11 +144,11 @@ export const PROVIDER_CATALOG = [
     capabilityKey: 'gemini_cli',
     description: 'Uses your local Gemini CLI subscription via the Local Subscription Bridge ($0 API).',
     defaultModel: 'default',
-    models: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+    models: ['default', 'auto-gemini-3', 'gemini-3.1-pro', 'gemini-3.1-pro-preview', 'gemini-3-pro', 'gemini-3-flash-preview', 'gemini-2.5-pro', 'gemini-2.5-flash'],
     modalities: ['text', 'vision'],
     modelsByModality: {
-      text: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
-      vision: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+      text: ['default', 'auto-gemini-3', 'gemini-3.1-pro', 'gemini-3.1-pro-preview', 'gemini-3-pro', 'gemini-3-flash-preview', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+      vision: ['default', 'auto-gemini-3', 'gemini-3.1-pro', 'gemini-3.1-pro-preview', 'gemini-3-pro', 'gemini-3-flash-preview', 'gemini-2.5-pro', 'gemini-2.5-flash'],
     },
     allowCustomModel: true,
   },
@@ -152,12 +159,12 @@ export const PROVIDER_CATALOG = [
     tier: 'bridge',
     capabilityKey: 'ollama',
     description: 'Routes locally to Ollama on your machine ($0 API, 100% private — supports local vision models like gemma4, qwen3.6, llava).',
-    defaultModel: 'llama3.2',
-    models: ['gemma4:26b', 'llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+    defaultModel: 'gemma4:26b',
+    models: ['gemma4:26b', 'huihui_ai/Qwen3.6-abliterated:27b', 'llama3.2', 'qwen2.5:14b'],
     modalities: ['text', 'vision'],
     modelsByModality: {
-      text: ['llama3.2', 'gemma4:26b', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
-      vision: ['gemma4:26b', 'qwen2.5vl', 'llama3.2-vision', 'llava'],
+      text: ['gemma4:26b', 'huihui_ai/Qwen3.6-abliterated:27b', 'llama3.2', 'qwen2.5:14b'],
+      vision: ['gemma4:26b', 'huihui_ai/Qwen3.6-abliterated:27b', 'qwen2.5vl', 'llama3.2-vision', 'llava'],
     },
     allowCustomModel: true,
   },
@@ -640,6 +647,43 @@ function timingSafeHexMatch(token, expectedHex) {
   return crypto.timingSafeEqual(candidate, expected);
 }
 
+function sanitizeModelArray(arr, limit = 40) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of arr) {
+    const s = String(raw || '').trim().slice(0, 120);
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function sanitizeCliModels(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = {};
+  for (const key of ['codex', 'claude', 'gemini_cli', 'ollama']) {
+    const entry = raw[key];
+    if (!entry || typeof entry !== 'object') continue;
+    const models = sanitizeModelArray(entry.models, 40);
+    const visionModels = sanitizeModelArray(entry.visionModels, 40);
+    const imageModels = sanitizeModelArray(entry.imageModels, 20);
+    if (!models.length && !entry.version) continue;
+    out[key] = {
+      version: String(entry.version || '').trim().slice(0, 32),
+      defaultModel: String(entry.defaultModel || (key === 'ollama' ? models[0] || '' : 'default')).trim().slice(0, 120),
+      configuredModel: String(entry.configuredModel || '').trim().slice(0, 120),
+      models,
+      visionModels: visionModels.length ? visionModels : models,
+      ...(imageModels.length ? { imageModels } : {}),
+      source: String(entry.source || (key === 'ollama' ? 'ollama_local' : 'live_cli')).trim().slice(0, 24),
+    };
+  }
+  return out;
+}
+
 function sanitizeCapabilities(raw) {
   const c = raw && typeof raw === 'object' ? raw : {};
   return {
@@ -648,11 +692,12 @@ function sanitizeCapabilities(raw) {
     gemini_cli: Boolean(c.gemini_cli || c.gemini),
     ollama: Boolean(c.ollama),
     ollamaModels: Array.isArray(c.ollamaModels)
-      ? c.ollamaModels.map((m) => String(m).slice(0, 80)).slice(0, 20)
+      ? c.ollamaModels.map((m) => String(m).slice(0, 120)).slice(0, 40)
       : [],
     ollamaVisionModels: Array.isArray(c.ollamaVisionModels)
-      ? c.ollamaVisionModels.map((m) => String(m).slice(0, 80)).slice(0, 10)
+      ? c.ollamaVisionModels.map((m) => String(m).slice(0, 120)).slice(0, 20)
       : [],
+    cliModels: sanitizeCliModels(c.cliModels),
     aside: Boolean(c.aside),
     asideProfiles: Array.isArray(c.asideProfiles)
       ? c.asideProfiles.slice(0, 12).map((p) => ({
@@ -1172,6 +1217,511 @@ async function testFalConnectivity({ apiKey, model }) {
   };
 }
 
+// ───────────────────────── Dynamic Live CLI & Cloud /models Discovery (10-min TTL Cache) ─────────────────────────
+
+const MODEL_CACHE_TTL_MS = 10 * 60_000;
+const _liveModelsCache = new Map();
+
+function mergeModelLists(primary = [], fallback = [], limit = 40) {
+  return sanitizeModelArray([...(primary || []), ...(fallback || [])], limit);
+}
+
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 6000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: ac.signal });
+    if (!res.ok) return null;
+    return await res.json().catch(() => null);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function execShortLocal(bin, args = [], timeoutMs = 3000) {
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, args, {
+      timeout: timeoutMs,
+      maxBuffer: 512 * 1024,
+      windowsHide: true,
+    });
+    return String(stdout || stderr || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function parseSemver(text) {
+  const m = String(text || '').match(/(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9._-]+)?)/);
+  return m ? m[1] : '';
+}
+
+async function scanLocalCliModelsNonVercel() {
+  if (IS_VERCEL) return {};
+  const home = os.homedir();
+  const out = {};
+
+  // 1. Codex (~/.codex/models_cache.json + config.toml)
+  try {
+    const [cacheRaw, tomlRaw, verRaw] = await Promise.all([
+      fs.readFile(path.join(home, '.codex', 'models_cache.json'), 'utf8').catch(() => ''),
+      fs.readFile(path.join(home, '.codex', 'config.toml'), 'utf8').catch(() => ''),
+      execShortLocal('codex', ['--version'], 2500),
+    ]);
+    let cfgModel = '';
+    const tm = tomlRaw.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
+    if (tm && tm[1]) cfgModel = tm[1].trim();
+    const discovered = [];
+    const vision = [];
+    if (cacheRaw) {
+      const parsed = JSON.parse(cacheRaw);
+      const rawModels = Array.isArray(parsed?.models) ? parsed.models : [];
+      const listed = rawModels.filter((m) => m && typeof m.slug === 'string' && (!m.visibility || m.visibility === 'list'));
+      const pool = listed.length ? listed : rawModels.filter((m) => m && typeof m.slug === 'string');
+      pool.sort((a, b) => (Number(a.priority ?? 999) || 999) - (Number(b.priority ?? 999) || 999));
+      for (const item of pool) {
+        const slug = item.slug.trim();
+        if (!slug) continue;
+        discovered.push(slug);
+        if (!Array.isArray(item.input_modalities) || item.input_modalities.includes('image')) vision.push(slug);
+      }
+    }
+    if (discovered.length || verRaw) {
+      const models = sanitizeModelArray(['default', ...(cfgModel ? [cfgModel] : []), ...discovered], 40);
+      out.codex = {
+        version: parseSemver(verRaw),
+        defaultModel: 'default',
+        configuredModel: cfgModel,
+        models,
+        visionModels: sanitizeModelArray(['default', ...(cfgModel ? [cfgModel] : []), ...(vision.length ? vision : discovered)], 40),
+        source: discovered.length ? 'live_cli' : 'fallback',
+      };
+    }
+  } catch {}
+
+  // 2. Claude Code (~/.claude/settings.json + claude --help)
+  try {
+    const [settingsRaw, helpRaw, verRaw] = await Promise.all([
+      fs.readFile(path.join(home, '.claude', 'settings.json'), 'utf8').catch(() => ''),
+      execShortLocal('claude', ['--help'], 2500),
+      execShortLocal('claude', ['--version'], 2500),
+    ]);
+    let cfgModel = '';
+    if (settingsRaw) {
+      try {
+        const s = JSON.parse(settingsRaw);
+        if (typeof s?.model === 'string') cfgModel = s.model.trim();
+      } catch {}
+    }
+    if (verRaw || cfgModel) {
+      const aliases = [];
+      const line = helpRaw.split(/\r?\n/).find((l) => /--model\b/.test(l)) || '';
+      for (const m of line.matchAll(/'([a-z0-9._-]+)'/gi)) {
+        if (m[1]) aliases.push(m[1].trim());
+      }
+      const models = sanitizeModelArray(['default', ...(cfgModel ? [cfgModel] : []), ...aliases, 'fable', 'opus', 'sonnet', 'haiku'], 20);
+      out.claude = {
+        version: parseSemver(verRaw),
+        defaultModel: 'default',
+        configuredModel: cfgModel,
+        models,
+        visionModels: models,
+        source: 'live_cli',
+      };
+    }
+  } catch {}
+
+  // 3. Gemini CLI (which gemini -> realpath -> bundle scan)
+  try {
+    const [whichRaw, settingsRaw, verRaw] = await Promise.all([
+      execShortLocal(process.platform === 'win32' ? 'where' : 'which', ['gemini'], 2000),
+      fs.readFile(path.join(home, '.gemini', 'settings.json'), 'utf8').catch(() => ''),
+      execShortLocal('gemini', ['--version'], 2500),
+    ]);
+    const geminiBin = whichRaw.split(/\r?\n/)[0]?.trim() || '';
+    if (geminiBin) {
+      let cfgModel = '';
+      if (settingsRaw) {
+        try {
+          const s = JSON.parse(settingsRaw);
+          if (typeof s?.model === 'string') cfgModel = s.model.trim();
+          else if (typeof s?.model?.name === 'string') cfgModel = s.model.name.trim();
+        } catch {}
+      }
+      const foundText = new Set();
+      const foundImage = new Set();
+      const excludeRe = /(super-duper|-base$|computer-use|live-preview|embedding|robotics|tts|audio|exp-|thinking-exp)/i;
+      const slugRe = /\b(?:auto-gemini-\d+(?:\.\d+)?|gemini-\d+(?:\.\d+)?-[a-z0-9._-]+)\b/g;
+      const scanJs = async (fp) => {
+        try {
+          const st = await fs.stat(fp);
+          if (!st.isFile() || st.size > 24 * 1024 * 1024) return;
+          const txt = await fs.readFile(fp, 'utf8');
+          for (const m of txt.matchAll(slugRe)) {
+            const slug = m[0].replace(/[.,;:]+$/, '');
+            if (slug.length > 48 || excludeRe.test(slug)) continue;
+            if (/-image/i.test(slug)) foundImage.add(slug);
+            else foundText.add(slug);
+          }
+        } catch {}
+      };
+      const real = await fs.realpath(geminiBin).catch(() => geminiBin);
+      await scanJs(real);
+      const dir = path.dirname(real);
+      for (const candDir of [dir, path.join(dir, 'bundle'), path.join(dir, '..', 'bundle')]) {
+        try {
+          const names = await fs.readdir(candDir);
+          for (const n of names) {
+            if (n.endsWith('.js') || n.endsWith('.mjs')) await scanJs(path.join(candDir, n));
+          }
+        } catch {}
+      }
+      const scoreG = (s) => {
+        const vm = s.match(/gemini-(\d+(?:\.\d+)?)/);
+        const ver = vm ? parseFloat(vm[1]) : 0;
+        return ver * 1000 + (s.startsWith('auto-') ? 100 : 0) + (s.includes('-pro') ? 30 : s.includes('-flash-lite') ? 10 : s.includes('-flash') ? 20 : 0) + (s.includes('preview') ? 0 : 5);
+      };
+      const sorted = [...foundText].sort((a, b) => scoreG(b) - scoreG(a));
+      const models = sanitizeModelArray(['default', ...(cfgModel ? [cfgModel] : []), ...sorted], 40);
+      out.gemini_cli = {
+        version: parseSemver(verRaw),
+        defaultModel: 'default',
+        configuredModel: cfgModel,
+        models,
+        visionModels: models,
+        imageModels: sanitizeModelArray([...foundImage], 20),
+        source: sorted.length ? 'live_cli' : 'fallback',
+      };
+    }
+  } catch {}
+
+  // 4. Local Ollama
+  try {
+    const ollamaHost = (process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+    const data = await fetchJsonWithTimeout(`${ollamaHost}/api/tags`, {}, 1500);
+    const models = Array.isArray(data?.models) ? sanitizeModelArray(data.models.map((m) => m?.name), 40) : [];
+    if (models.length) {
+      const visionRe = /(gemma4|gemma3|qwen3|qwen.*vl|llava|vision|pixtral|minicpm-v|moondream|llama3\.2-vision)/i;
+      const visionModels = models.filter((m) => visionRe.test(m));
+      out.ollama = {
+        defaultModel: models[0],
+        models,
+        visionModels: visionModels.length ? visionModels : models,
+        source: 'ollama_local',
+      };
+    }
+  } catch {}
+
+  return out;
+}
+
+async function fetchOpenRouterLiveModels() {
+  const data = await fetchJsonWithTimeout('https://openrouter.ai/api/v1/models', { headers: { Accept: 'application/json' } }, 6000);
+  const rows = Array.isArray(data?.data) ? data.data : [];
+  if (!rows.length) return null;
+  rows.sort((a, b) => (Number(b?.created || 0) || 0) - (Number(a?.created || 0) || 0));
+  const text = [];
+  const vision = [];
+  const image = [];
+  for (const m of rows) {
+    const id = String(m?.id || '').trim();
+    if (!id) continue;
+    const inMods = Array.isArray(m?.architecture?.input_modalities) ? m.architecture.input_modalities : [];
+    const outMods = Array.isArray(m?.architecture?.output_modalities) ? m.architecture.output_modalities : [];
+    if (outMods.includes('image') && image.length < 18) image.push(id);
+    if (inMods.includes('image') && vision.length < 25) vision.push(id);
+    if ((!inMods.length || inMods.includes('text')) && text.length < 35) text.push(id);
+  }
+  const base = PROVIDER_BY_ID.get('openrouter');
+  const mergedText = mergeModelLists(text, base?.modelsByModality?.text, 40);
+  const mergedVision = mergeModelLists(vision, base?.modelsByModality?.vision, 30);
+  const mergedImage = sanitizeModelArray(image, 20);
+  return {
+    source: 'live_api',
+    count: mergedText.length,
+    defaultModel: mergedText[0] || base?.defaultModel || '',
+    models: mergedText,
+    modelsByModality: {
+      text: mergedText,
+      vision: mergedVision,
+      ...(mergedImage.length ? { image: mergedImage } : {}),
+    },
+  };
+}
+
+async function fetchFalLiveModels(apiKey = '') {
+  const headers = { Accept: 'application/json', ...(apiKey ? { Authorization: `Key ${apiKey}` } : {}) };
+  const data = await fetchJsonWithTimeout('https://api.fal.ai/v1/models?status=active&limit=100', { headers }, 6000);
+  const rows = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
+  if (!rows.length) return null;
+  rows.sort((a, b) => Date.parse(b?.metadata?.updated_at || '') - Date.parse(a?.metadata?.updated_at || ''));
+  const buckets = { image: [], text_to_video: [], image_to_video: [], video_to_video: [] };
+  for (const item of rows) {
+    const id = String(item?.endpoint_id || item?.id || '').trim();
+    if (!id) continue;
+    const cat = String(item?.metadata?.category || '').toLowerCase();
+    if (cat === 'text-to-image' || cat === 'image-to-image') buckets.image.push(id);
+    else if (cat === 'text-to-video') buckets.text_to_video.push(id);
+    else if (cat === 'image-to-video') buckets.image_to_video.push(id);
+    else if (cat === 'video-to-video') buckets.video_to_video.push(id);
+  }
+  const base = PROVIDER_BY_ID.get('fal');
+  const modelsByModality = {
+    image: mergeModelLists(buckets.image.slice(0, 20), base?.modelsByModality?.image, 24),
+    text_to_video: mergeModelLists(buckets.text_to_video.slice(0, 20), base?.modelsByModality?.text_to_video, 24),
+    image_to_video: mergeModelLists(buckets.image_to_video.slice(0, 20), base?.modelsByModality?.image_to_video, 24),
+    video_to_video: mergeModelLists(buckets.video_to_video.slice(0, 20), base?.modelsByModality?.video_to_video, 24),
+  };
+  const all = sanitizeModelArray(
+    [...modelsByModality.image, ...modelsByModality.text_to_video, ...modelsByModality.image_to_video, ...modelsByModality.video_to_video],
+    60
+  );
+  return {
+    source: 'live_api',
+    count: all.length,
+    defaultModel: modelsByModality.image[0] || base?.defaultModel || '',
+    models: all,
+    modelsByModality,
+  };
+}
+
+async function fetchOpenAiLiveModels(apiKey) {
+  if (!apiKey) return null;
+  const data = await fetchJsonWithTimeout('https://api.openai.com/v1/models', {
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+  }, 6000);
+  const rows = Array.isArray(data?.data) ? data.data : [];
+  if (!rows.length) return null;
+  rows.sort((a, b) => (Number(b?.created || 0) || 0) - (Number(a?.created || 0) || 0));
+  const text = [];
+  const vision = [];
+  const image = [];
+  const t2v = [];
+  const skipRe = /(audio|realtime|tts|whisper|embedding|moderation|transcribe|search|instruct-0914|babbage|davinci)/i;
+  for (const m of rows) {
+    const id = String(m?.id || '').trim();
+    if (!id) continue;
+    if (/^(gpt-image|dall-e)/i.test(id)) {
+      image.push(id);
+    } else if (/^sora/i.test(id)) {
+      t2v.push(id);
+    } else if (/^(gpt-|o1|o3|o4|chatgpt-)/i.test(id) && !skipRe.test(id)) {
+      text.push(id);
+      if (!/^o1-mini/i.test(id)) vision.push(id);
+    }
+  }
+  const base = PROVIDER_BY_ID.get('openai');
+  const mergedText = mergeModelLists(text.slice(0, 25), base?.modelsByModality?.text, 30);
+  const mergedVision = mergeModelLists(vision.slice(0, 20), base?.modelsByModality?.vision, 25);
+  const mergedImage = mergeModelLists(image.slice(0, 10), base?.modelsByModality?.image, 12);
+  const mergedT2v = sanitizeModelArray(t2v, 10);
+  return {
+    source: 'live_api',
+    count: mergedText.length + mergedImage.length + mergedT2v.length,
+    defaultModel: mergedText[0] || base?.defaultModel || '',
+    models: sanitizeModelArray([...mergedText, ...mergedImage, ...mergedT2v], 40),
+    modelsByModality: {
+      text: mergedText,
+      vision: mergedVision,
+      image: mergedImage,
+      ...(mergedT2v.length ? { text_to_video: mergedT2v } : {}),
+    },
+  };
+}
+
+async function fetchAnthropicLiveModels(apiKey) {
+  if (!apiKey) return null;
+  const data = await fetchJsonWithTimeout('https://api.anthropic.com/v1/models?limit=100', {
+    headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', Accept: 'application/json' },
+  }, 6000);
+  const rows = Array.isArray(data?.data) ? data.data : [];
+  if (!rows.length) return null;
+  rows.sort((a, b) => Date.parse(b?.created_at || '') - Date.parse(a?.created_at || ''));
+  const ids = sanitizeModelArray(rows.map((m) => m?.id), 30);
+  const base = PROVIDER_BY_ID.get('anthropic');
+  const merged = mergeModelLists(ids, base?.models, 30);
+  return {
+    source: 'live_api',
+    count: merged.length,
+    defaultModel: merged[0] || base?.defaultModel || '',
+    models: merged,
+    modelsByModality: { text: merged, vision: merged },
+  };
+}
+
+async function fetchGeminiLiveModels(apiKey) {
+  if (!apiKey) return null;
+  const data = await fetchJsonWithTimeout(
+    `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`,
+    { headers: { Accept: 'application/json' } },
+    6000
+  );
+  const rows = Array.isArray(data?.models) ? data.models : [];
+  if (!rows.length) return null;
+  const text = [];
+  const image = [];
+  const video = [];
+  for (const m of rows) {
+    const id = String(m?.name || '').replace(/^models\//, '').trim();
+    if (!id || /(embedding|aqa|bison|gecko|text-001)/i.test(id)) continue;
+    if (/^(imagen-|.*-image)/i.test(id)) image.push(id);
+    else if (/^veo-/i.test(id)) video.push(id);
+    else if (/^gemini-/i.test(id)) text.push(id);
+  }
+  const verScore = (s) => {
+    const vm = s.match(/(\d+(?:\.\d+)?)/);
+    return (vm ? parseFloat(vm[1]) : 0) * 100 + (s.includes('-pro') ? 20 : s.includes('-flash') ? 10 : 0);
+  };
+  text.sort((a, b) => verScore(b) - verScore(a));
+  image.sort((a, b) => verScore(b) - verScore(a));
+  video.sort((a, b) => verScore(b) - verScore(a));
+  const base = PROVIDER_BY_ID.get('gemini');
+  const mergedText = mergeModelLists(text.slice(0, 25), base?.modelsByModality?.text, 30);
+  const mergedImage = mergeModelLists(image.slice(0, 12), base?.modelsByModality?.image, 15);
+  const mergedVideo = mergeModelLists(video.slice(0, 10), base?.modelsByModality?.text_to_video, 12);
+  return {
+    source: 'live_api',
+    count: mergedText.length + mergedImage.length + mergedVideo.length,
+    defaultModel: mergedText[0] || base?.defaultModel || '',
+    models: sanitizeModelArray([...mergedText, ...mergedImage, ...mergedVideo], 40),
+    modelsByModality: {
+      text: mergedText,
+      vision: mergedText,
+      image: mergedImage,
+      text_to_video: mergedVideo,
+      image_to_video: mergedVideo,
+    },
+  };
+}
+
+function buildCliProviderEntry(providerId, bridgeEntries = [], localFallback = null) {
+  const base = PROVIDER_BY_ID.get(providerId);
+  const capKey = base?.capabilityKey;
+  const fromBridges = [];
+  for (const b of bridgeEntries) {
+    const cm = b?.capabilities?.cliModels?.[capKey];
+    if (cm && Array.isArray(cm.models) && cm.models.length) {
+      fromBridges.push(cm);
+    } else if (capKey === 'ollama' && Array.isArray(b?.capabilities?.ollamaModels) && b.capabilities.ollamaModels.length) {
+      fromBridges.push({
+        defaultModel: b.capabilities.ollamaModels[0],
+        models: b.capabilities.ollamaModels,
+        visionModels: b.capabilities.ollamaVisionModels?.length ? b.capabilities.ollamaVisionModels : b.capabilities.ollamaModels,
+        source: 'ollama_local',
+      });
+    }
+  }
+  const chosen = fromBridges[0] || localFallback;
+  if (chosen && Array.isArray(chosen.models) && chosen.models.length) {
+    const mergedModels = mergeModelLists(
+      fromBridges.length > 1 ? fromBridges.flatMap((x) => x.models) : chosen.models,
+      capKey === 'ollama' ? [] : ['default'],
+      40
+    );
+    const mergedVision = mergeModelLists(
+      fromBridges.length > 1 ? fromBridges.flatMap((x) => x.visionModels || x.models) : chosen.visionModels || chosen.models,
+      capKey === 'ollama' ? [] : ['default'],
+      40
+    );
+    const modelsByModality = { text: mergedModels, vision: mergedVision };
+    if (Array.isArray(chosen.imageModels) && chosen.imageModels.length) {
+      modelsByModality.image = sanitizeModelArray(chosen.imageModels, 20);
+    }
+    return {
+      source: chosen.source || (capKey === 'ollama' ? 'ollama_local' : 'live_cli'),
+      ...(chosen.version ? { version: chosen.version } : {}),
+      ...(chosen.configuredModel ? { configuredModel: chosen.configuredModel } : {}),
+      count: mergedModels.length,
+      defaultModel: chosen.defaultModel || mergedModels[0] || base?.defaultModel || 'default',
+      models: mergedModels,
+      modelsByModality,
+    };
+  }
+  return {
+    source: 'fallback',
+    count: base?.models?.length || 0,
+    defaultModel: base?.defaultModel || 'default',
+    models: [...(base?.models || [])],
+    modelsByModality: { ...(base?.modelsByModality || {}) },
+  };
+}
+
+export async function discoverLiveModels(
+  fallbackRouting = null,
+  { caller = null, workspaceId = 'aisimple', isWorkspaceMember = true, isWorkspaceOwner = false, refresh = false } = {}
+) {
+  const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
+  const userId = safeScopeId(caller?.userId || (!IS_VERCEL ? 'local_owner' : ''), '');
+  const cacheKey = `${wsId}:${userId || 'anon'}`;
+  const cached = _liveModelsCache.get(cacheKey);
+  if (!refresh && cached && cached.expiresAt > Date.now()) {
+    return { ...cached.payload, cached: true };
+  }
+
+  const accessCtx = { caller, workspaceId: wsId, isWorkspaceMember, isWorkspaceOwner };
+  const [cfgState, connectedBridges, localCli] = await Promise.all([
+    getAiConfig(fallbackRouting, { scope: 'user', workspaceId: wsId, caller, isWorkspaceMember, isWorkspaceOwner }),
+    listConnectedBridges(accessCtx),
+    scanLocalCliModelsNonVercel(),
+  ]);
+
+  const getKey = (cid) =>
+    resolveScopedKeyInfo({
+      userDoc: cfgState._userDoc,
+      userId: cfgState._userId,
+      workspaceDoc: cfgState._workspaceDoc,
+      workspaceId: wsId,
+      viewScope: 'user',
+      canonicalId: cid,
+    }).key || '';
+
+  const [orLive, falLive, oaiLive, antLive, gemLive] = await Promise.all([
+    fetchOpenRouterLiveModels(),
+    fetchFalLiveModels(getKey('fal')),
+    fetchOpenAiLiveModels(getKey('openai')),
+    fetchAnthropicLiveModels(getKey('anthropic')),
+    fetchGeminiLiveModels(getKey('gemini')),
+  ]);
+
+  const fallbackEntry = (id) => {
+    const base = PROVIDER_BY_ID.get(id);
+    return {
+      source: 'fallback',
+      count: base?.models?.length || 0,
+      defaultModel: base?.defaultModel || '',
+      models: [...(base?.models || [])],
+      modelsByModality: { ...(base?.modelsByModality || {}) },
+    };
+  };
+
+  const providers = {
+    'bridge:aside_gemini': fallbackEntry('bridge:aside_gemini'),
+    'bridge:codex': buildCliProviderEntry('bridge:codex', connectedBridges, localCli.codex || null),
+    'bridge:claude': buildCliProviderEntry('bridge:claude', connectedBridges, localCli.claude || null),
+    'bridge:gemini': buildCliProviderEntry('bridge:gemini', connectedBridges, localCli.gemini_cli || null),
+    'bridge:ollama': buildCliProviderEntry('bridge:ollama', connectedBridges, localCli.ollama || null),
+    anthropic: antLive || fallbackEntry('anthropic'),
+    openai: oaiLive || fallbackEntry('openai'),
+    gemini: gemLive || fallbackEntry('gemini'),
+    openrouter: orLive || fallbackEntry('openrouter'),
+    fal: falLive || fallbackEntry('fal'),
+  };
+
+  const payload = {
+    ok: true,
+    fetchedAt: new Date().toISOString(),
+    cached: false,
+    providers,
+  };
+  _liveModelsCache.set(cacheKey, { expiresAt: Date.now() + MODEL_CACHE_TTL_MS, payload });
+  if (_liveModelsCache.size > 32) {
+    _liveModelsCache.delete(_liveModelsCache.keys().next().value);
+  }
+  return payload;
+}
+
 // ───────────────────────── Status & Modality-Aware Routing Engine ─────────────────────────
 
 export async function buildAiStatus(
@@ -1179,6 +1729,7 @@ export async function buildAiStatus(
   { caller = null, workspaceId = 'aisimple', isWorkspaceMember = true, isWorkspaceOwner = false } = {}
 ) {
   const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
+  const userId = safeScopeId(caller?.userId || (!IS_VERCEL ? 'local_owner' : ''), '');
   const accessCtx = { caller, workspaceId: wsId, isWorkspaceMember, isWorkspaceOwner };
   const [cfgState, connectedBridges, storage] = await Promise.all([
     getAiConfig(fallbackRouting, { scope: 'user', workspaceId: wsId, caller, isWorkspaceMember, isWorkspaceOwner }),
@@ -1186,16 +1737,36 @@ export async function buildAiStatus(
     getStorageStatus(wsId),
   ]);
   const routing = cfgState.routing;
+  const warmCache = _liveModelsCache.get(`${wsId}:${userId || 'anon'}`)?.payload?.providers || {};
 
   const hasBridgeCap = (capKey) => connectedBridges.some((b) => Boolean(b.capabilities?.[capKey]));
 
   const providersStatus = PROVIDER_CATALOG.map((meta) => {
     const pref = routing.providers[meta.id] || { enabled: true, model: meta.defaultModel };
     const isBridge = meta.tier === 'bridge';
+    let liveMeta = warmCache[meta.id] || null;
+    if (isBridge && meta.id !== 'bridge:aside_gemini') {
+      const fromBridge = buildCliProviderEntry(meta.id, connectedBridges, null);
+      if (fromBridge.source !== 'fallback') liveMeta = fromBridge;
+    }
+    const hydratedMeta = liveMeta
+      ? {
+          ...meta,
+          defaultModel: liveMeta.defaultModel || meta.defaultModel,
+          models: liveMeta.models?.length ? liveMeta.models : meta.models,
+          modelsByModality:
+            liveMeta.modelsByModality && Object.keys(liveMeta.modelsByModality).length
+              ? { ...meta.modelsByModality, ...liveMeta.modelsByModality }
+              : meta.modelsByModality,
+          modelSource: liveMeta.source,
+          ...(liveMeta.version ? { cliVersion: liveMeta.version } : {}),
+        }
+      : { ...meta, modelSource: 'fallback' };
+
     if (isBridge) {
       const ready = hasBridgeCap(meta.capabilityKey);
       return {
-        ...meta,
+        ...hydratedMeta,
         configured: ready,
         keySource: ready ? 'bridge' : 'none',
         maskedKey: '',
@@ -1214,7 +1785,7 @@ export async function buildAiStatus(
       canonicalId: meta.id,
     });
     return {
-      ...meta,
+      ...hydratedMeta,
       configured: keyInfo.configured,
       keySource: keyInfo.source,
       keyScope: keyInfo.scope,

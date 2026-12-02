@@ -91,11 +91,11 @@
       description: 'Uses your local ChatGPT / Codex CLI subscription via Local Bridge ($0 API cost).',
       defaultModel: 'default',
       model: 'default',
-      models: ['default', 'gpt-5-codex', 'o4-mini', 'gpt-4.1'],
+      models: ['default', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-sol'],
       modalities: ['text', 'vision'],
       modelsByModality: {
-        text: ['default', 'gpt-5-codex', 'o4-mini', 'gpt-4.1'],
-        vision: ['default', 'gpt-5-codex', 'gpt-4.1'],
+        text: ['default', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-sol'],
+        vision: ['default', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol'],
       },
       allowCustomModel: true,
       enabled: true,
@@ -109,13 +109,13 @@
       tier: 'bridge',
       capabilityKey: 'claude',
       description: 'Uses your local Claude Pro / Max CLI subscription via Local Bridge ($0 API cost).',
-      defaultModel: 'sonnet',
-      model: 'sonnet',
-      models: ['sonnet', 'opus', 'haiku'],
+      defaultModel: 'default',
+      model: 'default',
+      models: ['default', 'fable', 'opus', 'sonnet', 'haiku'],
       modalities: ['text', 'vision'],
       modelsByModality: {
-        text: ['sonnet', 'opus', 'haiku'],
-        vision: ['sonnet', 'opus'],
+        text: ['default', 'fable', 'opus', 'sonnet', 'haiku'],
+        vision: ['default', 'fable', 'opus', 'sonnet'],
       },
       allowCustomModel: true,
       enabled: true,
@@ -131,11 +131,11 @@
       description: 'Uses your local Gemini CLI subscription via Local Bridge ($0 API cost).',
       defaultModel: 'default',
       model: 'default',
-      models: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+      models: ['default', 'auto-gemini-3', 'gemini-3.1-pro', 'gemini-3-pro-preview', 'gemini-3-flash-preview', 'gemini-2.5-pro'],
       modalities: ['text', 'vision'],
       modelsByModality: {
-        text: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
-        vision: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+        text: ['default', 'auto-gemini-3', 'gemini-3.1-pro', 'gemini-3-pro-preview', 'gemini-3-flash-preview', 'gemini-2.5-pro'],
+        vision: ['default', 'auto-gemini-3', 'gemini-3.1-pro', 'gemini-3-pro-preview', 'gemini-3-flash-preview'],
       },
       allowCustomModel: true,
       enabled: true,
@@ -148,14 +148,14 @@
       shortLabel: 'Bridge · Ollama',
       tier: 'bridge',
       capabilityKey: 'ollama',
-      description: 'Runs 100% locally via Ollama on your paired machine ($0 API cost — supports vision models like gemma4, qwen3.6, llava).',
-      defaultModel: 'llama3.2',
-      model: 'llama3.2',
-      models: ['gemma4:26b', 'llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+      description: 'Runs 100% locally via Ollama on your paired machine ($0 API cost — auto-discovers installed Ollama models).',
+      defaultModel: 'gemma4:26b',
+      model: 'gemma4:26b',
+      models: ['gemma4:26b', 'huihui_ai/Qwen3.6-abliterated:27b', 'llama3.2'],
       modalities: ['text', 'vision'],
       modelsByModality: {
-        text: ['llama3.2', 'gemma4:26b', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
-        vision: ['gemma4:26b', 'qwen2.5vl', 'llama3.2-vision', 'llava'],
+        text: ['gemma4:26b', 'huihui_ai/Qwen3.6-abliterated:27b', 'llama3.2'],
+        vision: ['gemma4:26b', 'huihui_ai/Qwen3.6-abliterated:27b', 'llava'],
       },
       allowCustomModel: true,
       enabled: true,
@@ -334,6 +334,28 @@
       if (!meta) return `<span class="olb-pill">${esc(mId)}</span>`;
       return `<span class="olb-pill ${meta.badgeCls}" title="${esc(meta.label)}: ${esc(meta.desc)}">${esc(meta.shortBadge)}</span>`;
     }).join('');
+  }
+
+  function renderModelSourcePill(p) {
+    if (!p || !p.modelSource) return '';
+    const src = String(p.modelSource).toLowerCase();
+    const ver = p.cliVersion ? ` v${String(p.cliVersion).replace(/^v/i, '')}` : '';
+    const count = Number(p.modelCount || (Array.isArray(p.models) ? p.models.length : 0));
+    if (src === 'live_cli') {
+      return `<span class="olb-pill olb-pill--ok" data-model-source="live_cli" title="Discovered directly from your installed local CLI">Live CLI${esc(ver)}${count ? ` · ${count}` : ''}</span>`;
+    }
+    if (src === 'ollama_local') {
+      return `<span class="olb-pill olb-pill--ok" data-model-source="ollama_local" title="Discovered from local Ollama /api/tags">Ollama Local${count ? ` · ${count}` : ''}</span>`;
+    }
+    if (src === 'live_api') {
+      return `<span class="olb-pill olb-pill--blue" data-model-source="live_api" title="Discovered live from provider /models API">Live API${count ? ` · ${count}` : ''}</span>`;
+    }
+    return '';
+  }
+
+  function formatModelOptionLabel(slug, isBridge) {
+    if (isBridge && slug === 'default') return 'default (CLI latest built-in)';
+    return slug;
   }
 
   function esc(str) {
@@ -883,6 +905,7 @@
 
   let latestAiStatus = null;
   let latestAiConfig = null;
+  let latestLiveModels = null;
   let latestVideoProviders = null;
   let latestAsideStatus = null;
   let latestMediaSettings = null;
@@ -1502,11 +1525,42 @@
     asideTestResult: null,
     savingAside: false,
     savingMediaSettings: false,
+    syncingModels: false,
     editingCustomModelId: null,
     testResult: null,
     pollTimer: null,
     keyDrafts: {}, // { anthropic: '', openai: '', ... }
   };
+
+  function dedupeStrings(arr) {
+    const out = [];
+    const seen = new Set();
+    (Array.isArray(arr) ? arr : []).forEach((item) => {
+      const s = String(item || '').trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    });
+    return out;
+  }
+
+  function findLiveCatalogEntry(providerId) {
+    const catalog = latestLiveModels && latestLiveModels.providers && typeof latestLiveModels.providers === 'object'
+      ? latestLiveModels.providers
+      : null;
+    if (!catalog) return null;
+    const canon = canonicalizeId(providerId);
+    const bare = canon.replace(/^bridge:/, '');
+    const candidates = [providerId, canon, bare];
+    if (bare === 'gemini') candidates.push('gemini_cli', 'bridge:gemini_cli');
+    for (const key of candidates) {
+      if (key && catalog[key] && typeof catalog[key] === 'object') {
+        return catalog[key];
+      }
+    }
+    return null;
+  }
 
   function getMergedProviders(status) {
     const rawList = status && Array.isArray(status.providers) && status.providers.length
@@ -1516,18 +1570,51 @@
     return rawList.map((p, idx) => {
       const canon = canonicalizeId(p.id);
       const fallbackDef = DEFAULT_PROVIDER_BY_ID[canon] || {};
+      const liveEntry = findLiveCatalogEntry(p.id);
       const keyField = providerApiKeyField(p.id);
       const keyInfo = keyField && cfgKeys[keyField] ? cfgKeys[keyField] : null;
-      const modalities = Array.isArray(p.modalities) && p.modalities.length
+      const baseModalities = Array.isArray(p.modalities) && p.modalities.length
         ? p.modalities
         : (fallbackDef.modalities || ['text']);
-      const modelsByModality = (p.modelsByModality && typeof p.modelsByModality === 'object' && Object.keys(p.modelsByModality).length)
+      const liveMbm = (liveEntry && liveEntry.modelsByModality && typeof liveEntry.modelsByModality === 'object')
+        ? liveEntry.modelsByModality
+        : {};
+      const statusMbm = (p.modelsByModality && typeof p.modelsByModality === 'object')
         ? p.modelsByModality
-        : (fallbackDef.modelsByModality || {});
+        : {};
+      const fbMbm = (fallbackDef.modelsByModality && typeof fallbackDef.modelsByModality === 'object')
+        ? fallbackDef.modelsByModality
+        : {};
+      const mergedMbm = {};
+      const allLaneKeys = new Set([...Object.keys(fbMbm), ...Object.keys(statusMbm), ...Object.keys(liveMbm)]);
+      allLaneKeys.forEach((laneKey) => {
+        const liveLane = dedupeStrings(liveMbm[laneKey]);
+        const statusLane = dedupeStrings(statusMbm[laneKey]);
+        const fbLane = dedupeStrings(fbMbm[laneKey]);
+        const chosen = liveLane.length ? liveLane : (statusLane.length ? statusLane : fbLane);
+        if (chosen.length) mergedMbm[laneKey] = chosen;
+      });
+      const liveModels = dedupeStrings(liveEntry && liveEntry.models);
+      const statusModels = dedupeStrings(p.models);
+      const fbModels = dedupeStrings(fallbackDef.models);
+      const mergedModels = liveModels.length ? liveModels : (statusModels.length ? statusModels : fbModels);
+      const modalities = dedupeStrings([
+        ...baseModalities,
+        ...Object.keys(liveMbm).filter((k) => Array.isArray(liveMbm[k]) && liveMbm[k].length && MODALITY_META[k]),
+      ]);
+      const modelSource = (liveEntry && liveEntry.source) || p.modelSource || '';
+      const cliVersion = (liveEntry && liveEntry.version) || p.cliVersion || '';
+      const modelCount = Number((liveEntry && liveEntry.count) || mergedModels.length || 0);
       return {
         ...p,
-        modalities,
-        modelsByModality,
+        defaultModel: (liveEntry && liveEntry.defaultModel) || p.defaultModel || fallbackDef.defaultModel || mergedModels[0] || 'default',
+        models: mergedModels,
+        modalities: modalities.length ? modalities : ['text'],
+        modelsByModality: mergedMbm,
+        modelSource,
+        cliVersion,
+        modelCount,
+        allowCustomModel: true,
         priority: p.priority != null ? p.priority : idx + 1,
         configured: keyInfo ? Boolean(keyInfo.configured) : Boolean(p.configured),
         ownConfigured: keyInfo && typeof keyInfo.ownConfigured === 'boolean' ? keyInfo.ownConfigured : null,
@@ -1567,13 +1654,29 @@
     syncChatEngineControls();
   }
 
-  async function refreshAllStatus() {
+  async function fetchLiveModels(forceRefresh) {
+    const wsId = getActiveWorkspaceId();
+    const qs = new URLSearchParams({ workspace: wsId });
+    if (forceRefresh) qs.set('refresh', '1');
+    try {
+      const res = await apiJson(`/api/ai/models?${qs.toString()}`);
+      if (res && res.ok !== false && res.providers && typeof res.providers === 'object') {
+        latestLiveModels = res;
+        return res;
+      }
+    } catch (_) {}
+    return latestLiveModels;
+  }
+
+  async function refreshAllStatus(opts) {
     const wsId = getActiveWorkspaceId();
     const scope = uiState.keyScope === 'workspace' ? 'workspace' : 'user';
+    const forceModels = Boolean(opts && opts.refreshModels);
     try {
-      const [st, cfg, storage, zdSt, videoProviders, asideSt, mediaSet] = await Promise.all([
+      const [st, cfg, liveModels, storage, zdSt, videoProviders, asideSt, mediaSet] = await Promise.all([
         apiJson(`/api/ai/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/ai/config?scope=${encodeURIComponent(scope)}&workspace=${encodeURIComponent(wsId)}`).catch(() => null),
+        fetchLiveModels(forceModels).catch(() => null),
         apiJson(`/api/storage/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/zerodrive/status?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
         apiJson(`/api/video-providers?workspace=${encodeURIComponent(wsId)}`).catch(() => null),
@@ -1588,6 +1691,7 @@
         serverReachable = false;
       }
       if (cfg && cfg.ok !== false) latestAiConfig = cfg;
+      if (liveModels && liveModels.providers) latestLiveModels = liveModels;
       if (storage && typeof storage === 'object') latestStorageStatus = storage;
       if (zdSt && typeof zdSt === 'object') latestZeroDriveStatus = zdSt;
       latestVideoProviders = videoProviders && videoProviders.ok ? videoProviders : null;
@@ -1852,6 +1956,7 @@
                   <strong style="font-size:14px;">${esc(p.label)}</strong>
                   ${authMethodPill}
                   ${statusPill}
+                  ${renderModelSourcePill(p)}
                   ${renderModalityBadges(p.modalities)}
                   ${!isBridge && p.maskedKey ? `<span class="olb-pill cos-mono" style="font-size:11px;" title="Masked saved API key">${esc(p.maskedKey)}</span>` : ''}
                 </div>
@@ -1860,10 +1965,10 @@
             </div>
 
             <div class="olb-row-start">
-              <select class="olb-select" data-model-sel="${esc(p.id)}" aria-label="Model for ${esc(p.label)}" style="max-width:210px;">
-                ${modelOptions.map((m) => `<option value="${esc(m)}" ${m === curModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+              <select class="olb-select" data-model-sel="${esc(p.id)}" aria-label="Model for ${esc(p.label)}" style="max-width:230px;">
+                ${modelOptions.map((m) => `<option value="${esc(m)}" ${m === curModel ? 'selected' : ''}>${esc(formatModelOptionLabel(m, isBridge))}</option>`).join('')}
               </select>
-              ${p.allowCustomModel !== false ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-custom-model="${esc(p.id)}" title="Set custom model slug">${isEditingCustom ? 'Cancel' : 'Custom'}</button>` : ''}
+              <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-custom-model="${esc(p.id)}" title="Set custom model slug">${isEditingCustom ? 'Cancel' : 'Custom'}</button>
               <label class="olb-toggle-lbl">
                 <input type="checkbox" data-toggle-provider="${esc(p.id)}" ${p.enabled !== false ? 'checked' : ''}>
                 <span>${p.enabled !== false ? 'Enabled' : 'Paused'}</span>
@@ -1972,6 +2077,12 @@
                   Active: ${esc(activeLabel)}
                 </span>
                 <span class="olb-pill">${persistence === 'firestore' ? 'Synced via Firestore' : 'Local Config Store'}</span>
+                ${(() => {
+                  const liveCount = orderedProviders.filter((p) => p.modelSource && p.modelSource !== 'fallback').length;
+                  return liveCount > 0
+                    ? `<span class="olb-pill olb-pill--blue" id="ol-live-models-summary-pill">Live Models: ${liveCount} provider${liveCount === 1 ? '' : 's'}</span>`
+                    : '';
+                })()}
               </div>
               <h3 class="olb-hero-title">Local CLI Subscription Bridge + Backup Cloud APIs</h3>
               <p class="olb-sub">
@@ -1981,6 +2092,9 @@
             <div class="olb-row-start">
               <button type="button" class="cos-btn cos-btn--primary" id="ol-test-auto-route" ${uiState.testingId ? 'disabled' : ''}>
                 ${uiState.testingId === 'auto' ? 'Testing Route…' : 'Test Active Route'}
+              </button>
+              <button type="button" class="cos-btn" id="ol-sync-live-models-btn" data-sync-live-models="1" ${uiState.syncingModels ? 'disabled' : ''}>
+                ${uiState.syncingModels ? 'Syncing Models…' : '↻ Sync Latest Models'}
               </button>
               <button type="button" class="cos-btn" id="ol-refresh-bridge-status">Refresh Status</button>
             </div>
@@ -2089,7 +2203,15 @@
                         <span class="cos-mono olb-muted">${esc(b.bridgeId)}${caps.platform ? ` · ${esc(caps.platform)}` : ''}${caps.nodeVersion ? ` · Node ${esc(caps.nodeVersion)}` : ''}</span>
                       </div>
                       <div class="olb-row-start" style="margin-top:8px;">
-                        ${capBadges.map((cb) => `<span class="olb-pill ${caps[cb.key] ? 'olb-pill--ok' : ''}">${esc(cb.label)}: ${caps[cb.key] ? 'Detected' : 'Not found'}</span>`).join('')}
+                        ${capBadges.map((cb) => {
+                          const cm = caps.cliModels && typeof caps.cliModels === 'object' ? caps.cliModels[cb.key] : null;
+                          const ver = cm && cm.version ? `v${String(cm.version).replace(/^v/i, '')}` : '';
+                          const cnt = cm && Array.isArray(cm.models) && cm.models.length ? cm.models.length : 0;
+                          const detail = caps[cb.key]
+                            ? (ver || cnt ? `${ver}${ver && cnt ? ' · ' : ''}${cnt ? `${cnt} models` : ''}` : 'Detected')
+                            : 'Not found';
+                          return `<span class="olb-pill ${caps[cb.key] ? 'olb-pill--ok' : ''}">${esc(cb.label)}: ${esc(detail)}</span>`;
+                        }).join('')}
                         ${caps.zerodrive ? '<span class="olb-pill olb-pill--blue">ZeroDrive CLI Ready</span>' : ''}
                         ${caps.ffmpeg ? '<span class="olb-pill olb-pill--blue">FFmpeg Ready</span>' : ''}
                       </div>
@@ -2292,13 +2414,17 @@
               <div>
                 <div class="olb-eyebrow" style="margin-bottom:3px;">Modality-Aware Routing</div>
                 <strong style="font-size:14.5px;">Model Routing by Modality (Text · Vision · Image · Video)</strong>
-                <div class="olb-muted">Each creative lane is strictly filtered to capable providers &amp; models — text prompts never route to image/video-only APIs like Fal.ai, and video tools pick dedicated T2V / I2V / V2V models.</div>
+                <div class="olb-muted">Each creative lane is strictly filtered to capable providers &amp; live discovered models — text prompts never route to image/video-only APIs like Fal.ai, and video tools pick dedicated T2V / I2V / V2V models.</div>
               </div>
+              <button type="button" class="cos-btn cos-btn--sm" data-sync-live-models="1" ${uiState.syncingModels ? 'disabled' : ''}>
+                ${uiState.syncingModels ? 'Syncing…' : '↻ Sync Latest Models'}
+              </button>
             </div>
 
             <div class="olb-grid-2">
               ${MODALITY_LANES.map((lane) => {
                 const sel = resolveLaneSelection(lane);
+                const chosenIsBridge = Boolean(sel.chosenProvider && sel.chosenProvider.tier === 'bridge');
                 return `
                   <div class="olb-card olb-card--soft" style="padding:14px;" data-modality-lane="${esc(lane.id)}">
                     <div class="olb-row" style="margin-bottom:6px;gap:6px;">
@@ -2306,7 +2432,10 @@
                         <span class="olb-pill ${lane.badgeCls}">${esc(lane.shortBadge)}</span>
                         <strong style="font-size:13.5px;">${esc(lane.label)}</strong>
                       </div>
-                      <span class="olb-pill ${sel.laneReady ? 'olb-pill--ok' : 'olb-pill--warn'}">${sel.laneReady ? 'Ready' : 'Configure Key/Bridge'}</span>
+                      <div class="olb-row-start">
+                        ${sel.chosenProvider ? renderModelSourcePill(sel.chosenProvider) : ''}
+                        <span class="olb-pill ${sel.laneReady ? 'olb-pill--ok' : 'olb-pill--warn'}">${sel.laneReady ? 'Ready' : 'Configure Key/Bridge'}</span>
+                      </div>
                     </div>
                     <div class="olb-muted" style="margin-bottom:10px;">${esc(lane.desc)}</div>
                     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
@@ -2321,8 +2450,8 @@
                         <label class="olb-eyebrow" style="display:block;margin-bottom:4px;font-size:10px;">Model</label>
                         <select class="olb-select" data-modality-model="${esc(lane.id)}" aria-label="${esc(lane.label)} Model" style="width:100%;" ${sel.selectedProviderId === 'auto' ? 'disabled title="Follows active provider model in Auto mode"' : ''}>
                           ${sel.selectedProviderId === 'auto'
-                            ? `<option value="">Auto (${esc(sel.chosenProvider ? (sel.chosenProvider.model || sel.selectedModel) : 'best ready')})</option>`
-                            : sel.modelOptions.map((m) => `<option value="${esc(m)}" ${m === sel.selectedModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+                            ? `<option value="">Auto (${esc(sel.chosenProvider ? formatModelOptionLabel(sel.chosenProvider.model || sel.selectedModel, chosenIsBridge) : 'best ready')})</option>`
+                            : sel.modelOptions.map((m) => `<option value="${esc(m)}" ${m === sel.selectedModel ? 'selected' : ''}>${esc(formatModelOptionLabel(m, chosenIsBridge))}</option>`).join('')}
                         </select>
                       </div>
                     </div>
@@ -2747,6 +2876,32 @@
       const refreshed = await refreshAllStatus();
       renderBridgePanel(panelEl, refreshed);
       toast('AI engine & storage status refreshed', 'info');
+    });
+
+    panelEl.querySelectorAll('[data-sync-live-models]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (uiState.syncingModels) return;
+        uiState.syncingModels = true;
+        renderBridgePanel(panelEl, latestAiStatus);
+        try {
+          const refreshed = await refreshAllStatus({ refreshModels: true });
+          const liveProvs = Object.values((latestLiveModels && latestLiveModels.providers) || {})
+            .filter((info) => info && info.source && info.source !== 'fallback');
+          const totalModels = liveProvs.reduce((acc, info) => acc + Number(info.count || (Array.isArray(info.models) ? info.models.length : 0)), 0);
+          toast(
+            liveProvs.length
+              ? `Synced ${totalModels} live models across ${liveProvs.length} provider${liveProvs.length === 1 ? '' : 's'}`
+              : 'Model catalogs refreshed',
+            'success'
+          );
+          renderBridgePanel(panelEl, refreshed);
+        } catch (err) {
+          toast(`Live model sync failed: ${extractMsg(err)}`, 'error');
+        } finally {
+          uiState.syncingModels = false;
+          renderBridgePanel(panelEl, latestAiStatus);
+        }
+      });
     });
 
     panelEl.querySelector('#ol-open-reel-analyzer')?.addEventListener('click', () => {
