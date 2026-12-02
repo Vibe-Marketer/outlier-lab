@@ -515,7 +515,12 @@
       return rawBeats.map((b, i) => ({
         label: sanitizeLabel(b.label || (i === 0 ? "Hook" : (i === rawBeats.length - 1 ? "Payoff & CTA" : `Beat ${i + 1}`))),
         time: b.timeRange || b.time || "",
+        timeRange: b.timeRange || b.time || "",
+        startTime: b.startTime || "",
         text: String(b.text || "").trim(),
+        visual: firstNonEmpty(b.visual, b.visualNote, b.visualDetail),
+        audio: firstNonEmpty(b.audio, b.audioNote, b.audioDetail),
+        why: firstNonEmpty(b.why, b.reason, b.purpose),
         isHook: i === 0,
       }));
     }
@@ -660,10 +665,11 @@
     return "";
   }
 
-  function normalizeBreakdownData(rawBd, row) {
+  function normalizeBreakdownData(rawBd, row, responseMeta) {
     const safeRow = row && typeof row === "object" ? row : {};
     const fb = buildFallbackBreakdown(safeRow);
     const raw = rawBd && typeof rawBd === "object" ? rawBd : {};
+    const meta = responseMeta && typeof responseMeta === "object" ? responseMeta : {};
     const rawIdea = raw.idea && typeof raw.idea === "object" ? raw.idea : {};
     const rawHook = raw.hook && typeof raw.hook === "object" ? raw.hook : {};
     const rawFmt = (raw.format && typeof raw.format === "object" ? raw.format : null)
@@ -678,10 +684,95 @@
     const formatTactics = toCleanStringArray(
       rawFmt.tactics || rawFmt.craftTactics || rawFmt.techniques
     );
-    const textCues = toCleanStringArray(
-      rawVis.textCues || rawVis.text_cues || rawVis.onScreenText
+    const onScreenTextDetected = toCleanStringArray(
+      raw.onScreenTextDetected || raw.on_screen_text_detected || rawVis.onScreenTextDetected || rawVis.onScreenText
+    );
+    const textCuesRaw = toCleanStringArray(
+      rawVis.textCues || rawVis.text_cues || rawVis.onScreenText || rawVis.onScreenTextDetected
+    );
+    const textCues = textCuesRaw.length ? textCuesRaw : onScreenTextDetected;
+    const visualHooks = toCleanStringArray(
+      raw.visualHooks || raw.visual_hooks || rawVis.visualHooks || rawVis.visual_hooks
+    );
+    const vocalDelivery = firstNonEmpty(
+      raw.vocalDelivery,
+      raw.vocal_delivery,
+      raw.audio && typeof raw.audio === "object" ? (raw.audio.vocalDelivery || raw.audio.delivery) : ""
+    );
+    const musicAndSfx = firstNonEmpty(
+      raw.musicAndSfx,
+      raw.music_and_sfx,
+      raw.audio && typeof raw.audio === "object" ? (raw.audio.musicAndSfx || raw.audio.music) : ""
     );
     const rawBeats = Array.isArray(raw.beats) && raw.beats.length ? raw.beats : fb.beats;
+
+    const mediaTelemetry = (raw.mediaTelemetry && typeof raw.mediaTelemetry === "object")
+      ? raw.mediaTelemetry
+      : ((meta.mediaTelemetry && typeof meta.mediaTelemetry === "object") ? meta.mediaTelemetry : null);
+    const rawMc = raw.modalityCoverage && typeof raw.modalityCoverage === "object" ? raw.modalityCoverage : null;
+    const metaMc = meta.modalityCoverage && typeof meta.modalityCoverage === "object" ? meta.modalityCoverage : null;
+    const hasModalitySignal = Boolean(
+      rawMc || metaMc || mediaTelemetry ||
+      raw.watchedVideo != null || meta.watchedVideo != null ||
+      raw.listenedAudio != null || meta.listenedAudio != null ||
+      raw.agenticVideo != null || meta.agenticVideo != null ||
+      raw.mode || meta.mode ||
+      raw.watchListenFallbackReason || meta.watchListenFallbackReason
+    );
+    const watchedVideo = Boolean(
+      rawMc?.watchedVideo ?? metaMc?.watchedVideo ?? raw.watchedVideo ?? meta.watchedVideo ?? false
+    );
+    const rawListened = rawMc?.listenedAudio ?? metaMc?.listenedAudio ?? raw.listenedAudio ?? meta.listenedAudio;
+    const listenedAudio = typeof rawListened === "boolean"
+      ? rawListened
+      : ((mediaTelemetry?.hasAudio === false || rawMc?.hasAudio === false || metaMc?.hasAudio === false) ? false : watchedVideo);
+    const visionInspected = Boolean(
+      rawMc?.visionInspected ?? metaMc?.visionInspected ?? raw.visionInspected ?? meta.visionInspected ?? watchedVideo
+    );
+    const agenticVideo = Boolean(
+      rawMc?.agenticVideo ?? metaMc?.agenticVideo ?? raw.agenticVideo ?? meta.agenticVideo ?? false
+    );
+    const watchListenFallbackReason = firstNonEmpty(
+      raw.watchListenFallbackReason,
+      rawMc?.fallbackReason,
+      meta.watchListenFallbackReason,
+      metaMc?.fallbackReason
+    );
+    const effectiveMode = firstNonEmpty(
+      raw.mode,
+      rawMc?.mode,
+      meta.mode,
+      metaMc?.mode,
+      watchedVideo ? "watch_listen" : ""
+    );
+    const requestedMode = firstNonEmpty(
+      raw.requestedMode,
+      rawMc?.requestedMode,
+      meta.requestedMode,
+      metaMc?.requestedMode
+    );
+    const resolvedEngine = firstNonEmpty(raw.engine, meta.engine, rawMc?.engine, metaMc?.engine);
+    const modalityCoverage = hasModalitySignal
+      ? {
+          ...(metaMc || {}),
+          ...(rawMc || {}),
+          mode: effectiveMode || (watchedVideo ? "watch_listen" : "text_only"),
+          requestedMode: requestedMode || rawMc?.requestedMode || metaMc?.requestedMode || "",
+          watchedVideo,
+          listenedAudio,
+          visionInspected,
+          agenticVideo,
+          hasAudio: typeof (rawMc?.hasAudio ?? metaMc?.hasAudio ?? mediaTelemetry?.hasAudio) === "boolean"
+            ? (rawMc?.hasAudio ?? metaMc?.hasAudio ?? mediaTelemetry?.hasAudio)
+            : (watchedVideo ? listenedAudio : null),
+          hasMediaTelemetry: Boolean(
+            rawMc?.hasMediaTelemetry ?? metaMc?.hasMediaTelemetry ?? (mediaTelemetry && mediaTelemetry.available !== false)
+          ),
+          model: firstNonEmpty(rawMc?.model, metaMc?.model, raw.model, meta.model),
+          engine: resolvedEngine,
+          fallbackReason: watchListenFallbackReason,
+        }
+      : null;
 
     const spokenHook = firstNonEmpty(
       rawHook.spokenHook,
@@ -698,13 +789,27 @@
       rawVis.openingVisual,
       rawHook.visualHook,
       rawHook.visual_hook,
+      visualHooks[0],
       fb.visual.visualHook
     );
 
     return {
       ...raw,
-      engine: raw.engine || "",
+      engine: resolvedEngine,
       analyzedAt: raw.analyzedAt || "",
+      mode: effectiveMode || undefined,
+      requestedMode: requestedMode || undefined,
+      watchedVideo,
+      listenedAudio,
+      visionInspected,
+      agenticVideo,
+      watchListenFallbackReason,
+      modalityCoverage,
+      mediaTelemetry,
+      visualHooks,
+      vocalDelivery,
+      musicAndSfx,
+      onScreenTextDetected,
       wordCount: Number(raw.wordCount || fb.wordCount || 0),
       summary: firstNonEmpty(
         raw.summary,
@@ -1254,10 +1359,10 @@
           const clamped = info.score;
           const fillTone = clamped >= 78 ? "var(--green,#15803d)" : clamped >= 58 ? "var(--gold,#ffc71d)" : "var(--amber,#b45309)";
           return `
-            <div class="vs-az-meter" data-dim-key="${esc(dimKey)}" data-dim-inspected="1" ${info.reason ? `title="${esc(info.reason)}"` : ""}>
+            <div class="vs-az-meter" data-dim-key="${esc(dimKey)}" data-dim-inspected="1" data-dim-score="${clamped}" ${info.reason ? `title="${esc(info.reason)}"` : ""}>
               <div class="vs-row-between">
                 <span class="vs-eyebrow">${esc(label)}</span>
-                <strong class="vs-mono-chip">${clamped}</strong>
+                <span class="vs-score-val-wrap" aria-label="${esc(label)} ${clamped}/100"><strong class="vs-mono-chip">${clamped}</strong><span class="vs-score-denom">/100</span></span>
               </div>
               <div class="vs-bar-track vs-mt-6">
                 <div class="vs-bar-fill" style="width:${Math.max(4, clamped)}%;background:${fillTone}"></div>
@@ -1430,6 +1535,285 @@
     }
 
     return parts.join("");
+  }
+
+  /* ───────────────────────────── WATCH + LISTEN MODALITY & TELEMETRY UI ──── */
+
+  function resolveBreakdownModality(bd, responseMeta) {
+    const safeBd = bd && typeof bd === "object" ? bd : {};
+    const meta = responseMeta && typeof responseMeta === "object" ? responseMeta : {};
+    const mc = (safeBd.modalityCoverage && typeof safeBd.modalityCoverage === "object" ? safeBd.modalityCoverage : null)
+      || (meta.modalityCoverage && typeof meta.modalityCoverage === "object" ? meta.modalityCoverage : null)
+      || {};
+    const mt = (safeBd.mediaTelemetry && typeof safeBd.mediaTelemetry === "object" ? safeBd.mediaTelemetry : null)
+      || (meta.mediaTelemetry && typeof meta.mediaTelemetry === "object" ? meta.mediaTelemetry : null);
+
+    const watchedVideo = Boolean(
+      mc.watchedVideo ?? meta.modalityCoverage?.watchedVideo ?? safeBd.watchedVideo ?? meta.watchedVideo ?? false
+    );
+    const rawListened = mc.listenedAudio ?? meta.modalityCoverage?.listenedAudio ?? safeBd.listenedAudio ?? meta.listenedAudio;
+    const hasAudio = typeof (mc.hasAudio ?? meta.modalityCoverage?.hasAudio ?? mt?.hasAudio) === "boolean"
+      ? (mc.hasAudio ?? meta.modalityCoverage?.hasAudio ?? mt?.hasAudio)
+      : null;
+    const listenedAudio = typeof rawListened === "boolean"
+      ? rawListened
+      : (hasAudio === false ? false : watchedVideo);
+    const visionInspected = Boolean(
+      mc.visionInspected ?? meta.modalityCoverage?.visionInspected ?? safeBd.visionInspected ?? meta.visionInspected ?? watchedVideo
+    );
+    const agenticVideo = Boolean(
+      mc.agenticVideo ?? meta.modalityCoverage?.agenticVideo ?? safeBd.agenticVideo ?? meta.agenticVideo ?? false
+    );
+    const fallbackReason = firstNonEmpty(
+      safeBd.watchListenFallbackReason,
+      mc.fallbackReason,
+      meta.watchListenFallbackReason,
+      meta.modalityCoverage?.fallbackReason
+    );
+    const mode = firstNonEmpty(
+      safeBd.mode,
+      mc.mode,
+      meta.mode,
+      meta.modalityCoverage?.mode,
+      watchedVideo ? "watch_listen" : ""
+    );
+    const requestedMode = firstNonEmpty(
+      safeBd.requestedMode,
+      mc.requestedMode,
+      meta.requestedMode,
+      meta.modalityCoverage?.requestedMode
+    );
+    return {
+      watchedVideo,
+      listenedAudio,
+      visionInspected,
+      agenticVideo,
+      hasAudio,
+      hasMediaTelemetry: Boolean(mc.hasMediaTelemetry ?? (mt && mt.available !== false)),
+      mode,
+      requestedMode,
+      model: firstNonEmpty(mc.model, meta.modalityCoverage?.model, safeBd.model, meta.model),
+      engine: firstNonEmpty(safeBd.engine, meta.engine, mc.engine, meta.modalityCoverage?.engine),
+      fallbackReason,
+    };
+  }
+
+  function formatWatchListenFallbackMessage(reason) {
+    const raw = String(reason || "").trim();
+    if (!raw) return "";
+    if (/text-only fallback/i.test(raw)) return raw;
+    if (/offline|no aside|not enabled|disabled|bridge|not configured|unavailable/i.test(raw)) {
+      return `Text-only fallback — pair your 24/7 Bridge with Aside Browser for full Video + Audio (${raw})`;
+    }
+    return `Text-only fallback — ${raw}. Pair your 24/7 Bridge with Aside Browser for full Video + Audio.`;
+  }
+
+  function formatDeepAiProgressState(mode, ev) {
+    const runMode = String(mode || "auto").toLowerCase();
+    const host = ev ? (ev.deviceName || ev.provider || "") : "";
+    const msg = ev && ev.message ? String(ev.message).trim() : "";
+
+    if (runMode === "text_only") {
+      return {
+        title: host
+          ? `⏳ Running Fast Text-Only Deep AI Breakdown on ${host}…`
+          : "⏳ Running Fast Text-Only Deep AI Breakdown (~5s)…",
+        sub: msg
+          ? `${msg} (background polling active — no timeout)`
+          : "Analyzing spoken transcript beats, core idea angle, hook formula, storytelling format & packaging (no video/audio download).",
+      };
+    }
+
+    const providerStr = String((ev && ev.provider) || "");
+    const isExplicitNonAside = Boolean(
+      ev && providerStr && !/aside|gemini/i.test(providerStr) && !/watch|listen|gemini|agentic/i.test(msg)
+    );
+    if (isExplicitNonAside) {
+      return {
+        title: `⏳ Running Deep AI Breakdown on ${host}…`,
+        sub: msg
+          ? `${msg} (background polling active — no timeout)`
+          : "Analyzing transcript beats, core idea angle, hook formula, storytelling format, visual layout & SEO packaging.",
+      };
+    }
+
+    const bridgeSuffix = ev && ev.deviceName ? ` (${ev.deviceName})` : "";
+    return {
+      title: `⏳ Watching video + listening to audio (Gemini 4 Neon · Agentic) via Bridge${bridgeSuffix}… ~45s`,
+      sub: msg
+        ? `${msg} (background polling active — no timeout)`
+        : "Downloading full MP4 + extracting ffprobe/ffmpeg telemetry & running Gemini 4 Neon Agentic Video Understanding via 24/7 Bridge. Automatically falls back to text-only if Bridge is offline.",
+    };
+  }
+
+  function renderBreakdownActionButtons(analyzingDeepAi, analyzingMode) {
+    const isRunning = Boolean(analyzingDeepAi);
+    const isFastRunning = isRunning && analyzingMode === "text_only";
+    const isWlRunning = isRunning && !isFastRunning;
+    return `
+      <div class="vs-bd-ai-actions" id="vs-bd-ai-actions">
+        <button type="button" class="vs-action-btn vs-action-ai" id="vs-act-ai" data-breakdown-mode="auto" ${isRunning ? "disabled" : ""} title="Watch full video + listen to audio via 24/7 Bridge (Gemini 4 Neon · Agentic) + ffmpeg telemetry; falls back transparently to text-only if Bridge is offline">
+          <span>${isWlRunning ? "⏳ Watching + Listening…" : "👁️🎧 Watch + Listen Breakdown"}</span>
+        </button>
+        <button type="button" class="vs-action-btn vs-action-ai-fast" id="vs-act-ai-fast" data-breakdown-mode="text_only" ${isRunning ? "disabled" : ""} title="Instant script &amp; metadata breakdown (~5s) without downloading video">
+          <span>${isFastRunning ? "⏳ Fast Text (~5s)…" : "⚡ Fast Text (~5s)"}</span>
+          <span class="vs-muted-xs">Text only</span>
+        </button>
+      </div>`;
+  }
+
+  function renderBreakdownModalityStrip(bd, responseMeta) {
+    const mod = resolveBreakdownModality(bd, responseMeta);
+    const pills = [];
+    if (mod.watchedVideo) {
+      if (mod.listenedAudio === false) {
+        pills.push(`<span class="vs-pill vs-pill-green vs-wl-pill" id="vs-bd-wl-pill" data-modality="watch_listen" data-watched-video="1" data-listened-audio="0">👁️ Watched Video · 🔇 Silent Track</span>`);
+      } else {
+        pills.push(`<span class="vs-pill vs-pill-green vs-wl-pill" id="vs-bd-wl-pill" data-modality="watch_listen" data-watched-video="1" data-listened-audio="1">👁️ Watched Video + 🎧 Listened Audio</span>`);
+      }
+      if (mod.agenticVideo) {
+        pills.push(`<span class="vs-pill vs-pill-purple vs-agentic-pill" id="vs-bd-agentic-pill" data-agentic-video="1">✦ Agentic Video</span>`);
+      }
+      if (mod.model) {
+        pills.push(`<span class="vs-pill vs-pill-neutral" id="vs-bd-model-pill">${esc(mod.model)}</span>`);
+      }
+    } else if (mod.mode === "text_only" || mod.fallbackReason || (bd && bd.scores && typeof bd.scores === "object")) {
+      pills.push(`<span class="vs-pill vs-pill-neutral" id="vs-bd-text-only-pill" data-modality="text_only">⚡ Fast Text-Only Pass</span>`);
+    }
+
+    const fallbackHtml = (!mod.watchedVideo && mod.fallbackReason)
+      ? `<div class="vs-wl-fallback-chip" id="vs-bd-wl-fallback" role="status" data-fallback-reason="${esc(mod.fallbackReason)}">ℹ️ ${esc(formatWatchListenFallbackMessage(mod.fallbackReason))}</div>`
+      : "";
+
+    if (!pills.length && !fallbackHtml) return "";
+    return `
+      <div class="vs-wl-modality-bar" id="vs-bd-modality-bar" data-watched-video="${mod.watchedVideo ? "1" : "0"}" data-agentic-video="${mod.agenticVideo ? "1" : "0"}">
+        ${pills.length ? `<div class="vs-chip-row">${pills.join("")}</div>` : ""}
+        ${fallbackHtml}
+      </div>`;
+  }
+
+  function renderBreakdownMediaTelemetry(mediaTelemetry, opts = {}) {
+    const mt = mediaTelemetry && typeof mediaTelemetry === "object" ? mediaTelemetry : null;
+    if (!mt || mt.available === false) return "";
+
+    const vp = mt.visualPacing && typeof mt.visualPacing === "object" ? mt.visualPacing : {};
+    const ad = mt.audioDynamics && typeof mt.audioDynamics === "object" ? mt.audioDynamics : {};
+    const durRaw = mt.durationSec ?? mt.duration;
+    const durSec = durRaw != null && Number.isFinite(Number(durRaw)) ? Number(durRaw) : null;
+    const hasAud = typeof mt.hasAudio === "boolean"
+      ? mt.hasAudio
+      : (mt.integratedLufs != null || Boolean(ad.measured));
+    const lufsRaw = mt.integratedLufs != null ? mt.integratedLufs : (ad.measured ? ad.integratedLufs : null);
+    const lufs = lufsRaw != null && Number.isFinite(Number(lufsRaw)) ? Number(lufsRaw) : null;
+    const audioBand = firstNonEmpty(mt.audioEnergyBand, ad.band);
+    const cutsRaw = mt.cutsPer10s != null ? mt.cutsPer10s : vp.cutsPer10s;
+    const cuts10 = cutsRaw != null && Number.isFinite(Number(cutsRaw)) ? Number(cutsRaw) : null;
+    const cutTimestamps = Array.isArray(mt.sceneCutTimestamps)
+      ? mt.sceneCutTimestamps.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n >= 0)
+      : [];
+    const cutCount = mt.sceneCutCount != null && Number.isFinite(Number(mt.sceneCutCount))
+      ? Number(mt.sceneCutCount)
+      : cutTimestamps.length;
+    const paceBand = firstNonEmpty(mt.visualPaceBand, vp.visualPaceBand);
+    const longestRaw = mt.longestStaticStretchSec != null ? mt.longestStaticStretchSec : vp.longestStaticStretchSec;
+    const longestStatic = longestRaw != null && Number.isFinite(Number(longestRaw)) ? Number(longestRaw) : null;
+    const rawGaps = Array.isArray(mt.silenceGaps) && mt.silenceGaps.length
+      ? mt.silenceGaps
+      : (Array.isArray(mt.audioDips) ? mt.audioDips : []);
+    const sGaps = rawGaps
+      .filter((g) => g && typeof g === "object")
+      .map((g) => {
+        const start = Number(g.start ?? g.startSec ?? 0);
+        const end = Number(g.end ?? g.endSec ?? start);
+        const duration = Number(g.duration ?? g.durationSec ?? Math.max(0, end - start));
+        return { start, end, duration };
+      })
+      .filter((g) => Number.isFinite(g.start));
+
+    const hasAnyMetric = durSec != null || lufs != null || cuts10 != null || cutTimestamps.length > 0 || sGaps.length > 0;
+    if (!hasAnyMetric) return "";
+
+    const seekAttr = opts.seekAttr || "data-bd-seek";
+    const lufsTone = lufs == null ? "vs-pill-neutral" : (lufs >= -18 && lufs <= -10 ? "vs-pill-green" : "vs-pill-amber");
+    const paceTone = cuts10 == null ? "vs-pill-neutral" : (cuts10 >= 2.0 ? "vs-pill-green" : (cuts10 >= 0.8 ? "vs-pill-blue" : "vs-pill-amber"));
+
+    return `
+      <div class="vs-card-box vs-telemetry-card vs-stack-sm" id="vs-bd-media-telemetry" data-has-telemetry="1">
+        <div class="vs-row-between vs-wrap" style="gap:8px;">
+          <div class="vs-eyebrow">🎛️ Objective Media Telemetry (ffprobe + ffmpeg)</div>
+          <div class="vs-row-gap-xs vs-wrap">
+            ${mt.resolution ? `<span class="vs-pill vs-pill-neutral">${esc(mt.resolution)}${mt.fps ? ` · ${esc(String(mt.fps))} fps` : ""}</span>` : ""}
+            ${hasAud === true ? `<span class="vs-pill vs-pill-green">🔊 Audio Track</span>` : hasAud === false ? `<span class="vs-pill vs-pill-amber">🔇 Silent Track</span>` : ""}
+          </div>
+        </div>
+        <div class="vs-chip-row">
+          ${durSec != null ? `<span class="vs-pill vs-pill-neutral" data-telemetry-metric="duration">Duration: <strong>${durSec.toFixed(1)}s</strong></span>` : ""}
+          ${hasAud && lufs != null ? `<span class="vs-pill ${lufsTone}" data-telemetry-metric="lufs">LUFS Loudness: <strong>${lufs.toFixed(1)} LUFS</strong>${audioBand ? ` · ${esc(audioBand)}` : ""}</span>` : ""}
+          ${cuts10 != null ? `<span class="vs-pill ${paceTone}" data-telemetry-metric="cuts">Cuts/10s: <strong>${cuts10.toFixed(1)}/10s</strong>${cutCount ? ` (${cutCount} cuts)` : ""}${paceBand ? ` · ${esc(paceBand)}` : ""}</span>` : ""}
+          ${longestStatic != null ? `<span class="vs-pill ${longestStatic > 6 ? "vs-pill-amber" : "vs-pill-neutral"}" data-telemetry-metric="longest-static">Longest Static: <strong>${longestStatic.toFixed(1)}s</strong></span>` : ""}
+        </div>
+        ${cutTimestamps.length ? `
+          <div>
+            <div class="vs-muted-xs vs-mb-4"><strong>Scene Cuts (${cutTimestamps.length}):</strong> click timestamp to jump preview</div>
+            <div class="vs-chip-row">
+              ${cutTimestamps.slice(0, 24).map((ts) => `<button type="button" class="vs-telemetry-chip" ${seekAttr}="${esc(String(ts))}" title="Seek to ${esc(fmtDur(ts))}">✂ ${esc(fmtDur(ts))}</button>`).join("")}
+            </div>
+          </div>` : ""}
+        ${sGaps.length ? `
+          <div>
+            <div class="vs-muted-xs vs-mb-4"><strong>Silence Gaps (${sGaps.length}):</strong>${mt.totalSilenceSec != null ? ` ${Number(mt.totalSilenceSec).toFixed(1)}s total` : ""}</div>
+            <div class="vs-chip-row">
+              ${sGaps.slice(0, 12).map((g) => `<button type="button" class="vs-telemetry-chip is-warn" ${seekAttr}="${esc(String(g.start))}" title="Seek to silence gap at ${esc(fmtDur(g.start))}">🔇 ${esc(fmtDur(g.start))}–${esc(fmtDur(g.end))} (${g.duration.toFixed(1)}s)</button>`).join("")}
+            </div>
+          </div>` : ""}
+      </div>`;
+  }
+
+  function renderWatchListenInsightsCard(bd, responseMeta) {
+    const safeBd = bd && typeof bd === "object" ? bd : {};
+    const visualHooks = toCleanStringArray(safeBd.visualHooks || safeBd.visual_hooks || safeBd.visual?.visualHooks);
+    const vocalDelivery = firstNonEmpty(safeBd.vocalDelivery, safeBd.vocal_delivery, safeBd.audio?.vocalDelivery);
+    const musicAndSfx = firstNonEmpty(safeBd.musicAndSfx, safeBd.music_and_sfx, safeBd.audio?.musicAndSfx);
+    const onScreenTextDetected = toCleanStringArray(safeBd.onScreenTextDetected || safeBd.on_screen_text_detected || safeBd.visual?.onScreenTextDetected);
+
+    if (!visualHooks.length && !vocalDelivery && !musicAndSfx && !onScreenTextDetected.length) {
+      return "";
+    }
+    const mod = resolveBreakdownModality(safeBd, responseMeta);
+    return `
+      <div class="vs-card-box vs-wl-insights-card vs-stack-sm" id="vs-bd-wl-insights" data-wl-insights="1">
+        <div class="vs-row-between vs-wrap" style="gap:8px;">
+          <div class="vs-eyebrow">👁️🎧 Watch + Listen Multimodal Observations</div>
+          ${mod.agenticVideo ? `<span class="vs-pill vs-pill-purple">✦ Agentic Video</span>` : ""}
+        </div>
+        <div class="vs-detail-grid">
+          ${visualHooks.length ? `
+            <div class="vs-subcard" data-wl-section="visualHooks">
+              <div class="vs-eyebrow">Visual Hooks</div>
+              <ul class="vs-bullet-list vs-mt-6">
+                ${visualHooks.map((h) => `<li>${esc(sanitizeLabel(h))}</li>`).join("")}
+              </ul>
+            </div>` : ""}
+          ${vocalDelivery ? `
+            <div class="vs-subcard" data-wl-section="vocalDelivery">
+              <div class="vs-eyebrow">Vocal Delivery</div>
+              <p class="vs-muted-body vs-mt-6">${esc(sanitizeLabel(vocalDelivery))}</p>
+            </div>` : ""}
+          ${musicAndSfx ? `
+            <div class="vs-subcard" data-wl-section="musicAndSfx">
+              <div class="vs-eyebrow">Music &amp; SFX</div>
+              <p class="vs-muted-body vs-mt-6">${esc(sanitizeLabel(musicAndSfx))}</p>
+            </div>` : ""}
+          ${onScreenTextDetected.length ? `
+            <div class="vs-subcard" data-wl-section="onScreenTextDetected">
+              <div class="vs-eyebrow">On-Screen Text Detected</div>
+              <div class="vs-chip-row vs-mt-6">
+                ${onScreenTextDetected.map((t) => `<span class="vs-tag-pill">${esc(sanitizeLabel(t))}</span>`).join("")}
+              </div>
+            </div>` : ""}
+        </div>
+      </div>`;
   }
 
   /* ───────────────────────────── ANALYTICS ENGINE ────────────────────────── */
@@ -1826,15 +2210,40 @@
 
   function buildMarkdownBreakdown(reel) {
     const bd = reel.breakdown || {};
-    const beats = (bd.beats || []).map((b) => `- **${b.label || "Beat"} (${b.timeRange || b.time || "—"}):** ${b.text || ""}`).join("\n");
+    const mod = resolveBreakdownModality(bd);
+    const beats = (bd.beats || []).map((b) => {
+      const extras = [
+        b.visual ? `Visual: ${b.visual}` : "",
+        b.audio ? `Audio: ${b.audio}` : "",
+        b.why ? `Why: ${b.why}` : "",
+      ].filter(Boolean).join(" | ");
+      return `- **${b.label || "Beat"} (${b.timeRange || b.time || "—"}):** ${b.text || ""}${extras ? ` _(${extras})_` : ""}`;
+    }).join("\n");
     const ev = (bd.idea?.supportingEvidence || []).map((x) => `- ${x}`).join("\n");
+    const visHooks = toCleanStringArray(bd.visualHooks);
+    const ocrText = toCleanStringArray(bd.onScreenTextDetected);
+    const mt = bd.mediaTelemetry && typeof bd.mediaTelemetry === "object" ? bd.mediaTelemetry : null;
+    const scoreLine = bd.scores && typeof bd.scores === "object"
+      ? ["hook", "pacing", "audio", "visuals", "cta"].map((k) => {
+          const info = resolveDimensionScore(k, bd.scores[k], bd.dimensionMeta, bd.modalityCoverage);
+          return `${k}: ${info.inspected && info.score != null ? `${info.score}/100` : "Not Inspected"}`;
+        }).join(" | ")
+      : "";
     return [
       `# Video Breakdown — @${reel.creator_username}`,
       `**URL:** ${reel.url || "N/A"}`,
       `**Platform:** ${platformLabel(getPlatform(reel))} | **Outlier:** ${Number(reel.ratio || 1).toFixed(1)}× | **Views:** ${fmtNum(reel.plays)} | **Engagement:** ${fmtPct(getEngRate(reel))}`,
+      mod.watchedVideo ? `**Inspection:** Watched Video + ${mod.listenedAudio === false ? "Silent Track" : "Listened Audio"}${mod.agenticVideo ? " (Agentic Video)" : ""}` : "",
+      scoreLine ? `**Scores:** ${scoreLine}` : "",
+      mt && mt.available !== false ? `**Media Telemetry:** ${mt.durationSec != null ? `${Number(mt.durationSec).toFixed(1)}s` : ""}${mt.integratedLufs != null ? ` | ${Number(mt.integratedLufs).toFixed(1)} LUFS` : ""}${mt.cutsPer10s != null ? ` | ${Number(mt.cutsPer10s).toFixed(1)} cuts/10s` : ""}` : "",
       ``,
       `## Executive Summary`,
       sanitizeLabel(bd.summary || ""),
+      (visHooks.length || bd.vocalDelivery || bd.musicAndSfx || ocrText.length) ? `\n## Watch + Listen Observations` : "",
+      visHooks.length ? `- **Visual Hooks:** ${visHooks.join(" · ")}` : "",
+      bd.vocalDelivery ? `- **Vocal Delivery:** ${sanitizeLabel(bd.vocalDelivery)}` : "",
+      bd.musicAndSfx ? `- **Music & SFX:** ${sanitizeLabel(bd.musicAndSfx)}` : "",
+      ocrText.length ? `- **On-Screen Text:** ${ocrText.join(" · ")}` : "",
       ``,
       `## Idea Analysis`,
       `- **Topic:** ${sanitizeLabel(bd.idea?.topic || "")}`,
@@ -1885,10 +2294,11 @@
     let editingTranscript = false;
     let transcriptNotice = (opts && opts.notice) || current.fetchDiagnostics || "";
     let analyzingDeepAi = false;
+    let analyzingMode = "auto";
     let deepAiNotice = "";
     let deepAiError = "";
-    let deepAiProgressTitle = "⏳ Running Deep AI Breakdown across all 6 tabs…";
-    let deepAiProgressSub = "Analyzing transcript beats, core idea angle, hook formula, storytelling format, visual layout & SEO packaging. Long Local Bridge runs continue automatically in background polling.";
+    let deepAiProgressTitle = formatDeepAiProgressState("auto", null).title;
+    let deepAiProgressSub = formatDeepAiProgressState("auto", null).sub;
     let deepAiStartedAt = 0;
     let deepAiProgressTimer = null;
     let deepAiJobUnsub = null;
@@ -1958,6 +2368,7 @@
       const autoTags = extractAutoTags(current);
       const seoEval = liveSeoData || computeLocalSeoScore(current.hook || current.caption, bd.idea?.topic || "", current.caption || "", autoTags, (bd.hook?.spokenHook || "").split(/\s+/).slice(0, 4).join(" "), current);
       const bdCal = resolveCalibrationContext(bd, current);
+      const bdMod = resolveBreakdownModality(bd);
       const watchFramesData = (st.watchFramesCache && st.watchFramesCache[current.shortCode]) || null;
 
       const overlay = document.createElement("div");
@@ -1973,6 +2384,8 @@
                 return `<span class="vs-pill ${trMeta.tone}" id="vs-bd-header-tr-pill">${esc(trMeta.label)}</span>`;
               })()}
               ${bdCal.isProvenOutlier ? `<span class="vs-pill vs-pill-green" id="vs-bd-header-outlier-pill">🔥 ${esc(bdCal.badgeLabel)}</span>` : ""}
+              ${bdMod.watchedVideo ? `<span class="vs-pill vs-pill-green" id="vs-bd-header-wl-pill">${bdMod.listenedAudio === false ? "👁️ Watched Video" : "👁️ Watched Video + 🎧 Listened Audio"}</span>` : ""}
+              ${bdMod.watchedVideo && bdMod.agenticVideo ? `<span class="vs-pill vs-pill-purple" id="vs-bd-header-agentic-pill">Agentic Video</span>` : ""}
               ${isAiAnalyzed(current) ? `<span class="vs-pill vs-pill-yellow">✦ AI Analyzed</span>` : ""}
               <h2 class="vs-bd-title">${esc((current.caption || current.hook || "Video Breakdown").slice(0, 110))}</h2>
             </div>
@@ -1988,7 +2401,7 @@
             <aside class="vs-bd-left">
               <div class="vs-bd-media">
                 ${(current.hasClip || current.clipUrl)
-                  ? `<video controls playsinline preload="metadata" poster="${esc(thumb)}" src="${esc(current.clipUrl || current.videoUrl || `clips/${current.shortCode}.mp4`)}"></video>`
+                  ? `<video id="vs-bd-preview-video" controls playsinline preload="metadata" poster="${esc(thumb)}" src="${esc(current.clipUrl || current.videoUrl || `clips/${current.shortCode}.mp4`)}"></video>`
                   : thumb
                     ? `<img src="${esc(thumb)}" alt="" /><button type="button" class="vs-capture-overlay-btn" id="vs-stage-capture">⬇ Capture Playable Video (MP4)</button>`
                     : `<div class="vs-thumb-fallback vs-thumb-poster" style="display:flex"><span class="vs-poster-eyebrow">@${esc(current.creator_username)}</span><span class="vs-poster-quote">“${esc((current.hook || current.caption || "").slice(0, 90))}”</span><button type="button" class="vs-btn vs-btn-primary vs-btn-xs vs-mt-8" id="vs-stage-capture">⬇ Capture Video &amp; Preview</button></div>`
@@ -2029,9 +2442,7 @@
                 <button type="button" class="vs-action-btn" id="vs-act-export">
                   <span>📋 Export for LLM</span><kbd>E</kbd>
                 </button>
-                <button type="button" class="vs-action-btn vs-action-ai" id="vs-act-ai" ${analyzingDeepAi ? "disabled" : ""}>
-                  <span>${analyzingDeepAi ? "⏳ Running Deep AI Breakdown…" : "⚡ Run Deep AI Breakdown"}</span>
-                </button>
+                ${renderBreakdownActionButtons(analyzingDeepAi, analyzingMode)}
                 <button type="button" class="vs-action-btn" id="vs-act-open" ${current.url ? "" : "disabled"}>
                   <span>↗ Open Original</span><kbd>O</kbd>
                 </button>
@@ -2057,6 +2468,8 @@
                 </div>
               ` : ""}
 
+              ${renderBreakdownModalityStrip(bd)}
+
               ${renderCalibrationAndViralCard(bd, current, { showScore: bd.overallScore != null || bdCal.calibratedScore != null, copyAttr: "data-bd-copy-formula" })}
 
               ${bd.scores && typeof bd.scores === "object" ? renderDimensionMetersGrid([
@@ -2065,7 +2478,11 @@
                 ["Audio", "audio", bd.scores.audio],
                 ["Visuals", "visuals", bd.scores.visuals],
                 ["CTA", "cta", bd.scores.cta],
-              ], bd.dimensionMeta, null) : ""}
+              ], bd.dimensionMeta, bd.modalityCoverage) : ""}
+
+              ${renderBreakdownMediaTelemetry(bd.mediaTelemetry)}
+
+              ${renderWatchListenInsightsCard(bd)}
 
               <div class="vs-summary-card${flashUpdated ? " vs-updated-flash" : ""}">
                 <div class="vs-row-between vs-wrap" style="gap:8px;">
@@ -2116,6 +2533,7 @@
         editingTranscript = false;
         transcriptNotice = current.fetchDiagnostics || "";
         analyzingDeepAi = false;
+        analyzingMode = "auto";
         deepAiNotice = "";
         deepAiError = "";
         flashUpdated = false;
@@ -2183,17 +2601,22 @@
 
       const doExportLlm = () => copyText(buildMarkdownBreakdown(current), "Full Markdown breakdown copied for LLM");
 
-      const doDeepAi = async () => {
+      const doDeepAi = async (requestedMode) => {
         if (analyzingDeepAi) return;
+        const runMode = (requestedMode === "text_only" || requestedMode === "watch_listen" || requestedMode === "auto")
+          ? requestedMode
+          : "auto";
         const reqShortCode = current.shortCode;
         const reqReel = { ...current };
         stopDeepAiProgressTrackers();
         analyzingDeepAi = true;
+        analyzingMode = runMode;
         deepAiNotice = "";
         deepAiError = "";
         deepAiStartedAt = Date.now();
-        deepAiProgressTitle = "⏳ Running Deep AI Breakdown across all 6 tabs…";
-        deepAiProgressSub = "Analyzing transcript beats, core idea angle, hook formula, storytelling format, visual layout & SEO packaging. Long Local Bridge runs continue automatically in background polling.";
+        const initProg = formatDeepAiProgressState(runMode, null);
+        deepAiProgressTitle = initProg.title;
+        deepAiProgressSub = initProg.sub;
         flashUpdated = false;
         renderOverlay();
         syncDeepAiProgressDom();
@@ -2202,13 +2625,9 @@
           deepAiJobUnsub = OL.on("ai:job-progress", (ev) => {
             if (!ev || !analyzingDeepAi || current.shortCode !== reqShortCode) return;
             if (ev.path && !String(ev.path).includes("/api/ai/breakdown")) return;
-            const host = ev.deviceName || ev.provider || "";
-            if (host) {
-              deepAiProgressTitle = `⏳ Running Deep AI Breakdown on ${host}…`;
-            }
-            if (ev.message) {
-              deepAiProgressSub = `${ev.message} (background polling active — no timeout)`;
-            }
+            const nextProg = formatDeepAiProgressState(runMode, ev);
+            deepAiProgressTitle = nextProg.title;
+            deepAiProgressSub = nextProg.sub;
             if (ev.elapsedMs && Number(ev.elapsedMs) > 0) {
               deepAiStartedAt = Math.min(deepAiStartedAt, Date.now() - Number(ev.elapsedMs));
             }
@@ -2220,19 +2639,29 @@
           const res = await apiPost("/api/ai/breakdown", {
             shortCode: reqShortCode,
             workspaceId: ws.id,
+            mode: runMode,
             provider: "auto",
             workspaceProfile: ws,
             brain: getBrain(),
             reel: reqReel,
           });
           if (res && res.breakdown) {
-            const normalizedBd = normalizeBreakdownData(res.breakdown, reqReel);
+            const normalizedBd = normalizeBreakdownData(res.breakdown, reqReel, res);
             if (current.shortCode === reqShortCode) {
               persistUpdatedReel({ ...current, breakdown: normalizedBd, aiEngine: normalizedBd.engine || res.engine || "" });
               stopDeepAiProgressTrackers();
               analyzingDeepAi = false;
               flashUpdated = true;
-              deepAiNotice = `Deep AI Breakdown updated across all 6 tabs (${normalizedBd.engine || res.engine || "AI"})`;
+              const engLabel = normalizedBd.engine || res.engine || "AI";
+              if (normalizedBd.watchedVideo) {
+                deepAiNotice = `Watch + Listen Breakdown complete (${normalizedBd.agenticVideo ? "Agentic Video · " : ""}${engLabel})`;
+              } else if (normalizedBd.watchListenFallbackReason) {
+                deepAiNotice = `Deep AI Breakdown complete via text-only fallback (${engLabel})`;
+              } else if (runMode === "text_only") {
+                deepAiNotice = `Fast Text-Only Breakdown complete (${engLabel})`;
+              } else {
+                deepAiNotice = `Deep AI Breakdown updated across all 6 tabs (${engLabel})`;
+              }
               toast(deepAiNotice, "success");
               renderOverlay();
               const rightPane = document.getElementById("vs-bd-right");
@@ -2308,15 +2737,41 @@
         }
       };
 
-      overlay.querySelector("#vs-act-script").addEventListener("click", doCreateScript);
+      overlay.querySelector("#vs-act-script")?.addEventListener("click", doCreateScript);
       overlay.querySelector("#vs-act-capture")?.addEventListener("click", doCaptureClip);
       overlay.querySelector("#vs-stage-capture")?.addEventListener("click", doCaptureClip);
-      overlay.querySelector("#vs-act-shortlist").addEventListener("click", doShortlist);
-      overlay.querySelector("#vs-act-project").addEventListener("click", doAddProject);
-      overlay.querySelector("#vs-act-hook").addEventListener("click", doSaveHook);
-      overlay.querySelector("#vs-act-export").addEventListener("click", doExportLlm);
-      overlay.querySelector("#vs-act-ai").addEventListener("click", doDeepAi);
-      overlay.querySelector("#vs-act-open").addEventListener("click", doOpenOriginal);
+      overlay.querySelector("#vs-act-shortlist")?.addEventListener("click", doShortlist);
+      overlay.querySelector("#vs-act-project")?.addEventListener("click", doAddProject);
+      overlay.querySelector("#vs-act-hook")?.addEventListener("click", doSaveHook);
+      overlay.querySelector("#vs-act-export")?.addEventListener("click", doExportLlm);
+      overlay.querySelector("#vs-act-ai")?.addEventListener("click", () => doDeepAi("auto"));
+      overlay.querySelector("#vs-act-ai-fast")?.addEventListener("click", () => doDeepAi("text_only"));
+      overlay.querySelector("#vs-act-open")?.addEventListener("click", doOpenOriginal);
+
+      /* Telemetry Seek Timestamp Chips */
+      overlay.querySelectorAll("[data-bd-seek]").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const sec = Number(chip.getAttribute("data-bd-seek"));
+          if (!Number.isFinite(sec)) return;
+          overlay.querySelectorAll("[data-bd-seek].is-active").forEach((el) => el.classList.remove("is-active"));
+          chip.classList.add("is-active");
+          const vid = overlay.querySelector("#vs-bd-preview-video");
+          if (vid) {
+            try {
+              vid.currentTime = Math.max(0, sec);
+              if (typeof vid.play === "function") {
+                const p = vid.play();
+                if (p && typeof p.catch === "function") p.catch(() => {});
+              }
+              if (typeof vid.scrollIntoView === "function") {
+                vid.scrollIntoView({ behavior: "smooth", block: "nearest" });
+              }
+            } catch (_) {}
+          } else {
+            toast(`Timestamp ${fmtDur(sec)} — click Capture Video (MP4) to scrub the player directly.`, "info");
+          }
+        });
+      });
 
       /* Tab Switching */
       overlay.querySelectorAll("[data-bd-tab]").forEach((btn) => {
@@ -2369,11 +2824,13 @@
               };
               const bdRes = await apiPost("/api/ai/breakdown", {
                 shortCode: current.shortCode,
+                workspaceId: ws.id,
+                mode: "text_only",
                 provider: "auto",
                 workspaceProfile: ws,
                 reel: nextReel,
               }).catch(() => null);
-              if (bdRes && bdRes.breakdown) nextReel.breakdown = bdRes.breakdown;
+              if (bdRes && bdRes.breakdown) nextReel.breakdown = normalizeBreakdownData(bdRes.breakdown, nextReel, bdRes);
               persistUpdatedReel(nextReel);
               editingTranscript = false;
               transcriptNotice = "";
@@ -2653,6 +3110,13 @@
                           ? beatLines.map((ln) => `<p class="vs-tr-line">${esc(ln)}</p>`).join("")
                           : `<p class="vs-tr-line">${esc(b.text || "")}</p>`}
                       </div>
+                      ${(b.visual || b.audio || b.why) ? `
+                        <div class="vs-beat-wl-notes">
+                          ${b.visual ? `<div class="vs-muted-xs"><strong>👁️ Visual:</strong> ${esc(sanitizeLabel(b.visual))}</div>` : ""}
+                          ${b.audio ? `<div class="vs-muted-xs"><strong>🎧 Audio:</strong> ${esc(sanitizeLabel(b.audio))}</div>` : ""}
+                          ${b.why ? `<div class="vs-muted-xs"><strong>💡 Why:</strong> ${esc(sanitizeLabel(b.why))}</div>` : ""}
+                        </div>
+                      ` : ""}
                     </div>`;
                   }).join("")}
                 </div>`
@@ -2742,6 +3206,12 @@
             <div class="vs-eyebrow">Spoken · Visual · Text Alignment Analysis</div>
             <p>${esc(sanitizeLabel(analysis))}</p>
           </div>
+          ${Array.isArray(bd.visualHooks) && bd.visualHooks.length ? `
+            <div class="vs-card-box">
+              <div class="vs-eyebrow">Observed Visual Hooks (Watch + Listen)</div>
+              <ul class="vs-bullet-list vs-mt-6">${bd.visualHooks.map((vh) => `<li>${esc(sanitizeLabel(vh))}</li>`).join("")}</ul>
+            </div>
+          ` : ""}
         </div>`;
     }
 
@@ -2947,17 +3417,39 @@
               <div class="vs-eyebrow vs-mt-14">Pacing &amp; Shot Notes</div>
               <p>${esc(sanitizeLabel(firstNonEmpty(vis.pacingNote, vis.pacing, "Refresh visual energy every 2.5–4 seconds with punch-in cuts or graphic callouts.")))}</p>
               ${(() => {
-                const cues = Array.isArray(vis.textCues)
+                const rawCues = Array.isArray(vis.textCues)
                   ? vis.textCues.filter((c) => c != null && String(c).trim())
                   : (typeof vis.textCues === "string" && vis.textCues.trim()
                       ? vis.textCues.split(/\s*[•|;\n]\s*/).map((s) => s.trim()).filter(Boolean)
                       : []);
+                const ocrCues = toCleanStringArray(bd.onScreenTextDetected);
+                const cues = Array.from(new Set([...rawCues, ...ocrCues]));
                 return cues.length ? `
-                <div class="vs-eyebrow vs-mt-14">On-Screen Text Cues</div>
+                <div class="vs-eyebrow vs-mt-14">On-Screen Text Detected</div>
                 <div class="vs-chip-row vs-mt-6">
                   ${cues.map((c) => `<span class="vs-tag-pill">${esc(sanitizeLabel(c))}</span>`).join("")}
                 </div>` : "";
               })()}
+              ${Array.isArray(bd.visualHooks) && bd.visualHooks.length ? `
+                <div class="vs-eyebrow vs-mt-14">Observed Visual Hooks</div>
+                <ul class="vs-bullet-list vs-mt-6">
+                  ${bd.visualHooks.map((h) => `<li>${esc(sanitizeLabel(h))}</li>`).join("")}
+                </ul>
+              ` : ""}
+              ${(bd.vocalDelivery || bd.musicAndSfx) ? `
+                <div class="vs-detail-grid vs-mt-14">
+                  ${bd.vocalDelivery ? `
+                    <div class="vs-subcard">
+                      <div class="vs-eyebrow">🎧 Vocal Delivery</div>
+                      <p class="vs-muted-body vs-mt-4">${esc(sanitizeLabel(bd.vocalDelivery))}</p>
+                    </div>` : ""}
+                  ${bd.musicAndSfx ? `
+                    <div class="vs-subcard">
+                      <div class="vs-eyebrow">🎵 Music &amp; SFX</div>
+                      <p class="vs-muted-body vs-mt-4">${esc(sanitizeLabel(bd.musicAndSfx))}</p>
+                    </div>` : ""}
+                </div>
+              ` : ""}
             </div>
           </div>
         </div>`;
@@ -9698,13 +10190,25 @@
       .vs-action-btn.vs-action-primary:hover:not(:disabled) { background: #eab308; border-color: #ca8a04; color: #18181b; }
       .vs-action-btn.vs-action-ai { background: var(--ink, #18181b); color: var(--surface, #fff); border-color: var(--ink, #18181b); }
       .vs-action-btn.vs-action-ai:hover:not(:disabled) { background: #27272a; color: #ffffff; border-color: #27272a; box-shadow: 0 4px 12px rgba(0,0,0,0.18); }
+      .vs-bd-ai-actions { display: flex; flex-direction: column; gap: 5px; }
+      .vs-action-btn.vs-action-ai-fast { padding: 6px 11px; font-size: 12px; font-weight: 700; background: var(--surface, #fff); color: var(--ink-2, #3f3f46); border: 1px dashed var(--border-strong, #d4d1c7); }
+      .vs-action-btn.vs-action-ai-fast:hover:not(:disabled) { background: var(--gold-soft, rgba(255,199,29,0.16)); border-style: solid; border-color: var(--gold-border, #eab308); color: var(--ink, #18181b); }
+      .vs-wl-modality-bar { display: flex; flex-direction: column; gap: 7px; }
+      .vs-wl-pill { border: 1px solid var(--tier-a-border, rgba(21,128,61,0.34)); font-weight: 800; }
+      .vs-agentic-pill { border: 1px solid rgba(109,40,217,0.3); font-weight: 800; }
+      .vs-wl-fallback-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 10px; background: var(--blue-soft, rgba(29,78,216,0.08)); border: 1px solid rgba(29,78,216,0.2); color: var(--ink-2, #3f3f46); font-size: 12px; line-height: 1.4; }
+      .vs-wl-insights-card { border-left: 3px solid var(--green, #15803d); }
+      .vs-score-val-wrap { display: inline-flex; align-items: baseline; gap: 2px; }
+      .vs-score-denom { font-family: var(--font-mono, monospace); font-size: 10.5px; font-weight: 600; color: var(--muted, #6b6a65); }
+      .vs-beat-wl-notes { margin-top: 8px; padding-top: 7px; border-top: 1px dashed var(--border, #e7e5df); display: flex; flex-direction: column; gap: 3px; }
       .vs-pill-purple { background: rgba(109,40,217,0.12); color: #6d28d9; border-color: rgba(109,40,217,0.28); }
+      [data-theme="dark"] .vs-pill-purple { background: rgba(167,139,250,0.16); color: #c4b5fd; border-color: rgba(196,181,253,0.34); }
       .vs-telemetry-card { border-left: 3px solid var(--blue, #1d4ed8); }
       .vs-telemetry-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
       .vs-telemetry-stat { background: var(--surface, #fff); border: 1px solid var(--border, #e7e5df); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; }
       .vs-telemetry-stat strong { font-family: var(--font-mono, monospace); font-size: 15px; color: var(--ink, #18181b); }
       .vs-telemetry-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border-strong, #d4d1c7); background: var(--surface, #fff); color: var(--ink, #18181b); font-family: var(--font-mono, monospace); font-size: 11.5px; font-weight: 700; cursor: pointer; transition: all 0.12s ease; }
-      .vs-telemetry-chip:hover { border-color: var(--gold-border, #eab308); background: var(--gold-soft, rgba(255,199,29,0.18)); }
+      .vs-telemetry-chip:hover, .vs-telemetry-chip.is-active { border-color: var(--gold-border, #eab308); background: var(--gold-soft, rgba(255,199,29,0.24)); }
       .vs-telemetry-chip.is-warn { border-color: rgba(180,83,9,0.35); background: var(--amber-soft, rgba(180,83,9,0.1)); color: var(--amber, #b45309); }
       .vs-action-btn.is-active { background: var(--green-soft, rgba(21,128,61,0.12)); border-color: var(--tier-a-border, rgba(21,128,61,0.35)); color: var(--green, #15803d); }
       .vs-action-btn kbd { font-family: var(--font-mono, monospace); font-size: 11px; padding: 1px 6px; border-radius: 5px; background: rgba(128,128,128,0.16); }
@@ -9997,6 +10501,16 @@
     renderDimensionMetersGrid,
     resolveCalibrationContext,
     renderCalibrationAndViralCard,
+    resolveBreakdownModality,
+    formatWatchListenFallbackMessage,
+    formatDeepAiProgressState,
+    renderBreakdownActionButtons,
+    renderBreakdownModalityStrip,
+    renderBreakdownMediaTelemetry,
+    renderWatchListenInsightsCard,
+    renderBreakdownTabContent,
+    openVideoBreakdown,
+    buildMarkdownBreakdown,
     formatPublicSourceBadge,
     extractSearchAlert,
     splitPublicAndWorkspaceResults,
