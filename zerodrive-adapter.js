@@ -26,18 +26,19 @@ import {
   DEFAULT_UPLOAD_CHUNK_SIZE,
   SDK_VERSION as ZERODRIVE_SDK_VERSION,
 } from '@7xsystems/zerodrive-sdk';
-import { ALLOWED_EMAILS } from './auth.js';
 import {
   IS_VERCEL,
   consumeZeroDriveOAuthState,
+  createWorkspaceMembersDocIfAbsent,
   decryptSecret,
   deleteZeroDriveConnection,
   encryptSecret,
   getEnvValue,
+  isFirestoreConfigured,
   getWorkspaceMembersDoc,
   getZeroDriveConnection,
   listZeroDriveConnections,
-  putWorkspaceMembersDoc,
+  updateWorkspaceMembersDoc,
   putZeroDriveConnection,
   putZeroDriveOAuthState,
 } from './bridge-store.js';
@@ -250,174 +251,123 @@ function normalizeListedItem(raw, rootFolder = DEFAULT_ROOT_FOLDER) {
 
 // ───────────────────────── Small-Team Workspace Membership (<= 20) ─────────────────────────
 
+// Only the verified primary owner can initialize a new canonical workspace.
+function isKnownBootstrapWorkspace(rawWorkspaceId, wsId) {
+  const raw = String(rawWorkspaceId || 'aisimple');
+  return raw === wsId && /^[a-z0-9][a-z0-9_-]{0,95}$/.test(raw);
+}
 function buildDefaultMembers(caller) {
-  const nowIso = new Date().toISOString();
-  const members = [];
-  const seen = new Set();
-  for (const email of ALLOWED_EMAILS) {
-    const lower = email.toLowerCase();
-    if (!seen.has(lower)) {
-      seen.add(lower);
-      members.push({
-        uid:
-          lower === 'andrew@aisimple.co'
-            ? 'owner_primary'
-            : `allow_${crypto.createHash('sha1').update(lower).digest('hex').slice(0, 8)}`,
-        email: lower,
-        role: members.length === 0 ? 'owner' : 'editor',
-        addedAt: nowIso,
-      });
-    }
+  return [{
+    uid: String(caller.userId),
+    email: caller.emailVerified === true ? String(caller.email || '').trim().toLowerCase() : '',
+    role: 'owner',
+    addedAt: new Date().toISOString(),
+  }];
+}
+
+// Resolve against the specific document being updated, not a previous read.
+function membershipFromDoc(wsId, caller, doc) {
+  if (!doc || !Array.isArray(doc.members) || !doc.members.length) {
+    throw new ZeroDriveStorageError(503, { code: 'invalid_workspace_members', message: 'Workspace membership data is invalid.' });
   }
-  if (!IS_VERCEL) {
-    members.push({
-      uid: 'local_owner',
-      email: 'local@outlier.lab',
-      role: 'owner',
-      addedAt: nowIso,
-    });
+  const callerEmail = String(caller.email || '').trim().toLowerCase();
+  const callerUid = String(caller.userId || '').trim();
+  let match = doc.members.find((m) => callerUid && m.uid === callerUid);
+  if (!match && caller.emailVerified === true && callerEmail) {
+    match = doc.members.find((m) => /^(owner_primary$|allow_|invite_)/.test(String(m.uid || '')) && String(m.email || '').toLowerCase() === callerEmail);
   }
-  if (caller?.email) {
-    const lower = caller.email.toLowerCase();
-    const existing = members.find((m) => m.email === lower);
-    if (existing && caller.userId && existing.uid.startsWith('allow_')) {
-      existing.uid = caller.userId;
-    } else if (!existing && (!IS_VERCEL || ALLOWED_EMAILS.has(lower))) {
-      members.push({
-        uid: caller.userId || `usr_${crypto.randomBytes(4).toString('hex')}`,
-        email: lower,
-        role: 'owner',
-        addedAt: nowIso,
-      });
-    }
+  if (!match && !IS_VERCEL && caller.provider === 'local') {
+    match = { uid: 'local_owner', email: 'local@outlier.lab', role: 'owner', addedAt: new Date().toISOString() };
   }
-  return members.slice(0, MAX_WORKSPACE_MEMBERS);
+  if (!match) {
+    throw new ZeroDriveStorageError(403, { code: 'not_workspace_member', message: `Your account is not a member of workspace "${wsId}". Ask a workspace owner to invite you (up to ${MAX_WORKSPACE_MEMBERS} teammates).` });
+  }
+  let changed = false;
+  if (callerUid && match.uid !== callerUid && (match.uid === 'owner_primary' || String(match.uid || '').startsWith('allow_') || String(match.uid || '').startsWith('invite_'))) {
+    match.uid = callerUid;
+    doc.updatedAt = new Date().toISOString();
+    changed = true;
+  }
+  return { changed, membership: { ok: true, workspaceId: wsId, role: match.role || 'editor', memberCount: doc.members.length, maxMembers: MAX_WORKSPACE_MEMBERS, members: doc.members } };
 }
 
 export async function ensureWorkspaceMember(workspaceId, caller) {
   const wsId = safeWorkspaceId(workspaceId);
   if (!caller || !caller.userId) {
-    throw new ZeroDriveStorageError(401, {
-      code: 'unauthenticated',
-      message: 'Sign in required to access workspace storage.',
-    });
+    throw new ZeroDriveStorageError(401, { code: 'unauthenticated', message: 'Sign in required to access workspace storage.' });
   }
-
+  if (IS_VERCEL && !isFirestoreConfigured()) {
+    throw new ZeroDriveStorageError(503, { code: 'workspace_storage_unavailable', message: 'Durable workspace membership storage is not configured.' });
+  }
   let doc = await getWorkspaceMembersDoc(wsId);
-  if (!doc || !Array.isArray(doc.members) || !doc.members.length) {
-    doc = {
-      workspaceId: wsId,
-      maxMembers: MAX_WORKSPACE_MEMBERS,
-      members: buildDefaultMembers(caller),
-      updatedAt: new Date().toISOString(),
-    };
-    await putWorkspaceMembersDoc(wsId, doc).catch(() => {});
+  if (doc === null) {
+    const verifiedPrimaryOwner = caller.emailVerified === true && String(caller.email || '').trim().toLowerCase() === 'andrew@aisimple.co';
+    const localOwner = !IS_VERCEL && caller.provider === 'local' && caller.userId === 'local_owner';
+    if (!isKnownBootstrapWorkspace(workspaceId, wsId) || (!verifiedPrimaryOwner && !localOwner)) {
+      throw new ZeroDriveStorageError(403, { code: 'not_workspace_member', message: 'Workspace membership is required.' });
+    }
+    const initial = { workspaceId: wsId, maxMembers: MAX_WORKSPACE_MEMBERS, members: buildDefaultMembers(caller), updatedAt: new Date().toISOString() };
+    doc = await createWorkspaceMembersDocIfAbsent(wsId, initial);
+    if (!doc) doc = await getWorkspaceMembersDoc(wsId);
   }
-
-  const callerEmail = String(caller.email || '').trim().toLowerCase();
-  const callerUid = String(caller.userId || '').trim();
-  let match = doc.members.find(
-    (m) => (callerUid && m.uid === callerUid) || (callerEmail && String(m.email || '').toLowerCase() === callerEmail)
-  );
-
-  // Local dev owner is always authorized on localhost (never on Vercel)
-  if (!match && !IS_VERCEL && caller.provider === 'local') {
-    match = { uid: 'local_owner', email: 'local@outlier.lab', role: 'owner', addedAt: new Date().toISOString() };
-  }
-
-  // Bind Clerk userId to an allowlisted email entry on first authenticated call
-  if (match && callerUid && match.uid !== callerUid && (match.uid === 'owner_primary' || match.uid.startsWith('allow_'))) {
-    match.uid = callerUid;
-    doc.updatedAt = new Date().toISOString();
-    await putWorkspaceMembersDoc(wsId, doc).catch(() => {});
-  }
-
-  if (!match) {
-    throw new ZeroDriveStorageError(403, {
-      code: 'not_workspace_member',
-      message: `Your account is not a member of workspace "${wsId}". Ask a workspace owner to invite you (up to ${MAX_WORKSPACE_MEMBERS} teammates).`,
-    });
-  }
-
-  return {
-    ok: true,
-    workspaceId: wsId,
-    role: match.role || 'editor',
-    memberCount: doc.members.length,
-    maxMembers: MAX_WORKSPACE_MEMBERS,
-    members: doc.members,
-  };
+  const current = membershipFromDoc(wsId, caller, doc);
+  if (!current.changed) return current.membership;
+  // Binding is also an RMW: retry and reauthorize if an invite was revoked.
+  return updateWorkspaceMembersDoc(wsId, (fresh) => {
+    const next = membershipFromDoc(wsId, caller, fresh);
+    return { doc: next.changed ? fresh : null, result: next.membership };
+  });
 }
 
 export async function addWorkspaceMember(workspaceId, caller, { email, uid = '', role = 'editor' }) {
-  const membership = await ensureWorkspaceMember(workspaceId, caller);
-  if (membership.role !== 'owner' && membership.role !== 'editor') {
-    throw new ZeroDriveStorageError(403, {
-      code: 'insufficient_role',
-      message: 'Only workspace owners or editors can add teammates.',
-    });
-  }
+  const initial = await ensureWorkspaceMember(workspaceId, caller);
   const cleanEmail = String(email || '').trim().toLowerCase();
   if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     throw new ZeroDriveStorageError(400, { code: 'invalid_email', message: 'Provide a valid teammate email address.' });
   }
   const safeRole = ['owner', 'editor', 'viewer'].includes(role) ? role : 'editor';
-  const members = [...membership.members];
-  const existing = members.find((m) => String(m.email || '').toLowerCase() === cleanEmail);
-  if (existing) {
-    existing.role = safeRole;
-    if (uid) existing.uid = String(uid).trim();
-  } else {
-    if (members.length >= MAX_WORKSPACE_MEMBERS) {
-      throw new ZeroDriveStorageError(400, {
-        code: 'workspace_member_limit',
-        maxMembers: MAX_WORKSPACE_MEMBERS,
-        message: `Workspace "${membership.workspaceId}" has reached the ${MAX_WORKSPACE_MEMBERS}-teammate limit for Small-Team ZeroDrive SQL.`,
-      });
+  return updateWorkspaceMembersDoc(initial.workspaceId, (doc) => {
+    const { membership } = membershipFromDoc(initial.workspaceId, caller, doc);
+    if (membership.role !== 'owner' && membership.role !== 'editor') {
+      throw new ZeroDriveStorageError(403, { code: 'insufficient_role', message: 'Only workspace owners or editors can add teammates.' });
     }
-    members.push({
-      uid: String(uid || `invite_${crypto.randomBytes(4).toString('hex')}`),
-      email: cleanEmail,
-      role: safeRole,
-      addedAt: new Date().toISOString(),
-    });
-  }
-  const updated = {
-    workspaceId: membership.workspaceId,
-    maxMembers: MAX_WORKSPACE_MEMBERS,
-    members,
-    updatedAt: new Date().toISOString(),
-  };
-  await putWorkspaceMembersDoc(membership.workspaceId, updated);
-  return { ok: true, workspaceId: membership.workspaceId, memberCount: members.length, maxMembers: MAX_WORKSPACE_MEMBERS, members };
+    const members = membership.members;
+    const existing = members.find((m) => String(m.email || '').toLowerCase() === cleanEmail);
+    if (membership.role !== 'owner' && (safeRole === 'owner' || existing?.role === 'owner')) {
+      throw new ZeroDriveStorageError(403, { code: 'insufficient_role', message: 'Only workspace owners can assign or change owner roles.' });
+    }
+    if (existing?.role === 'owner' && safeRole !== 'owner' && members.filter((m) => m.role === 'owner').length === 1) {
+      throw new ZeroDriveStorageError(400, { code: 'last_owner', message: 'Workspace must keep at least one owner.' });
+    }
+    if (existing) {
+      existing.role = safeRole;
+      if (uid) existing.uid = String(uid).trim();
+    } else {
+      if (members.length >= MAX_WORKSPACE_MEMBERS) {
+        throw new ZeroDriveStorageError(400, { code: 'workspace_member_limit', maxMembers: MAX_WORKSPACE_MEMBERS, message: `Workspace "${membership.workspaceId}" has reached the ${MAX_WORKSPACE_MEMBERS}-teammate limit for Small-Team ZeroDrive SQL.` });
+      }
+      members.push({ uid: String(uid || `invite_${crypto.randomBytes(4).toString('hex')}`), email: cleanEmail, role: safeRole, addedAt: new Date().toISOString() });
+    }
+    const updated = { ...doc, workspaceId: membership.workspaceId, maxMembers: MAX_WORKSPACE_MEMBERS, members, updatedAt: new Date().toISOString() };
+    return { doc: updated, result: { ok: true, workspaceId: membership.workspaceId, memberCount: members.length, maxMembers: MAX_WORKSPACE_MEMBERS, members } };
+  });
 }
 
 export async function removeWorkspaceMember(workspaceId, caller, target) {
-  const membership = await ensureWorkspaceMember(workspaceId, caller);
-  if (membership.role !== 'owner') {
-    throw new ZeroDriveStorageError(403, {
-      code: 'insufficient_role',
-      message: 'Only a workspace owner can remove teammates.',
-    });
-  }
-  const needle = String(target || '').trim().toLowerCase();
-  const remaining = membership.members.filter(
-    (m) => String(m.uid || '').toLowerCase() !== needle && String(m.email || '').toLowerCase() !== needle
-  );
-  if (!remaining.some((m) => m.role === 'owner')) {
-    throw new ZeroDriveStorageError(400, {
-      code: 'last_owner',
-      message: 'Workspace must keep at least one owner.',
-    });
-  }
-  const updated = {
-    workspaceId: membership.workspaceId,
-    maxMembers: MAX_WORKSPACE_MEMBERS,
-    members: remaining,
-    updatedAt: new Date().toISOString(),
-  };
-  await putWorkspaceMembersDoc(membership.workspaceId, updated);
-  return { ok: true, workspaceId: membership.workspaceId, memberCount: remaining.length, maxMembers: MAX_WORKSPACE_MEMBERS, members: remaining };
+  const initial = await ensureWorkspaceMember(workspaceId, caller);
+  return updateWorkspaceMembersDoc(initial.workspaceId, (doc) => {
+    const { membership } = membershipFromDoc(initial.workspaceId, caller, doc);
+    if (membership.role !== 'owner') {
+      throw new ZeroDriveStorageError(403, { code: 'insufficient_role', message: 'Only a workspace owner can remove teammates.' });
+    }
+    const needle = String(target || '').trim().toLowerCase();
+    const remaining = membership.members.filter((m) => String(m.uid || '').toLowerCase() !== needle && String(m.email || '').toLowerCase() !== needle);
+    if (!remaining.some((m) => m.role === 'owner')) {
+      throw new ZeroDriveStorageError(400, { code: 'last_owner', message: 'Workspace must keep at least one owner.' });
+    }
+    const updated = { ...doc, workspaceId: membership.workspaceId, maxMembers: MAX_WORKSPACE_MEMBERS, members: remaining, updatedAt: new Date().toISOString() };
+    return { doc: updated, result: { ok: true, workspaceId: membership.workspaceId, memberCount: remaining.length, maxMembers: MAX_WORKSPACE_MEMBERS, members: remaining } };
+  });
 }
 
 // ───────────────────────── OAuth 2.0 + PKCE (S256) via @7xsystems/zerodrive-sdk ─────────────────────────

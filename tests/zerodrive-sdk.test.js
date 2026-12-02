@@ -27,10 +27,15 @@ const {
   verifyWebhookSignature,
 } = await import('../zerodrive-adapter.js');
 
-const { encryptSecret, putZeroDriveConnection, deleteZeroDriveConnection } = await import('../bridge-store.js');
+const { encryptSecret, putZeroDriveConnection, deleteZeroDriveConnection, putWorkspaceMembersDoc } = await import('../bridge-store.js');
 
 const TEST_WS = 'sdk_unit_test_ws';
 const TEST_CALLER = { userId: 'local_owner', email: 'local@outlier.lab', provider: 'local' };
+
+// Membership must exist explicitly; unknown workspaces cannot self-bootstrap.
+test.before(async () => {
+  await putWorkspaceMembersDoc(TEST_WS, { members: [{ uid: TEST_CALLER.userId, email: TEST_CALLER.email, role: 'owner' }] });
+});
 
 test('1. Official @7xsystems/zerodrive-sdk constants & _APPS/OutlierLab default folder', () => {
   assert.equal(DEFAULT_ROOT_FOLDER, '_APPS/OutlierLab');
@@ -201,4 +206,73 @@ test('4. ZeroDriveStorageAdapter calls live SDK REST paths & maps 507 quota_exce
       } catch {}
     }
   }
+});
+
+// Bootstrap tests run in disposable copies, never touching the real membership store.
+test('verified primary and local owner can initialize canonical workspaces, without implicit teammates', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const os = await import('node:os');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ol-workspace-bootstrap-'));
+  try {
+    for (const file of (await fs.readdir(process.cwd())).filter(f => f.endsWith('.js') || f === 'package.json' || f === 'firebase-applet-config.json')) await fs.copyFile(file, path.join(dir, file));
+    await fs.symlink(path.join(process.cwd(), 'node_modules'), path.join(dir, 'node_modules'));
+    const code = `
+      import assert from 'node:assert/strict';
+      import {ensureWorkspaceMember} from './zerodrive-adapter.js';
+      import {getWorkspaceMembersDoc} from './bridge-store.js';
+      const owner={userId:'primary-uid',email:'andrew@aisimple.co',emailVerified:true,provider:'clerk'};
+      const nonowner={userId:'other-uid',email:'other@example.test',emailVerified:true,provider:'clerk'};
+      await assert.rejects(ensureWorkspaceMember('CLICKABLE-IMPACT',owner), e=>e.status===403);
+      await assert.rejects(ensureWorkspaceMember('unknown-team',nonowner), e=>e.status===403);
+      await assert.rejects(ensureWorkspaceMember('clickable-impact',nonowner), e=>e.status===403);
+      await assert.rejects(ensureWorkspaceMember('clickable-impact',{...owner,emailVerified:false}), e=>e.status===403);
+      let result=await ensureWorkspaceMember('clickable-impact',owner);assert.equal(result.role,'owner');
+      let doc=await getWorkspaceMembersDoc('clickable-impact');assert.equal(doc.members.length,1);assert.equal(doc.members[0].uid,'primary-uid');
+      await assert.rejects(ensureWorkspaceMember('clickable-impact',nonowner), e=>e.status===403);
+      result=await ensureWorkspaceMember('unknown-team',owner);assert.equal(result.role,'owner');
+      result=await ensureWorkspaceMember('custom-approved',owner);assert.equal(result.role,'owner');
+      doc=await getWorkspaceMembersDoc('custom-approved');assert.equal(doc.members.length,1);assert.equal(doc.members[0].uid,'primary-uid');
+      result=await ensureWorkspaceMember('aisimple',{userId:'local_owner',email:'local@outlier.lab',provider:'local',emailVerified:false});assert.equal(result.role,'owner');
+      doc=await getWorkspaceMembersDoc('aisimple');assert.equal(doc.members.length,1);assert.equal(doc.members[0].uid,'local_owner');
+    `;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: dir, env: {PATH:process.env.PATH,HOME:dir,OUTLIER_BOOTSTRAP_WORKSPACES:'custom-approved'}, encoding:'utf8', timeout:30000 });
+    assert.equal(result.status,0,`${result.stdout}\n${result.stderr}`);
+  } finally { await fs.rm(dir, {recursive:true,force:true}); }
+});
+
+test('concurrent provisioning reloads the winning membership and never overwrites it', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const os = await import('node:os');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ol-workspace-race-'));
+  try {
+    for (const file of (await fs.readdir(process.cwd())).filter(f => f.endsWith('.js') || f === 'package.json' || f === 'firebase-applet-config.json')) await fs.copyFile(file, path.join(dir, file));
+    await fs.symlink(path.join(process.cwd(), 'node_modules'), path.join(dir, 'node_modules'));
+    const code = `
+      import assert from 'node:assert/strict';import crypto from 'node:crypto';
+      const {privateKey}=crypto.generateKeyPairSync('rsa',{modulusLength:2048});
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON=JSON.stringify({client_email:'test@example.test',private_key:privateKey.export({type:'pkcs8',format:'pem'}),project_id:'test'});
+      let gets=0,patches=0;
+      globalThis.fetch=async(url,opts={})=>{
+        url=String(url); if(url.includes('oauth2.googleapis.com'))return Response.json({access_token:'mock',expires_in:3600});
+        assert.ok(url.includes('_workspace_members'));
+        if(opts.method==='PATCH'){patches++;assert.match(url,/currentDocument.exists=false/);return new Response('already exists',{status:412});}
+        gets++;if(gets===1)return new Response('',{status:404});
+        return Response.json({fields:{members:{arrayValue:{values:[{mapValue:{fields:{uid:{stringValue:'another-owner'},email:{stringValue:'another@example.test'},role:{stringValue:'owner'}}}}]}}}});
+      };
+      const {ensureWorkspaceMember}=await import('./zerodrive-adapter.js');
+      await assert.rejects(ensureWorkspaceMember('clickable-impact',{userId:'primary-uid',email:'andrew@aisimple.co',emailVerified:true,provider:'clerk'}),e=>e.status===403);
+      assert.equal(patches,1);assert.equal(gets,2);
+    `;
+    const result=spawnSync(process.execPath,['--input-type=module','-e',code],{cwd:dir,env:{PATH:process.env.PATH,HOME:dir,VERCEL:'1'},encoding:'utf8',timeout:30000});
+    assert.equal(result.status,0,`${result.stdout}\n${result.stderr}`);
+  } finally {await fs.rm(dir,{recursive:true,force:true});}
+});
+
+test('Vercel cannot initialize workspace membership without durable storage', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';import {ensureWorkspaceMember} from './zerodrive-adapter.js';
+    await assert.rejects(ensureWorkspaceMember('clickable-impact',{userId:'owner',email:'andrew@aisimple.co',emailVerified:true,provider:'clerk'}),e=>e.status===503 && e.payload.code==='workspace_storage_unavailable');
+  `], {cwd:process.cwd(),env:{PATH:process.env.PATH,VERCEL:'1'},encoding:'utf8',timeout:30000});
+  assert.equal(result.status,0,`${result.stdout}\n${result.stderr}`);
 });

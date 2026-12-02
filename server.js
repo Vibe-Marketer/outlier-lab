@@ -60,7 +60,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const HOST = '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1';
 
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const BRAINS_DIR = path.join(__dirname, 'data', 'brains');
@@ -98,22 +98,24 @@ function getClerkBackendClient() {
   return _clerkBackendClient;
 }
 
-async function resolveClerkEmail(client, userId) {
+export async function resolveClerkIdentity(client, userId) {
   const hit = _clerkEmailCache.get(userId);
-  if (hit && hit.expires > Date.now()) return hit.email;
+  if (hit && hit.expires > Date.now()) return hit.identity;
   try {
     const user = await client.users.getUser(userId);
     const primary = user.emailAddresses.find((e) => e.id === user.primaryEmailAddressId);
     const email = String(primary?.emailAddress || '').trim().toLowerCase();
+    const emailVerified = Boolean(email && primary?.verification?.status === 'verified');
+    const identity = { email: emailVerified ? email : '', emailVerified };
     if (_clerkEmailCache.size > 128) _clerkEmailCache.clear();
-    _clerkEmailCache.set(userId, { email, expires: Date.now() + 60_000 });
-    return email;
+    _clerkEmailCache.set(userId, { identity, expires: Date.now() + 60_000 });
+    return identity;
   } catch {
-    return '';
+    return { email: '', emailVerified: false };
   }
 }
 
-async function verifyFirebaseIdToken(idToken) {
+export async function verifyFirebaseIdToken(idToken) {
   const clean = String(idToken || '').trim();
   if (!clean || clean.length < 40) return null;
   try {
@@ -132,9 +134,12 @@ async function verifyFirebaseIdToken(idToken) {
     const data = await res.json().catch(() => ({}));
     const user = Array.isArray(data.users) ? data.users[0] : null;
     if (!user?.localId) return null;
+    const email = String(user.email || '').trim().toLowerCase();
+    const emailVerified = Boolean(email && user.emailVerified === true);
     return {
       userId: String(user.localId),
-      email: String(user.email || '').trim().toLowerCase(),
+      email: emailVerified ? email : '',
+      emailVerified,
       provider: 'firebase',
     };
   } catch {
@@ -162,8 +167,8 @@ async function resolveAuthenticatedCaller(req) {
       });
       const auth = state.toAuth();
       if (state.isAuthenticated && auth?.userId) {
-        const email = await resolveClerkEmail(clerk, auth.userId);
-        return { userId: auth.userId, email, provider: 'clerk' };
+        const identity = await resolveClerkIdentity(clerk, auth.userId);
+        return { userId: auth.userId, ...identity, provider: 'clerk' };
       }
     } catch {}
   }
@@ -177,7 +182,7 @@ async function resolveAuthenticatedCaller(req) {
 
   // 3. Localhost development fallback when Clerk env is unset
   if (!IS_VERCEL && !clerk) {
-    return { userId: 'local_owner', email: 'local@outlier.lab', provider: 'local' };
+    return { userId: 'local_owner', email: 'local@outlier.lab', emailVerified: false, provider: 'local' };
   }
   return null;
 }
@@ -329,8 +334,15 @@ app.get('/api/bridge/script', (_req, res) => {
 });
 
 app.post('/api/bridge/pair', async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   try {
     const ctx = await resolveAiRequestContext(req);
+    if (!ctx.caller?.userId) {
+      return res.status(401).json({ ok: false, code: 'unauthenticated', message: 'Sign in required to pair a bridge.' });
+    }
+    if (!ctx.isWorkspaceMember) {
+      return res.status(403).json({ ok: false, code: 'not_workspace_member', message: 'Workspace membership is required to pair a bridge.' });
+    }
     const deviceLabel = String(req.body?.deviceLabel || '').trim();
     const origin = resolveRequestOrigin(req);
     const pairing = await createPairingCode(deviceLabel, origin, {
@@ -472,6 +484,14 @@ async function videoTeamAccess(req, { requireExplicitScope = false } = {}) {
     if (await isApprovedVideoTeamRequest(clerk, request)) return { ok: true };
   } catch {}
   return { ok: false, status: 403, message: 'Not authorized for the aisimple team.' };
+}
+// Preserve legacy env-only extraction outside the team scope, but never turn
+// a failed team authorization/origin check into a paid environment fallback.
+export async function videoCredentialOptions(req) {
+  const scopes = [req.body?.workspaceId, req.body?.workspace, req.query?.workspaceId, req.query?.workspace];
+  if (!scopes.some(scope => scope === 'aisimple')) return { useTeamCredentials: false, disableProviderCredentials: false };
+  const access = await videoTeamAccess(req, { requireExplicitScope: true });
+  return { useTeamCredentials: access.ok, disableProviderCredentials: !access.ok };
 }
 async function authorizeVideoTeam(req, res) {
   res.set('Cache-Control', 'private, no-store');
@@ -2077,7 +2097,7 @@ app.post('/api/videos/analyze', async (req, res) => {
   let fetched = {};
   if (!manualTranscript || req.body?.autoFetch !== false) {
     try {
-      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true, useTeamCredentials: (await videoTeamAccess(req, { requireExplicitScope: true })).ok });
+      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true, ...(await videoCredentialOptions(req)) });
     } catch (err) {
       fetched = { fetchDiagnostics: 'Video extraction failed.' };
     }
@@ -2195,7 +2215,7 @@ app.post('/api/videos/transcribe', async (req, res) => {
     transcriptSource = 'manual';
   } else {
     try {
-      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true, useTeamCredentials: (await videoTeamAccess(req, { requireExplicitScope: true })).ok });
+      fetched = await fetchSingleVideo(cleanUrl, { platform, enrichStats: true, ...(await videoCredentialOptions(req)) });
     } catch (err) {
       fetched = { fetchDiagnostics: 'Video extraction failed.' };
     }

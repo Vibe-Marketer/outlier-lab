@@ -25,8 +25,7 @@ import {
   putPairing,
   resolveScopedKeyInfo,
   safeScopeId,
-  saveUserAiConfigDoc,
-  saveWorkspaceAiConfigDoc,
+  updateScopedAiConfigDoc,
 } from './bridge-store.js';
 
 export class AiConfigError extends Error {
@@ -523,70 +522,63 @@ export async function saveAiConfig(
   }
 
   const scopeId = safeScope === 'workspace' ? wsId : userId;
-  const currentDoc =
-    safeScope === 'workspace' ? await loadWorkspaceAiConfigDoc(wsId) : await loadUserAiConfigDoc(userId);
-  const baseRouting = normalizeRoutingConfig(
-    currentDoc.routing && Object.keys(currentDoc.routing).length ? currentDoc.routing : existingFallbackRouting
-  );
+  // Complete the secondary read before any write.
+  const otherDoc = safeScope === 'workspace' ? {} : isWorkspaceMember ? await loadWorkspaceAiConfigDoc(wsId) : {};
+  const savedDoc = await updateScopedAiConfigDoc(safeScope, scopeId, async (currentDoc) => {
+    const baseRouting = normalizeRoutingConfig(
+      currentDoc.routing && Object.keys(currentDoc.routing).length ? currentDoc.routing : existingFallbackRouting
+    );
 
-  const hasRoutingFields =
-    body &&
-    typeof body === 'object' &&
-    (body.mode !== undefined ||
-      body.fallbackOrder !== undefined ||
-      body.providers !== undefined ||
-      body.modalityDefaults !== undefined);
+    const hasRoutingFields =
+      body &&
+      typeof body === 'object' &&
+      (body.mode !== undefined ||
+        body.fallbackOrder !== undefined ||
+        body.providers !== undefined ||
+        body.modalityDefaults !== undefined);
 
-  const mergedRoutingInput = hasRoutingFields
-    ? {
-        mode: body.mode !== undefined ? body.mode : baseRouting.mode,
-        fallbackOrder: body.fallbackOrder !== undefined ? body.fallbackOrder : baseRouting.fallbackOrder,
-        providers: {
-          ...baseRouting.providers,
-          ...(body.providers && typeof body.providers === 'object' ? body.providers : {}),
-        },
-        modalityDefaults: {
-          ...baseRouting.modalityDefaults,
-          ...(body.modalityDefaults && typeof body.modalityDefaults === 'object' ? body.modalityDefaults : {}),
-        },
+    const mergedRoutingInput = hasRoutingFields
+      ? {
+          mode: body.mode !== undefined ? body.mode : baseRouting.mode,
+          fallbackOrder: body.fallbackOrder !== undefined ? body.fallbackOrder : baseRouting.fallbackOrder,
+          providers: {
+            ...baseRouting.providers,
+            ...(body.providers && typeof body.providers === 'object' ? body.providers : {}),
+          },
+          modalityDefaults: {
+            ...baseRouting.modalityDefaults,
+            ...(body.modalityDefaults && typeof body.modalityDefaults === 'object' ? body.modalityDefaults : {}),
+          },
+        }
+      : baseRouting;
+
+    const routing = normalizeRoutingConfig(mergedRoutingInput);
+    const encryptedKeys = { ...(currentDoc.encryptedKeys || {}) };
+
+    if (Array.isArray(body?.clearKeys)) {
+      for (const rawId of body.clearKeys) {
+        const keyId = canonicalCloudKeyId(rawId);
+        if (keyId) delete encryptedKeys[keyId];
       }
-    : baseRouting;
-
-  const routing = normalizeRoutingConfig(mergedRoutingInput);
-  const encryptedKeys = { ...(currentDoc.encryptedKeys || {}) };
-
-  if (Array.isArray(body?.clearKeys)) {
-    for (const rawId of body.clearKeys) {
-      const keyId = canonicalCloudKeyId(rawId);
-      if (keyId) delete encryptedKeys[keyId];
     }
-  }
 
-  if (body?.apiKeys && typeof body.apiKeys === 'object') {
-    for (const [rawId, rawVal] of Object.entries(body.apiKeys)) {
-      const keyId = canonicalCloudKeyId(rawId);
-      if (!keyId) continue;
-      if (rawVal === null || rawVal === '') continue;
-      const clean = String(rawVal).trim();
-      if (!clean || clean.includes('••••')) continue;
-      // Bind AES-256-GCM ciphertext strictly to (scope, scopeId, providerId) via AAD
-      const aad = buildKeyAad(safeScope, scopeId, keyId);
-      const enc = encryptSecret(clean, aad);
-      if (enc) encryptedKeys[keyId] = enc;
+    if (body?.apiKeys && typeof body.apiKeys === 'object') {
+      for (const [rawId, rawVal] of Object.entries(body.apiKeys)) {
+        const keyId = canonicalCloudKeyId(rawId);
+        if (!keyId) continue;
+        if (rawVal === null || rawVal === '') continue;
+        const clean = String(rawVal).trim();
+        if (!clean || clean.includes('••••')) continue;
+        // Bind AES-256-GCM ciphertext strictly to (scope, scopeId, providerId) via AAD
+        const aad = buildKeyAad(safeScope, scopeId, keyId);
+        const enc = encryptSecret(clean, aad);
+        if (enc) encryptedKeys[keyId] = enc;
+      }
     }
-  }
 
-  const savedDoc =
-    safeScope === 'workspace'
-      ? await saveWorkspaceAiConfigDoc(wsId, { routing, encryptedKeys })
-      : await saveUserAiConfigDoc(userId, { routing, encryptedKeys });
-
-  const otherDoc =
-    safeScope === 'workspace'
-      ? {}
-      : isWorkspaceMember
-        ? await loadWorkspaceAiConfigDoc(wsId)
-        : {};
+    return { routing, encryptedKeys };
+  });
+  const routing = savedDoc.routing;
 
   const keys = buildScopedMaskedKeysSummary({
     userDoc: safeScope === 'user' ? savedDoc : {},

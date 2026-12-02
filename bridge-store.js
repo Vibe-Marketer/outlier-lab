@@ -362,25 +362,36 @@ function docToObject(doc) {
   return out;
 }
 
-async function fsGetDoc(collection, docId, { requireFields = false } = {}) {
+async function fsGetDoc(collection, docId, { requireFields = false, includeVersion = false } = {}) {
   const token = await getFirestoreAccessToken();
   const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (res.status === 404) return null;
+  if (res.status === 404) return includeVersion ? { data: null, version: null } : null;
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error(`Firestore GET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`);
   }
   const doc = await res.json();
   if (requireFields && (!doc || !doc.fields || typeof doc.fields !== 'object' || Array.isArray(doc.fields))) throw new Error('Invalid Firestore document.');
-  return docToObject(doc);
+  const data = docToObject(doc);
+  if (includeVersion) {
+    if (typeof doc.updateTime !== 'string' || !doc.updateTime) throw new Error('Firestore document is missing updateTime.');
+    return { data, version: doc.updateTime };
+  }
+  return data;
 }
 
-async function fsSetDoc(collection, docId, data) {
+class FirestoreConflictError extends Error {}
+
+async function fsSetDoc(collection, docId, data, { precondition } = {}) {
   const token = await getFirestoreAccessToken();
-  const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
+  let url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
+  if (precondition !== undefined) {
+    const query = new URLSearchParams(precondition === null ? { 'currentDocument.exists': 'false' } : { 'currentDocument.updateTime': precondition });
+    url += `?${query}`;
+  }
   const fields = {};
   for (const [k, v] of Object.entries(data || {})) {
     if (v !== undefined) fields[k] = toFsValue(v);
@@ -395,7 +406,11 @@ async function fsSetDoc(collection, docId, data) {
   });
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
-    throw new Error(`Firestore SET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`);
+    let status = '';
+    try { status = JSON.parse(txt)?.error?.status || ''; } catch {}
+    const message = `Firestore SET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`;
+    if (precondition !== undefined && (res.status === 409 || res.status === 412 || (res.status === 404 && precondition !== null) || (res.status === 400 && status === 'FAILED_PRECONDITION'))) throw new FirestoreConflictError(message);
+    throw new Error(message);
   }
   return data;
 }
@@ -445,6 +460,24 @@ function serializeFileOp(fn) {
   const next = _fileWriteChain.then(fn, fn);
   _fileWriteChain = next.catch(() => {});
   return next;
+}
+
+// Atomic mkdir coordinates separate local Node processes as well as requests.
+// Never break a stale lock automatically: doing so could permit lost writes.
+async function withLocalFileLock(filePath, operation) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const lock = filePath + '.lock';
+  let acquired = false;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try { await fs.mkdir(lock); acquired = true; break; }
+    catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  if (!acquired) throw new Error('Timed out acquiring local storage lock.');
+  try { return await operation(); }
+  finally { await fs.rmdir(lock); }
 }
 
 async function readJsonFile(filePath, fallback) {
@@ -697,12 +730,51 @@ export function buildKeyAad(scope, scopeId, providerId) {
   return `${scope}:${safeScopeId(scopeId)}:${String(providerId || '').trim().toLowerCase()}`;
 }
 
+// The mutator runs again against a fresh document on a Firestore conflict.
+// Local read and write share the same queue as all other local file writes.
+export async function updateScopedAiConfigDoc(scope, scopeId, mutator) {
+  const isWorkspace = scope === 'workspace';
+  const id = safeScopeId(scopeId, isWorkspace ? 'aisimple' : '');
+  if (!id) throw new Error('Authenticated userId is required for user-scoped AI config.');
+  const collection = isWorkspace ? '_workspace_ai_configs' : '_user_ai_configs';
+  const idField = isWorkspace ? 'workspaceId' : 'userId';
+  const file = isWorkspace ? WORKSPACE_AI_CONFIGS_FILE : USER_AI_CONFIGS_FILE;
+  const payloadFor = async (current) => {
+    const next = await mutator(current);
+    return { [idField]: id, routing: next.routing || {}, encryptedKeys: next.encryptedKeys || {}, updatedAt: new Date().toISOString() };
+  };
+  if (isFirestoreConfigured()) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { data, version } = await fsGetDoc(collection, id, { requireFields: true, includeVersion: true });
+      const payload = await payloadFor(data ?? {});
+      try {
+        return await fsSetDoc(collection, id, payload, { precondition: version });
+      } catch (err) {
+        if (!(err instanceof FirestoreConflictError) || attempt === 4) throw err;
+      }
+    }
+  }
+  return serializeFileOp(() => withLocalFileLock(file, async () => {
+    let all;
+    try {
+      all = JSON.parse(await fs.readFile(file, 'utf8'));
+      if (!all || typeof all !== 'object' || Array.isArray(all)) throw new Error('Invalid local AI config document.');
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      all = {};
+    }
+    const payload = await payloadFor(all[id] || {});
+    all[id] = payload;
+    await writeJsonFileAtomic(file, all);
+    return payload;
+  }));
+}
+
 export async function loadUserAiConfigDoc(userId) {
   const safeUid = safeScopeId(userId, '');
   if (!safeUid) return {};
   if (isFirestoreConfigured()) {
-    const doc = await fsGetDoc('_user_ai_configs', safeUid).catch(() => null);
-    if (doc && typeof doc === 'object') return doc;
+    return (await fsGetDoc('_user_ai_configs', safeUid, { requireFields: true })) ?? {};
   }
   const all = await readJsonFile(USER_AI_CONFIGS_FILE, {});
   const hit = all[safeUid];
@@ -722,19 +794,18 @@ export async function saveUserAiConfigDoc(userId, doc) {
     await fsSetDoc('_user_ai_configs', safeUid, payload);
     return payload;
   }
-  await serializeFileOp(async () => {
+  await serializeFileOp(() => withLocalFileLock(USER_AI_CONFIGS_FILE, async () => {
     const all = await readJsonFile(USER_AI_CONFIGS_FILE, {});
     all[safeUid] = payload;
     await writeJsonFileAtomic(USER_AI_CONFIGS_FILE, all);
-  });
+  }));
   return payload;
 }
 
 export async function loadWorkspaceAiConfigDoc(workspaceId) {
   const safeWs = safeScopeId(workspaceId, 'aisimple');
   if (isFirestoreConfigured()) {
-    const doc = await fsGetDoc('_workspace_ai_configs', safeWs).catch(() => null);
-    if (doc && typeof doc === 'object') return doc;
+    return (await fsGetDoc('_workspace_ai_configs', safeWs, { requireFields: true })) ?? {};
   }
   const all = await readJsonFile(WORKSPACE_AI_CONFIGS_FILE, {});
   const hit = all[safeWs];
@@ -753,11 +824,11 @@ export async function saveWorkspaceAiConfigDoc(workspaceId, doc) {
     await fsSetDoc('_workspace_ai_configs', safeWs, payload);
     return payload;
   }
-  await serializeFileOp(async () => {
+  await serializeFileOp(() => withLocalFileLock(WORKSPACE_AI_CONFIGS_FILE, async () => {
     const all = await readJsonFile(WORKSPACE_AI_CONFIGS_FILE, {});
     all[safeWs] = payload;
     await writeJsonFileAtomic(WORKSPACE_AI_CONFIGS_FILE, all);
-  });
+  }));
   return payload;
 }
 
@@ -1099,10 +1170,71 @@ export async function consumeZeroDriveOAuthState(state) {
 export async function getWorkspaceMembersDoc(workspaceId) {
   const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
   if (isFirestoreConfigured()) {
-    return fsGetDoc('_workspace_members', wsId).catch(() => null);
+    return fsGetDoc('_workspace_members', wsId, { requireFields: true });
   }
   const all = await readJsonFile(WORKSPACE_MEMBERS_FILE, {});
   return all[wsId] && typeof all[wsId] === 'object' ? all[wsId] : null;
+}
+
+// Each retry reruns the caller's authorization and mutation against the latest
+// document. A null doc in the callback result means no write is needed.
+export async function updateWorkspaceMembersDoc(workspaceId, mutator) {
+  const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
+  if (isFirestoreConfigured()) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { data, version } = await fsGetDoc('_workspace_members', wsId, { requireFields: true, includeVersion: true });
+      const { doc, result } = await mutator(data);
+      if (doc == null) return result;
+      try {
+        await fsSetDoc('_workspace_members', wsId, { ...doc, workspaceId: wsId }, { precondition: version });
+        return result;
+      } catch (err) {
+        if (!(err instanceof FirestoreConflictError) || attempt === 4) throw err;
+      }
+    }
+  }
+  return serializeFileOp(() => withLocalFileLock(WORKSPACE_MEMBERS_FILE, async () => {
+    let all;
+    try {
+      all = JSON.parse(await fs.readFile(WORKSPACE_MEMBERS_FILE, 'utf8'));
+      if (!all || typeof all !== 'object' || Array.isArray(all)) throw new Error('Invalid local workspace membership document.');
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      all = {};
+    }
+    const { doc, result } = await mutator(all[wsId] ?? null);
+    if (doc != null) {
+      all[wsId] = { ...doc, workspaceId: wsId };
+      await writeJsonFileAtomic(WORKSPACE_MEMBERS_FILE, all);
+    }
+    return result;
+  }));
+}
+
+// Returns the created document, or null if another creator won the race.
+// Other read/write errors propagate unchanged.
+export async function createWorkspaceMembersDocIfAbsent(workspaceId, doc) {
+  const wsId = String(workspaceId || 'aisimple').trim() || 'aisimple';
+  const clean = { ...doc, workspaceId: wsId };
+  delete clean._id;
+  if (isFirestoreConfigured()) {
+    try { return await fsSetDoc('_workspace_members', wsId, clean, { precondition: null }); }
+    catch (err) { if (err instanceof FirestoreConflictError) return null; throw err; }
+  }
+  return serializeFileOp(() => withLocalFileLock(WORKSPACE_MEMBERS_FILE, async () => {
+    let all;
+    try {
+      all = JSON.parse(await fs.readFile(WORKSPACE_MEMBERS_FILE, 'utf8'));
+      if (!all || typeof all !== 'object' || Array.isArray(all)) throw new Error('Invalid local workspace membership document.');
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      all = {};
+    }
+    if (Object.hasOwn(all, wsId)) return null;
+    all[wsId] = clean;
+    await writeJsonFileAtomic(WORKSPACE_MEMBERS_FILE, all);
+    return clean;
+  }));
 }
 
 export async function putWorkspaceMembersDoc(workspaceId, doc) {
@@ -1113,11 +1245,11 @@ export async function putWorkspaceMembersDoc(workspaceId, doc) {
     await fsSetDoc('_workspace_members', wsId, clean);
     return clean;
   }
-  await serializeFileOp(async () => {
+  await serializeFileOp(() => withLocalFileLock(WORKSPACE_MEMBERS_FILE, async () => {
     const all = await readJsonFile(WORKSPACE_MEMBERS_FILE, {});
     all[wsId] = clean;
     await writeJsonFileAtomic(WORKSPACE_MEMBERS_FILE, all);
-  });
+  }));
   return clean;
 }
 

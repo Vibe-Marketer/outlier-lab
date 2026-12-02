@@ -84,6 +84,8 @@ test('Vercel uses durable Firestore documents and never masks read or write fail
     const {updateVideoProvider,videoProviderInfo,videoKeyStorageStatus}=await import('./bridge-store.js');
     assert.equal(videoKeyStorageStatus().durable,true);
     assert.equal((await videoProviderInfo('apify')).source,'env');
+    delete process.env.VIDEO_CREDENTIALS_ENCRYPTION_KEY; assert.equal((await videoProviderInfo('apify')).source,'env');
+    process.env.VIDEO_CREDENTIALS_ENCRYPTION_KEY='AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE';
     await updateVideoProvider('apify','save','saved-sensitive-token');
     assert.ok(!JSON.stringify([...docs]).includes('saved-sensitive-token'));
     assert.equal((await videoProviderInfo('apify')).key,'saved-sensitive-token');
@@ -182,11 +184,12 @@ test('other or unscoped workflows retain environment fallback without using mana
     };
     const req=async(path,data,originHeader=origin)=>{const r=await realFetch(origin+path,{method:'POST',headers:{origin:originHeader,'content-type':'application/json'},body:JSON.stringify(data)});return [r.status,await r.json()];};
     try {
-      for(const scope of [{workspace:'other'}, {}, {workspace:'aisimple',workspaceId:'other'}]) {
+      for(const scope of [{workspace:'other'}, {}]) {
         seen.length=0;const [st]=await req('/api/videos/analyze',{...scope,url:'https://www.instagram.com/reel/abcdefg/'}); assert.equal(st,200); assert.deepEqual(seen,['Bearer fallback-ts','Bearer fallback-ts','Bearer fallback-ts','Bearer fallback-secret']);
       }
-      seen.length=0; let [st]=await req('/api/videos/transcribe',{workspace:'other',url:'https://www.instagram.com/reel/abcdefg/',reanalyze:false});assert.equal(st,200);assert.deepEqual(seen,['Bearer fallback-ts','Bearer fallback-ts','Bearer fallback-ts','Bearer fallback-secret']);
-      seen.length=0; [st]=await req('/api/videos/analyze',{workspace:'aisimple',url:'https://www.instagram.com/reel/abcdefg/'},'https://evil.test');assert.equal(st,200);assert.deepEqual(seen,['Bearer fallback-ts','Bearer fallback-ts','Bearer fallback-ts','Bearer fallback-secret']);
+      seen.length=0; let [st]=await req('/api/videos/analyze',{workspace:'aisimple',workspaceId:'other',url:'https://www.instagram.com/reel/abcdefg/'});assert.equal(st,200);assert.deepEqual(seen,[]);
+      seen.length=0; [st]=await req('/api/videos/transcribe',{workspace:'other',url:'https://www.instagram.com/reel/abcdefg/',reanalyze:false});assert.equal(st,200);assert.deepEqual(seen,['Bearer fallback-ts','Bearer fallback-ts','Bearer fallback-ts','Bearer fallback-secret']);
+      seen.length=0; [st]=await req('/api/videos/analyze',{workspace:'aisimple',url:'https://www.instagram.com/reel/abcdefg/'},'https://evil.test');assert.equal(st,200);assert.deepEqual(seen,[]);
       seen.length=0; [st]=await req('/api/videos/analyze',{workspace:'aisimple',url:'https://www.instagram.com/reel/abcdefg/'});assert.equal(st,200);assert.ok(seen.includes('Bearer team-ts'));assert.ok(seen.includes('Bearer team-ap'));
     } finally {globalThis.fetch=realFetch;await new Promise(r=>server.close(r));}
   `);
@@ -236,4 +239,29 @@ test('invalid credential mode fails closed for both managed and environment-only
     assert.equal(videoKeyStorageStatus().mode,'invalid');assert.equal(videoKeyStorageStatus().durable,false);
     await assert.rejects(videoProviderInfo('apify'));assert.throws(()=>videoProviderEnvironmentKey('apify'));await assert.rejects(updateVideoProvider('apify','save','key'));
   `,{VIDEO_CREDENTIALS_MODE:'typo'});
+});
+
+test('environment-only mode switches accounts only when explicitly selected', () => {
+  runIsolated(`
+    import assert from 'node:assert/strict'; import {updateVideoProvider,videoProviderInfo} from './bridge-store.js';
+    process.env.APIFY_TOKEN='environment-account'; await updateVideoProvider('apify','save','managed-account');
+    assert.equal((await videoProviderInfo('apify')).key,'managed-account');
+    process.env.VIDEO_CREDENTIALS_MODE='env-only'; assert.equal((await videoProviderInfo('apify')).key,'environment-account');
+    await assert.rejects(updateVideoProvider('apify','clear'));
+    process.env.VIDEO_CREDENTIALS_MODE='managed'; assert.equal((await videoProviderInfo('apify')).key,'managed-account');
+  `);
+});
+
+test('failed team authentication never falls back to paid environment credentials', () => {
+  runIsolated(`
+    import assert from 'node:assert/strict'; import {videoCredentialOptions} from './server.js'; import {fetchSingleVideo} from './video-extractor.js';
+    process.env.TOKSCRIPT_API_KEY='paid-ts';process.env.APIFY_TOKEN='paid-ap';
+    const req={method:'POST',body:{workspace:'aisimple'},query:{},headers:{origin:'https://outlier.aisimple.co',host:'outlier.aisimple.co'},socket:{remoteAddress:'1.2.3.4'},originalUrl:'/api/videos/analyze'};
+    let options=await videoCredentialOptions(req);assert.deepEqual(options,{useTeamCredentials:false,disableProviderCredentials:true});
+    let calls=0;globalThis.fetch=async()=>{calls++;throw Error('unexpected network');};
+    const result=await fetchSingleVideo('https://www.instagram.com/reel/abcdefg/',options);assert.equal(calls,0);assert.equal(result.fetchDiagnostics,'');
+    options=await videoCredentialOptions({...req,body:{workspace:'other'}});assert.deepEqual(options,{useTeamCredentials:false,disableProviderCredentials:false});
+    options=await videoCredentialOptions({...req,body:{}});assert.deepEqual(options,{useTeamCredentials:false,disableProviderCredentials:false});
+    options=await videoCredentialOptions({...req,body:{workspace:'other',workspaceId:'aisimple'}});assert.deepEqual(options,{useTeamCredentials:false,disableProviderCredentials:true});
+  `,{VERCEL:'1'});
 });
