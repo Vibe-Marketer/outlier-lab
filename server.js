@@ -10,14 +10,26 @@ import {
   completeBridgeJob,
   createPairingCode,
   disconnectBridge,
+  extractBridgeTokenFromHeaders,
   extractJsonFromText,
   formatBrainContext,
+  getAiConfig,
   listConnectedBridges,
   normalizeRoutingConfig,
   pollBridge,
   registerBridge,
   runTextCompletion,
+  saveAiConfig,
+  testAiProvider,
 } from './ai-router.js';
+import {
+  IS_VERCEL,
+  createR2PresignedPut,
+  getEnvValue,
+  getStorageStatus,
+  loadAppDoc,
+  saveAppDoc,
+} from './bridge-store.js';
 import { generateBridgeScript } from './bridge-script.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -30,6 +42,9 @@ const CONFIG_FILE = path.join(__dirname, 'config.json');
 const BRAINS_DIR = path.join(__dirname, 'data', 'brains');
 const DRAFTS_DIR = path.join(__dirname, 'data', 'drafts');
 const DRAFTS_INDEX_FILE = path.join(DRAFTS_DIR, 'index.json');
+const UPLOADS_DIR = IS_VERCEL
+  ? path.join('/tmp', 'outlier-lab-uploads')
+  : path.join(__dirname, '.cache', 'analyzer_uploads');
 const CLIPS_DIR = path.join(__dirname, 'clips');
 const WORKFLOW_FILE = path.join(__dirname, '.github', 'workflows', 'refresh.yml');
 
@@ -48,7 +63,20 @@ function safeWorkspaceId(raw) {
   );
 }
 
+function resolveRequestOrigin(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+    .split(',')[0]
+    .trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (host) return `${proto}://${host}`;
+  return 'https://outlier.aisimple.co';
+}
+
 async function loadConfig() {
+  if (IS_VERCEL) {
+    const cloudDoc = await loadAppDoc('studio_config', null).catch(() => null);
+    if (cloudDoc && typeof cloudDoc === 'object') return cloudDoc;
+  }
   try {
     const raw = await fs.readFile(CONFIG_FILE, 'utf8');
     const parsed = JSON.parse(raw);
@@ -59,13 +87,25 @@ async function loadConfig() {
 }
 
 async function saveConfig(config) {
-  const tmp = `${CONFIG_FILE}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
-  await fs.rename(tmp, CONFIG_FILE);
+  if (IS_VERCEL) {
+    await saveAppDoc('studio_config', config);
+    return;
+  }
+  try {
+    const tmp = `${CONFIG_FILE}.${process.pid}.tmp`;
+    await fs.writeFile(tmp, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+    await fs.rename(tmp, CONFIG_FILE);
+  } catch {
+    await saveAppDoc('studio_config', config);
+  }
 }
 
 async function loadBrain(wsId) {
   const safeId = safeWorkspaceId(wsId);
+  if (IS_VERCEL) {
+    const cloudBrain = await loadAppDoc(`brain_${safeId}`, null).catch(() => null);
+    if (cloudBrain && typeof cloudBrain === 'object') return cloudBrain;
+  }
   const resolved = path.resolve(BRAINS_DIR, `${safeId}.json`);
   if (!resolved.startsWith(BRAINS_DIR + path.sep)) return null;
   try {
@@ -78,13 +118,21 @@ async function loadBrain(wsId) {
 }
 
 async function saveBrain(wsId, brain) {
-  await fs.mkdir(BRAINS_DIR, { recursive: true });
   const safeId = safeWorkspaceId(wsId);
-  const target = path.resolve(BRAINS_DIR, `${safeId}.json`);
-  if (!target.startsWith(BRAINS_DIR + path.sep)) {
-    throw new Error('Invalid workspace identifier.');
+  if (IS_VERCEL) {
+    await saveAppDoc(`brain_${safeId}`, brain);
+    return;
   }
-  await fs.writeFile(target, `${JSON.stringify(brain, null, 2)}\n`, 'utf8');
+  try {
+    await fs.mkdir(BRAINS_DIR, { recursive: true });
+    const target = path.resolve(BRAINS_DIR, `${safeId}.json`);
+    if (!target.startsWith(BRAINS_DIR + path.sep)) {
+      throw new Error('Invalid workspace identifier.');
+    }
+    await fs.writeFile(target, `${JSON.stringify(brain, null, 2)}\n`, 'utf8');
+  } catch {
+    await saveAppDoc(`brain_${safeId}`, brain);
+  }
 }
 
 function normalizeHandle(raw) {
@@ -106,103 +154,173 @@ app.get('/api/bridge/script', (_req, res) => {
   res.send(generateBridgeScript());
 });
 
-app.post('/api/bridge/pair', (req, res) => {
-  const deviceLabel = String(req.body?.deviceLabel || '').trim();
-  const pairing = createPairingCode(deviceLabel);
-  res.set('Cache-Control', 'no-store');
-  res.json({ ok: true, ...pairing });
-});
-
-app.post('/api/bridge/register', (req, res) => {
-  const result = registerBridge({
-    pairCode: req.body?.pairCode,
-    deviceName: req.body?.deviceName,
-    capabilities: req.body?.capabilities,
-  });
-  res.set('Cache-Control', 'no-store');
-  if (!result.ok) {
-    return res.status(result.status || 400).json(result);
-  }
-  res.json(result);
-});
-
-app.post('/api/bridge/poll', (req, res) => {
-  const bridge = authenticateBridgeToken(req.headers.authorization);
-  if (!bridge) {
-    return res.status(401).json({ ok: false, message: 'Unauthorized bridge token.' });
-  }
-  let finished = false;
-  const finish = (payload) => {
-    if (finished) return;
-    finished = true;
+app.post('/api/bridge/pair', async (req, res) => {
+  try {
+    const deviceLabel = String(req.body?.deviceLabel || '').trim();
+    const origin = resolveRequestOrigin(req);
+    const pairing = await createPairingCode(deviceLabel, origin);
     res.set('Cache-Control', 'no-store');
-    res.json(payload);
-  };
-  const cancel = pollBridge(bridge, req.body?.capabilities, finish);
-  req.on('close', () => {
-    finished = true;
-    cancel();
-  });
-});
-
-app.post('/api/bridge/result', (req, res) => {
-  const bridge = authenticateBridgeToken(req.headers.authorization);
-  if (!bridge) {
-    return res.status(401).json({ ok: false, message: 'Unauthorized bridge token.' });
+    res.json({ ok: true, ...pairing });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed creating pairing code') });
   }
-  const outcome = completeBridgeJob(bridge, req.body || {});
-  res.status(outcome.ok ? 200 : 400).json(outcome);
 });
 
-app.get('/api/bridge/devices', (_req, res) => {
-  res.set('Cache-Control', 'no-store');
-  res.json({ ok: true, bridges: listConnectedBridges() });
+app.post('/api/bridge/register', async (req, res) => {
+  try {
+    const result = await registerBridge({
+      pairCode: req.body?.pairCode,
+      deviceName: req.body?.deviceName,
+      capabilities: req.body?.capabilities,
+    });
+    res.set('Cache-Control', 'no-store');
+    if (!result.ok) {
+      return res.status(result.status || 400).json(result);
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Bridge registration failed') });
+  }
 });
 
-app.delete('/api/bridge/devices/:id', (req, res) => {
-  const id = String(req.params.id || '').trim();
-  const removed = disconnectBridge(id);
-  res.json({ ok: removed, bridgeId: id });
+app.post('/api/bridge/poll', async (req, res) => {
+  try {
+    const bridge = await authenticateBridgeToken(req.headers);
+    if (!bridge) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized bridge token.' });
+    }
+    const controller = new AbortController();
+    req.on('close', () => controller.abort());
+
+    const payload = await pollBridge(bridge, req.body?.capabilities, { signal: controller.signal });
+    if (res.writableEnded || controller.signal.aborted) return;
+    res.set('Cache-Control', 'no-store');
+    if (payload.disconnected) {
+      return res.status(401).json({ ok: false, disconnected: true, message: 'Bridge disconnected.' });
+    }
+    res.json(payload);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, message: String(err?.message || 'Bridge poll failed') });
+    }
+  }
+});
+
+app.post('/api/bridge/result', async (req, res) => {
+  try {
+    const bridge = await authenticateBridgeToken(req.headers);
+    if (!bridge) {
+      return res.status(401).json({ ok: false, message: 'Unauthorized bridge token.' });
+    }
+    const outcome = await completeBridgeJob(bridge, req.body || {});
+    res.set('Cache-Control', 'no-store');
+    res.status(outcome.ok ? 200 : 400).json(outcome);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Bridge result delivery failed') });
+  }
+});
+
+app.get('/api/bridge/devices', async (_req, res) => {
+  try {
+    const bridges = await listConnectedBridges();
+    res.set('Cache-Control', 'no-store');
+    res.json({ ok: true, bridges });
+  } catch (err) {
+    res.status(500).json({ ok: false, bridges: [], message: String(err?.message || 'Failed listing bridges') });
+  }
+});
+
+app.delete('/api/bridge/devices/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const hasBridgeAuth = Boolean(req.headers['x-bridge-token'] || req.headers.authorization);
+    if (hasBridgeAuth) {
+      const token = extractBridgeTokenFromHeaders(req.headers);
+      if (!token) {
+        return res.status(401).json({ ok: false, message: 'Invalid bridge token format.' });
+      }
+      const bridge = await authenticateBridgeToken(req.headers);
+      if (!bridge) {
+        return res.status(401).json({ ok: false, message: 'Unauthorized bridge token.' });
+      }
+      if (bridge.bridgeId !== id) {
+        return res.status(403).json({ ok: false, message: 'Bridge token does not own this device.' });
+      }
+    }
+    const removed = await disconnectBridge(id);
+    res.set('Cache-Control', 'no-store');
+    res.json({ ok: removed, bridgeId: id });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed disconnecting bridge') });
+  }
 });
 
 // ───────────────────────── AI Router & Configuration Routes ─────────────────────────
 
 app.get('/api/ai/status', async (_req, res) => {
-  const config = await loadConfig();
-  res.set('Cache-Control', 'no-store');
-  res.json(buildAiStatus(config.aiRouting));
+  try {
+    const config = await loadConfig();
+    const status = await buildAiStatus(config.aiRouting);
+    res.set('Cache-Control', 'no-store');
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading AI status') });
+  }
 });
 
 app.get('/api/ai/config', async (_req, res) => {
-  const config = await loadConfig();
-  res.set('Cache-Control', 'no-store');
-  res.json({ ok: true, routing: normalizeRoutingConfig(config.aiRouting) });
+  try {
+    const config = await loadConfig();
+    const cfg = await getAiConfig(config.aiRouting);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      routing: cfg.routing,
+      keys: cfg.keys,
+      modalities: cfg.modalities,
+      persistence: cfg.persistence,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading AI config') });
+  }
 });
 
 app.post('/api/ai/config', async (req, res) => {
-  const config = await loadConfig();
-  config.aiRouting = normalizeRoutingConfig(req.body);
-  await saveConfig(config);
-  res.set('Cache-Control', 'no-store');
-  res.json({ ok: true, routing: config.aiRouting, status: buildAiStatus(config.aiRouting) });
+  try {
+    const config = await loadConfig();
+    const saved = await saveAiConfig(req.body || {}, config.aiRouting);
+    const status = await buildAiStatus(saved.routing);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      routing: saved.routing,
+      keys: saved.keys,
+      modalities: saved.modalities,
+      persistence: saved.persistence,
+      status,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed saving AI config') });
+  }
 });
 
 app.post('/api/ai/test', async (req, res) => {
   const config = await loadConfig();
   const provider = String(req.body?.provider || 'auto').trim().toLowerCase();
+  const modality = String(req.body?.modality || '').trim().toLowerCase();
   const t0 = Date.now();
   try {
-    const out = await runTextCompletion({
+    const out = await testAiProvider({
       provider,
+      modality,
       routingConfig: config.aiRouting,
-      system: 'You are a concise system verification assistant. Reply in one short sentence.',
-      prompt: 'Confirm Outlier Lab AI routing is online in under 10 words.',
     });
     res.json({
       ok: true,
       engine: out.engine,
       providerId: out.providerId,
       tier: out.tier,
+      modality: out.modality || 'text',
       latencyMs: out.latencyMs || Date.now() - t0,
       reply: out.text,
       attempts: out.attempts,
@@ -392,11 +510,47 @@ app.get('/api/ai/batch', (_req, res) => {
   res.json({ running: false, completed: 0, total: 0, results: [] });
 });
 
+// ───────────────────────── Storage (Cloudflare R2 / ZeroDrive / Local) ─────────────────────────
+
+app.get('/api/storage/status', async (_req, res) => {
+  try {
+    const status = await getStorageStatus();
+    res.set('Cache-Control', 'no-store');
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({ ok: false, message: String(err?.message || 'Failed reading storage status') });
+  }
+});
+
+app.post('/api/storage/presign', async (req, res) => {
+  const filename = String(req.body?.filename || 'draft.mp4').trim();
+  const ext = path.extname(filename).toLowerCase() || '.mp4';
+  if (!ALLOWED_VIDEO_EXTS.has(ext)) {
+    return res.status(400).json({
+      ok: false,
+      message: `Unsupported video format "${ext}". Use .mp4, .mov, .m4v, .webm, or .mkv.`,
+    });
+  }
+  const fileSize = Number(req.body?.fileSize || 0);
+  if (Number.isFinite(fileSize) && fileSize > MAX_VIDEO_UPLOAD_BYTES) {
+    return res.status(413).json({ ok: false, message: 'Video exceeds 2 GB limit.' });
+  }
+  const result = createR2PresignedPut({
+    workspaceId: req.body?.workspaceId || req.body?.workspace || 'aisimple',
+    filename,
+    contentType: String(req.body?.contentType || 'video/mp4').slice(0, 80),
+    draftId: String(req.body?.draftId || ''),
+  });
+  res.set('Cache-Control', 'no-store');
+  res.json(result);
+});
+
 // ───────────────────────── Core Studio State & Brain Routes ─────────────────────────
 
 app.get('/api/state', async (_req, res) => {
   const config = await loadConfig();
-  const token = process.env.APIFY_TOKEN || '';
+  const cfg = await getAiConfig(config.aiRouting);
+  const token = getEnvValue('APIFY_TOKEN');
   res.set('Cache-Control', 'no-store');
   res.json({
     tokenSet: Boolean(token && token.startsWith('apify_api_')),
@@ -407,7 +561,7 @@ app.get('/api/state', async (_req, res) => {
     singleVideos: config.singleVideos || [],
     research: config.research || {},
     refresh: config.refresh || {},
-    aiRouting: normalizeRoutingConfig(config.aiRouting),
+    aiRouting: cfg.routing,
     jobs: [],
   });
 });
@@ -550,7 +704,13 @@ app.get('/api/schedule', async (_req, res) => {
   }
 });
 
+// ───────────────────────── Media & Reel Analyzer Routes ─────────────────────────
+
 async function loadDraftsIndex() {
+  if (IS_VERCEL) {
+    const cloud = await loadAppDoc('drafts_index', null).catch(() => null);
+    if (Array.isArray(cloud)) return cloud;
+  }
   try {
     const raw = await fs.readFile(DRAFTS_INDEX_FILE, 'utf8');
     const parsed = JSON.parse(raw);
@@ -561,10 +721,18 @@ async function loadDraftsIndex() {
 }
 
 async function saveDraftsIndex(drafts) {
-  await fs.mkdir(DRAFTS_DIR, { recursive: true });
-  const tmp = `${DRAFTS_INDEX_FILE}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(drafts, null, 2)}\n`, 'utf8');
-  await fs.rename(tmp, DRAFTS_INDEX_FILE);
+  if (IS_VERCEL) {
+    await saveAppDoc('drafts_index', drafts);
+    return;
+  }
+  try {
+    await fs.mkdir(DRAFTS_DIR, { recursive: true });
+    const tmp = `${DRAFTS_INDEX_FILE}.${process.pid}.tmp`;
+    await fs.writeFile(tmp, `${JSON.stringify(drafts, null, 2)}\n`, 'utf8');
+    await fs.rename(tmp, DRAFTS_INDEX_FILE);
+  } catch {
+    await saveAppDoc('drafts_index', drafts);
+  }
 }
 
 function safeDraftId(raw) {
@@ -574,6 +742,53 @@ function safeDraftId(raw) {
     .slice(0, 80);
   return cleaned || `draft_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 }
+
+app.post('/api/media/watch-frames', async (req, res) => {
+  const shortCode = String(req.body?.shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!shortCode) {
+    return res.status(400).json({ ok: false, message: 'Provide a shortCode.' });
+  }
+  const reel = req.body?.reel && typeof req.body.reel === 'object' ? req.body.reel : {};
+  const framesDir = path.join(__dirname, 'data', 'frames', shortCode);
+  let frames = [];
+  try {
+    const files = await fs.readdir(framesDir);
+    frames = files
+      .filter((f) => /\.(?:jpe?g|png|webp)$/i.test(f))
+      .sort()
+      .map((f) => `/data/frames/${encodeURIComponent(shortCode)}/${encodeURIComponent(f)}`);
+  } catch {}
+
+  const config = await loadConfig();
+  try {
+    const out = await runTextCompletion({
+      provider: String(req.body?.provider || 'auto'),
+      modality: 'vision',
+      routingConfig: config.aiRouting,
+      system:
+        'You are a short-form visual pacing auditor. Return concise JSON: { "summary": string, "visualHook": string, "pacingNotes": string[], "improvements": string[] }.',
+      prompt: `Review visual story beats for clip "${shortCode}" (${frames.length} extracted frames).\nCaption: ${String(
+        reel.caption || ''
+      ).slice(0, 800)}\nTranscript: ${String(reel.transcript || '').slice(0, 2000)}`,
+      jsonMode: true,
+    });
+    const parsed = extractJsonFromText(out.text) || { summary: out.text };
+    return res.json({
+      ok: true,
+      shortCode,
+      frames,
+      engine: out.engine,
+      visualAudit: parsed,
+    });
+  } catch (err) {
+    return res.status(frames.length ? 200 : 503).json({
+      ok: Boolean(frames.length),
+      shortCode,
+      frames,
+      message: String(err?.message || 'Visual frame audit unavailable — connect Local Bridge or configure an AI backup key.'),
+    });
+  }
+});
 
 app.get('/api/analyzer/drafts', async (req, res) => {
   const rawWs = req.query.workspace || req.query.workspaceId || 'aisimple';
@@ -593,14 +808,73 @@ app.get('/api/analyzer/drafts', async (req, res) => {
 app.post('/api/analyzer/upload', async (req, res) => {
   const contentType = String(req.headers['content-type'] || '').toLowerCase();
 
-  // Case 1: Attach an existing captured clip by shortCode (JSON body)
+  // Case 1: JSON body — attach captured clip OR register direct-to-R2 / ZeroDrive uploaded draft
   if (contentType.includes('application/json')) {
-    const shortCode = String(req.body?.shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
     const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
     const parentId = req.body?.parentDraftId ? safeDraftId(req.body.parentDraftId) : '';
+
+    // 1a. Direct-to-R2 / ZeroDrive remote upload registration (bypasses Vercel 4.5 MB limit)
+    if (req.body?.objectKey || req.body?.remoteUrl || req.body?.storageProvider) {
+      const storageProvider = String(req.body?.storageProvider || 'cloudflare_r2').slice(0, 32);
+      const rawName = String(req.body?.filename || 'draft.mp4').trim().slice(0, 160);
+      const ext = path.extname(rawName).toLowerCase() || '.mp4';
+      if (!ALLOWED_VIDEO_EXTS.has(ext)) {
+        return res.status(400).json({ ok: false, message: `Unsupported video format "${ext}".` });
+      }
+      const objectKey = String(req.body?.objectKey || '').trim().slice(0, 400);
+      const remoteUrl = String(req.body?.remoteUrl || req.body?.publicUrl || '').trim().slice(0, 600);
+      const fileSize = Number(req.body?.fileSize) || 0;
+      const title =
+        String(req.body?.title || '').trim().slice(0, 160) ||
+        path.basename(rawName, ext).replace(/[_-]+/g, ' ').trim().slice(0, 160) ||
+        'Untitled Draft';
+
+      const drafts = await loadDraftsIndex();
+      let draft = parentId ? drafts.find((d) => d.draftId === parentId) : null;
+      const nowIso = new Date().toISOString();
+      if (!draft) {
+        draft = {
+          draftId: safeDraftId(req.body?.draftId || `draft_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`),
+          workspaceId: wsId,
+          title,
+          latestVersion: 1,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          versions: [],
+        };
+        drafts.unshift(draft);
+      }
+      const nextVer = (draft.versions?.length || 0) + 1;
+      draft.versions.push({
+        version: nextVer,
+        filename: rawName,
+        originalName: rawName,
+        fileSize,
+        storageProvider,
+        objectKey,
+        videoUrl: remoteUrl || (objectKey ? `r2://${objectKey}` : ''),
+        createdAt: nowIso,
+      });
+      draft.latestVersion = nextVer;
+      draft.updatedAt = nowIso;
+      await saveDraftsIndex(drafts);
+      return res.json({
+        ok: true,
+        draftId: draft.draftId,
+        version: nextVer,
+        fileSize,
+        storageProvider,
+        objectKey,
+        maxUploadBytes: MAX_VIDEO_UPLOAD_BYTES,
+        draft,
+      });
+    }
+
+    // 1b. Attach an existing captured clip by shortCode
+    const shortCode = String(req.body?.shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
     const title = String(req.body?.title || shortCode || 'Captured Clip').trim().slice(0, 160);
     if (!shortCode) {
-      return res.status(400).json({ ok: false, message: 'Provide shortCode or upload raw video bytes.' });
+      return res.status(400).json({ ok: false, message: 'Provide shortCode, R2 objectKey, or upload raw video bytes.' });
     }
     const clipPath = path.resolve(CLIPS_DIR, `${shortCode}.mp4`);
     if (!clipPath.startsWith(CLIPS_DIR + path.sep)) {
@@ -642,7 +916,7 @@ app.post('/api/analyzer/upload', async (req, res) => {
     }
   }
 
-  // Case 2: True streaming binary video upload (up to 2 GB, zero RAM buffering)
+  // Case 2: Streaming binary upload (supports 2 MB chunked streaming AND single-shot up to 2 GB)
   const contentLength = Number(req.headers['content-length'] || 0);
   if (Number.isFinite(contentLength) && contentLength > MAX_VIDEO_UPLOAD_BYTES) {
     return res.status(413).json({ ok: false, message: 'Video exceeds 2 GB limit.' });
@@ -655,6 +929,121 @@ app.post('/api/analyzer/upload', async (req, res) => {
     return res.status(400).json({ ok: false, message: `Unsupported video format "${ext}". Use .mp4, .mov, .m4v, .webm, or .mkv.` });
   }
 
+  const isChunked = req.query.chunkIndex !== undefined && req.query.totalChunks !== undefined;
+  if (isChunked) {
+    const uploadId = safeDraftId(req.query.uploadId || `up_${Date.now()}`);
+    const chunkIndex = Number(req.query.chunkIndex);
+    const totalChunks = Number(req.query.totalChunks);
+    if (!Number.isInteger(chunkIndex) || !Number.isInteger(totalChunks) || chunkIndex < 0 || totalChunks < 1 || chunkIndex >= totalChunks) {
+      return res.status(400).json({ ok: false, message: 'Invalid chunkIndex or totalChunks.' });
+    }
+    await fs.mkdir(UPLOADS_DIR, { recursive: true });
+    const partPath = path.resolve(UPLOADS_DIR, `${uploadId}${ext}.part`);
+    if (!partPath.startsWith(UPLOADS_DIR + path.sep)) {
+      return res.status(400).json({ ok: false, message: 'Invalid uploadId.' });
+    }
+    const writer = createWriteStream(partPath, { flags: chunkIndex === 0 ? 'w' : 'a' });
+    let chunkBytes = 0;
+    let aborted = false;
+
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      chunkBytes += chunk.length;
+      if (!writer.write(chunk)) {
+        req.pause();
+        writer.once('drain', () => {
+          if (!aborted) req.resume();
+        });
+      }
+    });
+    req.on('error', () => {
+      aborted = true;
+      writer.destroy();
+      if (!res.headersSent) res.status(500).json({ ok: false, message: 'Chunk stream interrupted.' });
+    });
+    req.on('end', () => {
+      if (!aborted) writer.end();
+    });
+    writer.on('error', () => {
+      aborted = true;
+      if (!res.headersSent) res.status(500).json({ ok: false, message: 'Failed writing chunk.' });
+    });
+    writer.on('finish', async () => {
+      if (aborted) return;
+      try {
+        const stat = await fs.stat(partPath);
+        if (stat.size > MAX_VIDEO_UPLOAD_BYTES) {
+          await fs.unlink(partPath).catch(() => {});
+          return res.status(413).json({ ok: false, message: 'Video exceeds 2 GB limit.' });
+        }
+        if (chunkIndex < totalChunks - 1) {
+          return res.json({
+            ok: true,
+            complete: false,
+            uploadId,
+            chunkIndex,
+            totalChunks,
+            receivedBytes: stat.size,
+            chunkBytes,
+          });
+        }
+        // Final chunk — promote into drafts store
+        await fs.mkdir(DRAFTS_DIR, { recursive: true });
+        const drafts = await loadDraftsIndex();
+        const parentId = req.query.parentDraftId ? safeDraftId(req.query.parentDraftId) : '';
+        let draft = parentId ? drafts.find((d) => d.draftId === parentId) : null;
+        const draftId = draft ? draft.draftId : safeDraftId(`draft_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`);
+        const nextVer = draft ? (draft.versions?.length || 0) + 1 : 1;
+        const storedFilename = `${draftId}_v${nextVer}${ext}`;
+        const targetPath = path.resolve(DRAFTS_DIR, storedFilename);
+        await fs.rename(partPath, targetPath);
+
+        const nowIso = new Date().toISOString();
+        const cleanTitle =
+          String(req.query.title || '').trim().slice(0, 160) ||
+          path.basename(rawName, ext).replace(/[_-]+/g, ' ').trim().slice(0, 160) ||
+          'Untitled Draft';
+        if (!draft) {
+          draft = {
+            draftId,
+            workspaceId: wsId,
+            title: cleanTitle,
+            latestVersion: nextVer,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            versions: [],
+          };
+          drafts.unshift(draft);
+        }
+        draft.versions.push({
+          version: nextVer,
+          filename: storedFilename,
+          originalName: rawName.slice(0, 160),
+          fileSize: stat.size,
+          videoUrl: `/data/drafts/${encodeURIComponent(storedFilename)}`,
+          localPath: targetPath,
+          createdAt: nowIso,
+        });
+        draft.latestVersion = nextVer;
+        draft.updatedAt = nowIso;
+        await saveDraftsIndex(drafts);
+        return res.json({
+          ok: true,
+          complete: true,
+          draftId: draft.draftId,
+          version: nextVer,
+          fileSize: stat.size,
+          maxUploadBytes: MAX_VIDEO_UPLOAD_BYTES,
+          draft,
+        });
+      } catch (err) {
+        return res.status(500).json({ ok: false, message: String(err?.message || 'Failed finalizing chunked upload') });
+      }
+    });
+    return;
+  }
+
+  // Single-shot streaming binary upload
   await fs.mkdir(DRAFTS_DIR, { recursive: true });
   const drafts = await loadDraftsIndex();
   const parentId = req.query.parentDraftId ? safeDraftId(req.query.parentDraftId) : '';
@@ -856,8 +1245,16 @@ app.get('/api/mcp/servers', (_req, res) => {
   res.json({ ok: true, servers: [] });
 });
 
-app.get('/api/zerodrive/status', (_req, res) => {
-  res.json({ ok: true, connected: false, configured: false, vaultRoot: 'OutlierLab' });
+app.get('/api/zerodrive/status', async (_req, res) => {
+  const storage = await getStorageStatus();
+  res.json({
+    ok: true,
+    connected: storage.zerodriveConnected || storage.r2Configured,
+    configured: storage.r2Configured || storage.zerodriveCliAvailable,
+    r2Configured: storage.r2Configured,
+    vaultRoot: storage.r2Prefix || 'OutlierLab',
+    mode: storage.mode,
+  });
 });
 
 app.get('/api/zerodrive/files', (_req, res) => {
@@ -882,13 +1279,13 @@ app.get('/api/composio/tools', (_req, res) => {
 
 app.post('/api/health/test', async (req, res) => {
   const config = await loadConfig();
-  const status = buildAiStatus(config.aiRouting);
+  const status = await buildAiStatus(config.aiRouting);
   const live = Boolean(req.body?.live);
   let aiResult = {
     ok: Boolean(status.default),
     engine: status.default || 'none',
     latencyMs: 0,
-    preview: status.default ? `Ready via ${status.default}` : 'No bridge or server AI key active yet',
+    preview: status.default ? `Ready via ${status.default}` : 'No bridge or backup AI key active yet',
   };
   let reply = '';
   let hint = '';
@@ -918,7 +1315,7 @@ app.post('/api/health/test', async (req, res) => {
         error: String(err?.message || 'AI test failed'),
         attempts: err?.attempts || [],
       };
-      hint = 'Pair a Local Subscription Bridge in Settings → AI Engine & Bridge, or configure GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY / FAL_KEY in Settings → Secrets.';
+      hint = 'Pair a Local Subscription Bridge in Settings → AI Engine & Bridge, or add a backup API key (Anthropic, OpenAI, Gemini, OpenRouter, or Fal.ai).';
     }
   }
 
@@ -932,7 +1329,8 @@ app.post('/api/health/test', async (req, res) => {
     results: {
       ai: aiResult,
       bridge: { ok: status.bridgeCount > 0, count: status.bridgeCount },
-      zerodrive: { ok: false, connected: false },
+      storage: status.storage,
+      zerodrive: { ok: Boolean(status.storage?.zerodriveConnected || status.storage?.r2Configured), connected: Boolean(status.storage?.zerodriveConnected || status.storage?.r2Configured) },
       composio: { ok: false, configured: false },
     },
   });
@@ -1004,6 +1402,13 @@ app.get(['/', '/index.html'], (_req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`Outlier Lab server running on http://${HOST}:${PORT}`);
-});
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
+
+if (!IS_VERCEL && isMainModule) {
+  app.listen(PORT, HOST, () => {
+    console.log(`Outlier Lab server running on http://${HOST}:${PORT}`);
+  });
+}
+
+export default app;

@@ -22,9 +22,30 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+const HAS_CONFIG = Boolean(
+  firebaseConfig &&
+  typeof firebaseConfig === 'object' &&
+  firebaseConfig.apiKey &&
+  firebaseConfig.projectId
+);
+
+let app = null;
+let dbInstance = null;
+let authInstance = null;
+let initError = null;
+
+if (HAS_CONFIG) {
+  try {
+    app = initializeApp(firebaseConfig);
+    dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    authInstance = getAuth(app);
+  } catch (err) {
+    initError = err instanceof Error ? err.message : String(err);
+  }
+}
+
+export const db = dbInstance;
+export const auth = authInstance;
 
 export const OperationType = Object.freeze({
   CREATE: 'create',
@@ -36,16 +57,17 @@ export const OperationType = Object.freeze({
 });
 
 export function handleFirestoreError(error, operationType, path) {
+  const readable = error instanceof Error ? error.message : String(error || 'Firestore request failed');
   const errInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: readable,
     authInfo: {
-      userId: auth.currentUser?.uid ?? null,
-      email: auth.currentUser?.email ?? null,
-      emailVerified: auth.currentUser?.emailVerified ?? null,
-      isAnonymous: auth.currentUser?.isAnonymous ?? null,
-      tenantId: auth.currentUser?.tenantId ?? null,
+      userId: auth?.currentUser?.uid ?? null,
+      email: auth?.currentUser?.email ?? null,
+      emailVerified: auth?.currentUser?.emailVerified ?? null,
+      isAnonymous: auth?.currentUser?.isAnonymous ?? null,
+      tenantId: auth?.currentUser?.tenantId ?? null,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        auth?.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -53,8 +75,9 @@ export function handleFirestoreError(error, operationType, path) {
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  const wrapped = new Error(readable);
+  wrapped.details = errInfo;
+  throw wrapped;
 }
 
 // ───────────────────────── Blueprint-Synchronized Sanitizers ─────────────────────────
@@ -79,20 +102,22 @@ function sanitizeStr(raw, maxLen) {
 // ───────────────────────── Reactive State & Startup Check ─────────────────────────
 
 const state = {
-  ready: false,
+  ready: !auth,
+  configured: Boolean(HAS_CONFIG && db && auth),
   connected: false,
-  projectId: firebaseConfig.projectId,
-  databaseId: firebaseConfig.firestoreDatabaseId,
+  projectId: firebaseConfig?.projectId || '',
+  databaseId: firebaseConfig?.firestoreDatabaseId || '',
   user: null,
   workspaces: [],
   assets: [],
   activeWorkspaceId: 'aisimple',
-  lastError: null,
+  lastError: initError,
 };
 
 const listeners = new Set();
 let unsubWorkspaces = null;
 let unsubAssets = null;
+let probePromise = null;
 
 function notify() {
   const snapshot = getState();
@@ -119,23 +144,36 @@ export function subscribe(fn) {
   return () => listeners.delete(fn);
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    state.connected = true;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('the client is offline')) {
-      state.connected = false;
-      state.lastError = 'Firestore client is offline. Please check your Firebase configuration.';
-      console.error('Please check your Firebase configuration.');
-    } else {
-      // Permission-denied on the probe path confirms live server reachability
-      state.connected = true;
-    }
-  } finally {
+export async function checkConnection() {
+  if (!db) {
+    state.connected = false;
     notify();
+    return false;
   }
+  if (state.connected) return true;
+  if (probePromise) return probePromise;
+  probePromise = (async () => {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      state.connected = true;
+      state.lastError = null;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error || '');
+      if (/client is offline|network|failed to fetch|unavailable/i.test(msg)) {
+        state.connected = false;
+        state.lastError = 'Firestore is currently unreachable (offline).';
+      } else {
+        // Permission-denied on the probe path confirms live server reachability
+        state.connected = true;
+        state.lastError = null;
+      }
+    } finally {
+      probePromise = null;
+      notify();
+    }
+    return state.connected;
+  })();
+  return probePromise;
 }
 
 function clearSubscriptions() {
@@ -190,14 +228,14 @@ function attachUserListeners(user) {
   unsubWorkspaces = onSnapshot(
     wsQuery,
     (snap) => {
+      state.connected = true;
       state.workspaces = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       state.lastError = null;
       notify();
     },
     (error) => {
-      state.lastError = error.message;
+      state.lastError = error instanceof Error ? error.message : String(error || 'Firestore listener error');
       notify();
-      handleFirestoreError(error, OperationType.LIST, wsPath);
     }
   );
 
@@ -225,13 +263,13 @@ function attachAssetListener(user, workspaceId) {
   unsubAssets = onSnapshot(
     assetsQuery,
     (snap) => {
+      state.connected = true;
       state.assets = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       notify();
     },
     (error) => {
-      state.lastError = error.message;
+      state.lastError = error instanceof Error ? error.message : String(error || 'Firestore assets listener error');
       notify();
-      handleFirestoreError(error, OperationType.LIST, assetsPath);
     }
   );
 }
@@ -239,6 +277,7 @@ function attachAssetListener(user, workspaceId) {
 // ───────────────────────── Public Auth & CRUD Methods ─────────────────────────
 
 export async function signInWithGoogle() {
+  if (!auth) throw new Error('Firebase Auth is not configured in this build.');
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   const cred = await signInWithPopup(auth, provider);
@@ -247,13 +286,14 @@ export async function signInWithGoogle() {
 
 export async function signOutUser() {
   clearSubscriptions();
+  if (!auth) return;
   await signOut(auth);
 }
 
 export function setActiveWorkspace(workspaceId) {
   const safeWs = sanitizeId(workspaceId, 80, 'aisimple');
   state.activeWorkspaceId = safeWs;
-  if (auth.currentUser) {
+  if (auth && auth.currentUser) {
     attachAssetListener(auth.currentUser, safeWs);
   } else {
     notify();
@@ -261,8 +301,8 @@ export function setActiveWorkspace(workspaceId) {
 }
 
 export async function syncWorkspaceToCloud(payload = {}) {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Sign in with Google to sync workspaces to Firebase.');
+  const user = auth?.currentUser;
+  if (!user || !db) throw new Error('Sign in with Google to sync workspaces to Firebase.');
   const workspaceId = sanitizeId(payload.workspaceId || state.activeWorkspaceId, 80, 'aisimple');
   const wsPath = `workspaces/${workspaceId}`;
   const ref = doc(db, 'workspaces', workspaceId);
@@ -310,8 +350,8 @@ export async function syncWorkspaceToCloud(payload = {}) {
 }
 
 export async function saveAssetToCloud(workspaceId, payload = {}) {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Sign in with Google to save assets to Firebase.');
+  const user = auth?.currentUser;
+  if (!user || !db) throw new Error('Sign in with Google to save assets to Firebase.');
   const safeWs = sanitizeId(workspaceId || state.activeWorkspaceId, 80, 'aisimple');
 
   // Ensure parent workspace exists for the Master Gate
@@ -375,8 +415,8 @@ export async function saveAssetToCloud(workspaceId, payload = {}) {
 }
 
 export async function archiveAssetInCloud(workspaceId, assetId) {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Sign in with Google first.');
+  const user = auth?.currentUser;
+  if (!user || !db) throw new Error('Sign in with Google first.');
   const safeWs = sanitizeId(workspaceId || state.activeWorkspaceId, 80, 'aisimple');
   const safeAsset = sanitizeId(assetId, 128);
   const assetPath = `workspaces/${safeWs}/assets/${safeAsset}`;
@@ -392,8 +432,8 @@ export async function archiveAssetInCloud(workspaceId, assetId) {
 }
 
 export async function deleteAssetFromCloud(workspaceId, assetId) {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Sign in with Google first.');
+  const user = auth?.currentUser;
+  if (!user || !db) throw new Error('Sign in with Google first.');
   const safeWs = sanitizeId(workspaceId || state.activeWorkspaceId, 80, 'aisimple');
   const safeAsset = sanitizeId(assetId, 128);
   const assetPath = `workspaces/${safeWs}/assets/${safeAsset}`;
@@ -405,38 +445,40 @@ export async function deleteAssetFromCloud(workspaceId, assetId) {
   }
 }
 
-// ───────────────────────── Boot Auth Listener & Probe ─────────────────────────
+// ───────────────────────── Boot Auth Listener ─────────────────────────
 
-testConnection();
-
-onAuthStateChanged(auth, async (user) => {
-  state.ready = true;
-  if (user) {
-    state.user = {
-      uid: user.uid,
-      displayName: user.displayName || user.email || 'Account',
-      email: user.email || '',
-      emailVerified: Boolean(user.emailVerified),
-      photoURL: user.photoURL || '',
-    };
-    notify();
-    try {
-      await ensureUserProfile(user);
-      attachUserListeners(user);
-    } catch (err) {
-      state.lastError = err instanceof Error ? err.message : String(err);
+if (auth) {
+  onAuthStateChanged(auth, async (user) => {
+    state.ready = true;
+    if (user) {
+      state.user = {
+        uid: user.uid,
+        displayName: user.displayName || user.email || 'Account',
+        email: user.email || '',
+        emailVerified: Boolean(user.emailVerified),
+        photoURL: user.photoURL || '',
+      };
+      notify();
+      try {
+        await ensureUserProfile(user);
+        state.connected = true;
+        attachUserListeners(user);
+      } catch (err) {
+        state.lastError = err instanceof Error ? err.message : String(err);
+        notify();
+      }
+    } else {
+      state.user = null;
+      clearSubscriptions();
       notify();
     }
-  } else {
-    state.user = null;
-    clearSubscriptions();
-    notify();
-  }
-});
+  });
+}
 
 window.OL_FIREBASE = {
   getState,
   subscribe,
+  checkConnection,
   signInWithGoogle,
   signOutUser,
   setActiveWorkspace,

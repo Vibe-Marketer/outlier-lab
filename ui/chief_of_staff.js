@@ -175,6 +175,53 @@
       .cos-cm-thread-link:hover { text-decoration: underline; }
       .cos-cm-snippet { font-size: 12px; color: #575359; line-height: 1.45; margin-top: 4px; }
       .cos-cm-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 14px; margin-top: 14px; border-top: 1px solid rgba(31,31,31,0.1); }
+
+      /* Dark Theme Polish for Chief of Staff & Settings */
+      [data-theme="dark"] .cos-page { color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-title,
+      [data-theme="dark"] .cos-empty h3,
+      [data-theme="dark"] .cos-chat-title-input { color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-subtitle,
+      [data-theme="dark"] .cos-section-label,
+      [data-theme="dark"] .cos-field label,
+      [data-theme="dark"] .cos-field .cos-hint,
+      [data-theme="dark"] .cos-stat-lbl { color: var(--muted, #a1a1aa); }
+      [data-theme="dark"] .cos-card,
+      [data-theme="dark"] .cos-list-row,
+      [data-theme="dark"] .cos-empty,
+      [data-theme="dark"] .cos-quick-pill,
+      [data-theme="dark"] .cos-msg--assistant .cos-msg-bubble { background: var(--surface, #17171a); border-color: var(--border, #27272e); color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-card--hero { background: linear-gradient(135deg, rgba(255,199,29,0.14) 0%, var(--surface, #17171a) 72%); border-color: var(--gold-border, rgba(255,199,29,0.35)); }
+      [data-theme="dark"] .cos-card--soft,
+      [data-theme="dark"] .cos-stat-box,
+      [data-theme="dark"] .cos-offer-stack-line { background: var(--surface-2, #202025); border-color: var(--border, #27272e); color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-btn { background: var(--surface-2, #202025); border-color: var(--border-strong, #393943); color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-btn:hover { background: var(--surface-3, #292930); border-color: var(--muted-2, #71717a); }
+      [data-theme="dark"] .cos-btn--primary { background: var(--gold, #ffc71d); border-color: var(--gold, #ffc71d); color: #18181b; }
+      [data-theme="dark"] .cos-btn--primary:hover { background: var(--gold-hover, #ffd247); border-color: var(--gold-hover, #ffd247); }
+      [data-theme="dark"] .cos-btn--ghost { background: transparent; border-color: transparent; color: var(--ink-2, #d4d4d8); }
+      [data-theme="dark"] .cos-btn--ghost:hover { background: var(--surface-2, #202025); color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-btn--danger { background: var(--red-soft, rgba(248,113,113,0.14)); border-color: rgba(248,113,113,0.35); color: var(--red, #f87171); }
+      [data-theme="dark"] .cos-pill { background: var(--surface-3, #292930); color: var(--ink-2, #d4d4d8); }
+      [data-theme="dark"] .cos-pill--ok { background: var(--green-soft, rgba(74,222,128,0.14)); color: var(--green, #4ade80); }
+      [data-theme="dark"] .cos-pill--warn { background: var(--amber-soft, rgba(251,191,36,0.16)); color: var(--amber, #fbbf24); }
+      [data-theme="dark"] .cos-pill--err { background: var(--red-soft, rgba(248,113,113,0.16)); color: var(--red, #f87171); }
+      [data-theme="dark"] .cos-pill--lav { background: var(--purple-soft, rgba(167,139,250,0.16)); color: var(--purple, #a78bfa); }
+      [data-theme="dark"] .cos-pill--dark { background: var(--gold, #ffc71d); color: #18181b; }
+      [data-theme="dark"] .cos-tabs { border-bottom-color: var(--border, #27272e); }
+      [data-theme="dark"] .cos-tab { color: var(--muted, #a1a1aa); }
+      [data-theme="dark"] .cos-tab:hover,
+      [data-theme="dark"] .cos-tab.is-active { color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-tab.is-active { border-bottom-color: var(--gold, #ffc71d); }
+      [data-theme="dark"] .cos-input,
+      [data-theme="dark"] .cos-textarea,
+      [data-theme="dark"] .cos-select,
+      [data-theme="dark"] .cos-chat-controls select,
+      [data-theme="dark"] .cos-composer { background: var(--surface-2, #202025); border-color: var(--border-strong, #393943); color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-composer textarea { color: var(--ink, #f4f4f5); }
+      [data-theme="dark"] .cos-chat-topbar,
+      [data-theme="dark"] .cos-chat-composer-wrap { border-color: var(--border, #27272e); }
+      [data-theme="dark"] .cos-md code { background: var(--surface-3, #292930); color: var(--ink, #f4f4f5); }
     `;
     document.head.appendChild(style);
   }
@@ -715,11 +762,13 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
             : initialMode === 'all_mcps'
               ? 'All Connected MCPs Chat'
               : 'New Conversation';
+      let preferredEngine = 'auto';
+      try { preferredEngine = localStorage.getItem('ol_v2_preferred_engine') || 'auto'; } catch (_) {}
       chat = {
         id: reqChatId || uid('chat'),
         title: p.title || defaultTitle,
         mode: initialMode,
-        engine: 'auto',
+        engine: preferredEngine,
         attachedAssetIds: p.attachAssetId ? [p.attachAssetId] : [],
         messages: [],
         updatedAt: Date.now(),
@@ -832,11 +881,18 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
                 <option value="all_mcps" ${chat.mode === 'all_mcps' ? 'selected' : ''}>All Connected MCPs (ZeroDrive + Brain + Web)</option>
               </select>
               ${!isMcpMode ? `
-                <select id="cos-chat-engine" aria-label="AI Engine">
-                  <option value="auto" ${chat.engine === 'auto' ? 'selected' : ''}>Auto (Claude Sonnet → Codex)</option>
-                  <option value="claude" ${chat.engine === 'claude' ? 'selected' : ''}>Claude Sonnet</option>
-                  <option value="codex" ${chat.engine === 'codex' ? 'selected' : ''}>Codex CLI</option>
+                <select id="cos-chat-engine" aria-label="AI Engine" data-selected-engine="${esc(chat.engine || 'auto')}">
+                  <option value="auto" ${chat.engine === 'auto' ? 'selected' : ''}>Auto (Local Bridge → Cloud Backup)</option>
+                  <option value="bridge:codex" ${chat.engine === 'bridge:codex' ? 'selected' : ''}>Bridge · Codex CLI</option>
+                  <option value="bridge:claude" ${chat.engine === 'bridge:claude' ? 'selected' : ''}>Bridge · Claude Code</option>
+                  <option value="bridge:gemini" ${chat.engine === 'bridge:gemini' ? 'selected' : ''}>Bridge · Gemini CLI</option>
+                  <option value="bridge:ollama" ${chat.engine === 'bridge:ollama' ? 'selected' : ''}>Bridge · Ollama</option>
+                  <option value="anthropic" ${chat.engine === 'anthropic' || chat.engine === 'anthropic_api' ? 'selected' : ''}>Backup · Anthropic API</option>
+                  <option value="openai" ${chat.engine === 'openai' || chat.engine === 'openai_api' ? 'selected' : ''}>Backup · OpenAI API</option>
+                  <option value="gemini" ${chat.engine === 'gemini' ? 'selected' : ''}>Backup · Google Gemini</option>
+                  <option value="openrouter" ${chat.engine === 'openrouter' ? 'selected' : ''}>Backup · OpenRouter</option>
                 </select>
+                <span id="ol-cos-engine-pill-slot"></span>
               ` : '<span class="cos-pill cos-pill--ok">MCP Live</span>'}
               <button type="button" class="cos-btn cos-btn--sm" id="cos-attach-btn">Attach Asset${attachedAssets.length ? ` (${attachedAssets.length})` : ''}</button>
               <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="cos-new-chat-btn">+ New Chat</button>
@@ -887,6 +943,8 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
       const engSel = container.querySelector('#cos-chat-engine');
       if (engSel) engSel.addEventListener('change', () => {
         chat.engine = engSel.value;
+        engSel.setAttribute('data-selected-engine', chat.engine);
+        try { localStorage.setItem('ol_v2_preferred_engine', chat.engine); } catch (_) {}
         if (chat.messages.length) persistChat(chat);
       });
 
@@ -1023,7 +1081,7 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
           role: 'assistant',
           content: isMcpMode
             ? `**Could not reach MCP AI bridge:** ${err.message}\n\nOpen **Settings → MCP Servers** to verify your connected MCP servers.`
-            : `**Could not reach AI engine:** ${err.message}\n\nOpen **Settings → System Health** to verify Claude CLI or Codex CLI.`,
+            : `**Could not reach AI engine:** ${err.message}\n\nOpen **Settings → AI Engine & Bridge** to pair your Local CLI Bridge or configure a backup cloud API key.`,
           engine: 'error',
           ts: new Date().toISOString(),
         });
@@ -1050,8 +1108,20 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
     if (s === 'remote_cos') return 'Remote Brain MCP';
     if (s === 'all_mcps') return 'All Connected MCPs';
     if (s.includes('mcp') || s.includes('remote')) return eng;
-    if (s.includes('claude') || s.includes('anthropic')) return 'Claude Sonnet';
-    if (s.includes('codex') || s.includes('openai')) return 'Codex CLI';
+    if (s === 'bridge:codex') return 'Bridge · Codex CLI';
+    if (s === 'bridge:claude') return 'Bridge · Claude Code';
+    if (s === 'bridge:gemini' || s === 'bridge:gemini_cli') return 'Bridge · Gemini CLI';
+    if (s === 'bridge:ollama') return 'Bridge · Ollama';
+    if (s === 'anthropic' || s === 'anthropic_api') return 'Anthropic API';
+    if (s === 'openai' || s === 'openai_api') return 'OpenAI API';
+    if (s === 'gemini') return 'Google Gemini API';
+    if (s === 'openrouter') return 'OpenRouter';
+    if (s === 'fal' || s === 'fal.ai') return 'Fal.ai';
+    if (s.includes('claude') || s.includes('anthropic')) return 'Claude';
+    if (s.includes('codex')) return 'Codex CLI';
+    if (s.includes('openai')) return 'OpenAI';
+    if (s.includes('gemini')) return 'Gemini';
+    if (s.includes('ollama')) return 'Ollama';
     if (s === 'error') return 'System Notice';
     return eng || 'AI';
   }
@@ -4970,7 +5040,9 @@ Use this 7-step close structure across webinars, VSLs, sales calls, and launch e
 
       container.querySelectorAll('[data-stab]').forEach((b) => {
         b.addEventListener('click', async () => {
-          state.tab = b.getAttribute('data-stab');
+          const targetTab = b.getAttribute('data-stab');
+          if (targetTab === 'ai-bridge') return;
+          state.tab = targetTab;
           _lastSettingsTab = state.tab;
           if (state.tab === 'mcp') {
             draw();

@@ -1,0 +1,884 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export const IS_VERCEL = Boolean(process.env.VERCEL);
+const CACHE_DIR = IS_VERCEL
+  ? path.join('/tmp', 'outlier-lab-cache')
+  : path.join(__dirname, '.cache');
+const BRIDGE_STATE_FILE = path.join(CACHE_DIR, 'bridge-state.json');
+const AI_CONFIG_FILE = path.join(CACHE_DIR, 'ai-config.json');
+const APP_DOCS_FILE = path.join(CACHE_DIR, 'app-docs.json');
+const ENV_FILE = path.join(__dirname, '.env');
+
+export const CLOUD_KEY_SPECS = {
+  anthropic: { envVar: 'ANTHROPIC_API_KEY', label: 'Anthropic API' },
+  openai: { envVar: 'OPENAI_API_KEY', label: 'OpenAI API' },
+  gemini: { envVar: 'GEMINI_API_KEY', label: 'Google Gemini API' },
+  openrouter: { envVar: 'OPENROUTER_API_KEY', label: 'OpenRouter' },
+  fal: { envVar: 'FAL_KEY', label: 'Fal.ai' },
+};
+
+const KEY_ALIASES = {
+  anthropic: 'anthropic',
+  anthropic_api: 'anthropic',
+  openai: 'openai',
+  openai_api: 'openai',
+  gemini: 'gemini',
+  gemini_api: 'gemini',
+  openrouter: 'openrouter',
+  fal: 'fal',
+  'fal.ai': 'fal',
+  fal_ai: 'fal',
+};
+
+export function canonicalCloudKeyId(raw) {
+  const k = String(raw || '').trim().toLowerCase();
+  return KEY_ALIASES[k] || null;
+}
+
+// ───────────────────────── Local .env helper (never leaks) ─────────────────────────
+
+let _dotEnvCache = null;
+let _dotEnvMtime = 0;
+
+function readDotEnvMap() {
+  if (IS_VERCEL) return {};
+  try {
+    if (!existsSync(ENV_FILE)) return {};
+    const raw = readFileSync(ENV_FILE, 'utf8');
+    const out = {};
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('=')) continue;
+      const idx = trimmed.indexOf('=');
+      const k = trimmed.slice(0, idx).trim();
+      const v = trimmed.slice(idx + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
+      if (k) out[k] = v;
+    }
+    _dotEnvCache = out;
+    _dotEnvMtime = Date.now();
+    return out;
+  } catch {
+    return _dotEnvCache || {};
+  }
+}
+
+export function getEnvValue(name) {
+  const direct = process.env[name];
+  if (direct && String(direct).trim()) return String(direct).trim();
+  if (!IS_VERCEL) {
+    const map = Date.now() - _dotEnvMtime < 2000 && _dotEnvCache ? _dotEnvCache : readDotEnvMap();
+    if (map[name] && String(map[name]).trim()) return String(map[name]).trim();
+  }
+  return '';
+}
+
+// ───────────────────────── Key Masking & AES-256-GCM ─────────────────────────
+
+export function maskSecret(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return `${'*'.repeat(Math.max(4, s.length - 2))}${s.slice(-2)}`;
+  const prefixMatch = s.match(/^([a-zA-Z0-9_-]{2,8}[-_])/);
+  const prefix = prefixMatch ? prefixMatch[1] : s.slice(0, 3);
+  const tail = s.slice(-4);
+  return `${prefix}••••••${tail}`;
+}
+
+function deriveEncryptionKey() {
+  const seed =
+    getEnvValue('CONFIG_ENCRYPTION_KEY') ||
+    getEnvValue('CLERK_SECRET_KEY') ||
+    'local-outlier-lab-dev';
+  return crypto.createHash('sha256').update(`outlier-lab:byok:v1:${seed}`).digest();
+}
+
+export function encryptSecret(plaintext) {
+  const clean = String(plaintext || '').trim();
+  if (!clean) return null;
+  const key = deriveEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    alg: 'aes-256-gcm',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ct: ct.toString('base64'),
+    masked: maskSecret(clean),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function decryptSecret(entry) {
+  if (!entry || typeof entry !== 'object' || !entry.iv || !entry.tag || !entry.ct) return '';
+  try {
+    const key = deriveEncryptionKey();
+    const iv = Buffer.from(entry.iv, 'base64');
+    const tag = Buffer.from(entry.tag, 'base64');
+    const ct = Buffer.from(entry.ct, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
+    return pt.toString('utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+// ───────────────────────── Firestore v1 REST Client (Service Account) ─────────────────────────
+
+function loadFirebaseAppletConfig() {
+  try {
+    const raw = readFileSync(path.join(__dirname, 'firebase-applet-config.json'), 'utf8');
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+function loadServiceAccount() {
+  const rawJson = getEnvValue('FIREBASE_SERVICE_ACCOUNT_JSON');
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed?.client_email && parsed?.private_key) {
+        return {
+          client_email: String(parsed.client_email).trim(),
+          private_key: String(parsed.private_key).replace(/\\n/g, '\n'),
+          project_id: parsed.project_id ? String(parsed.project_id).trim() : '',
+        };
+      }
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+  const clientEmail = getEnvValue('FIREBASE_CLIENT_EMAIL');
+  const privateKey = getEnvValue('FIREBASE_PRIVATE_KEY');
+  if (clientEmail && privateKey) {
+    return {
+      client_email: clientEmail,
+      private_key: privateKey.replace(/\\n/g, '\n'),
+      project_id: getEnvValue('FIREBASE_PROJECT_ID') || '',
+    };
+  }
+  return null;
+}
+
+const _appletCfg = loadFirebaseAppletConfig();
+const FIREBASE_PROJECT_ID =
+  getEnvValue('FIREBASE_PROJECT_ID') || _appletCfg.projectId || 'simple-socials-516423';
+const FIREBASE_DATABASE_ID =
+  getEnvValue('FIREBASE_DATABASE_ID') ||
+  _appletCfg.firestoreDatabaseId ||
+  'ai-studio-outlierlab-d6fd6a16-13e6-4220-9c74-081632900480';
+
+let _accessToken = '';
+let _accessTokenExp = 0;
+
+export function isFirestoreConfigured() {
+  return Boolean(loadServiceAccount());
+}
+
+export function getPersistenceMode() {
+  return isFirestoreConfigured() ? 'firestore' : 'local_file';
+}
+
+function base64Url(input) {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+async function getFirestoreAccessToken() {
+  if (_accessToken && Date.now() < _accessTokenExp - 60_000) {
+    return _accessToken;
+  }
+  const sa = loadServiceAccount();
+  if (!sa) throw new Error('Firebase service account not configured.');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = base64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = base64Url(
+    JSON.stringify({
+      iss: sa.client_email,
+      sub: sa.client_email,
+      aud: 'https://oauth2.googleapis.com/token',
+      scope: 'https://www.googleapis.com/auth/datastore',
+      iat: nowSec,
+      exp: nowSec + 3600,
+    })
+  );
+  const signingInput = `${header}.${claim}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(signingInput);
+  signer.end();
+  const signature = signer
+    .sign(sa.private_key, 'base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+  const assertion = `${signingInput}.${signature}`;
+
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    throw new Error(data.error_description || data.error || `OAuth token exchange failed (${res.status})`);
+  }
+  _accessToken = data.access_token;
+  _accessTokenExp = Date.now() + (Number(data.expires_in) || 3600) * 1000;
+  return _accessToken;
+}
+
+function firestoreBaseUrl() {
+  const sa = loadServiceAccount();
+  const project = (sa && sa.project_id) || FIREBASE_PROJECT_ID;
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(project)}/databases/${encodeURIComponent(FIREBASE_DATABASE_ID)}/documents`;
+}
+
+function toFsValue(val) {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (Number.isInteger(val) && Math.abs(val) <= Number.MAX_SAFE_INTEGER) {
+      return { integerValue: String(val) };
+    }
+    return { doubleValue: Number.isFinite(val) ? val : 0 };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((v) => toFsValue(v)) } };
+  }
+  if (typeof val === 'object') {
+    const fields = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toFsValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function fromFsValue(v) {
+  if (!v || typeof v !== 'object') return null;
+  if ('nullValue' in v) return null;
+  if ('booleanValue' in v) return Boolean(v.booleanValue);
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('stringValue' in v) return String(v.stringValue);
+  if ('timestampValue' in v) return String(v.timestampValue);
+  if ('arrayValue' in v) {
+    const vals = Array.isArray(v.arrayValue?.values) ? v.arrayValue.values : [];
+    return vals.map((item) => fromFsValue(item));
+  }
+  if ('mapValue' in v) {
+    const fields = v.mapValue?.fields || {};
+    const out = {};
+    for (const [k, fv] of Object.entries(fields)) {
+      out[k] = fromFsValue(fv);
+    }
+    return out;
+  }
+  return null;
+}
+
+function docToObject(doc) {
+  if (!doc || !doc.fields) return null;
+  const out = {};
+  for (const [k, fv] of Object.entries(doc.fields)) {
+    out[k] = fromFsValue(fv);
+  }
+  return out;
+}
+
+async function fsGetDoc(collection, docId) {
+  const token = await getFirestoreAccessToken();
+  const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Firestore GET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`);
+  }
+  const doc = await res.json();
+  return docToObject(doc);
+}
+
+async function fsSetDoc(collection, docId, data) {
+  const token = await getFirestoreAccessToken();
+  const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
+  const fields = {};
+  for (const [k, v] of Object.entries(data || {})) {
+    if (v !== undefined) fields[k] = toFsValue(v);
+  }
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ fields }),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Firestore SET ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`);
+  }
+  return data;
+}
+
+async function fsDeleteDoc(collection, docId) {
+  const token = await getFirestoreAccessToken();
+  const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}/${encodeURIComponent(docId)}`;
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 404) return false;
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Firestore DELETE ${collection}/${docId} failed (${res.status}): ${txt.slice(0, 160)}`);
+  }
+  return true;
+}
+
+async function fsListCollection(collection) {
+  const token = await getFirestoreAccessToken();
+  const url = `${firestoreBaseUrl()}/${encodeURIComponent(collection)}?pageSize=200`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 404) return [];
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Firestore LIST ${collection} failed (${res.status}): ${txt.slice(0, 160)}`);
+  }
+  const body = await res.json().catch(() => ({}));
+  const docs = Array.isArray(body.documents) ? body.documents : [];
+  return docs
+    .map((d) => {
+      const id = String(d.name || '').split('/').pop() || '';
+      const obj = docToObject(d);
+      return obj ? { _id: id, ...obj } : null;
+    })
+    .filter(Boolean);
+}
+
+// ───────────────────────── Atomic Local JSON Helpers ─────────────────────────
+
+let _fileWriteChain = Promise.resolve();
+
+function serializeFileOp(fn) {
+  const next = _fileWriteChain.then(fn, fn);
+  _fileWriteChain = next.catch(() => {});
+  return next;
+}
+
+async function readJsonFile(filePath, fallback) {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeJsonFileAtomic(filePath, data) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    await fs.chmod(tmp, 0o600);
+  } catch {}
+  await fs.rename(tmp, filePath);
+}
+
+async function readLocalBridgeState() {
+  const state = await readJsonFile(BRIDGE_STATE_FILE, { pairings: {}, devices: {}, jobs: {} });
+  return {
+    pairings: state.pairings && typeof state.pairings === 'object' ? state.pairings : {},
+    devices: state.devices && typeof state.devices === 'object' ? state.devices : {},
+    jobs: state.jobs && typeof state.jobs === 'object' ? state.jobs : {},
+  };
+}
+
+async function mutateLocalBridgeState(mutator) {
+  return serializeFileOp(async () => {
+    const state = await readLocalBridgeState();
+    const result = await mutator(state);
+    await writeJsonFileAtomic(BRIDGE_STATE_FILE, state);
+    return result;
+  });
+}
+
+// ───────────────────────── Bridge Store Public API ─────────────────────────
+
+export async function putPairing(entry) {
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_bridge_pairings', entry.code, entry);
+    return entry;
+  }
+  return mutateLocalBridgeState((state) => {
+    state.pairings[entry.code] = entry;
+    return entry;
+  });
+}
+
+export async function consumePairing(code) {
+  const normalized = String(code || '').trim().toUpperCase();
+  if (!normalized) return null;
+  if (isFirestoreConfigured()) {
+    const entry = await fsGetDoc('_bridge_pairings', normalized);
+    if (!entry) return null;
+    await fsDeleteDoc('_bridge_pairings', normalized).catch(() => {});
+    return entry;
+  }
+  return mutateLocalBridgeState((state) => {
+    const entry = state.pairings[normalized] || null;
+    if (entry) delete state.pairings[normalized];
+    return entry;
+  });
+}
+
+export async function putDevice(device) {
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_bridge_devices', device.bridgeId, device);
+    return device;
+  }
+  return mutateLocalBridgeState((state) => {
+    state.devices[device.bridgeId] = device;
+    return device;
+  });
+}
+
+export async function getDevice(bridgeId) {
+  if (!bridgeId) return null;
+  if (isFirestoreConfigured()) {
+    return fsGetDoc('_bridge_devices', bridgeId);
+  }
+  const state = await readLocalBridgeState();
+  return state.devices[bridgeId] || null;
+}
+
+export async function listDevices() {
+  if (isFirestoreConfigured()) {
+    return fsListCollection('_bridge_devices');
+  }
+  const state = await readLocalBridgeState();
+  return Object.values(state.devices);
+}
+
+export async function deleteDevice(bridgeId) {
+  if (!bridgeId) return false;
+  if (isFirestoreConfigured()) {
+    return fsDeleteDoc('_bridge_devices', bridgeId);
+  }
+  return mutateLocalBridgeState((state) => {
+    const existed = Boolean(state.devices[bridgeId]);
+    delete state.devices[bridgeId];
+    return existed;
+  });
+}
+
+export async function putJob(job) {
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_bridge_jobs', job.jobId, job);
+    return job;
+  }
+  return mutateLocalBridgeState((state) => {
+    state.jobs[job.jobId] = job;
+    return job;
+  });
+}
+
+export async function getJob(jobId) {
+  if (!jobId) return null;
+  if (isFirestoreConfigured()) {
+    return fsGetDoc('_bridge_jobs', jobId);
+  }
+  const state = await readLocalBridgeState();
+  return state.jobs[jobId] || null;
+}
+
+export async function deleteJob(jobId) {
+  if (!jobId) return false;
+  if (isFirestoreConfigured()) {
+    return fsDeleteDoc('_bridge_jobs', jobId).catch(() => false);
+  }
+  return mutateLocalBridgeState((state) => {
+    const existed = Boolean(state.jobs[jobId]);
+    delete state.jobs[jobId];
+    return existed;
+  });
+}
+
+export async function claimNextQueuedJob(bridgeId) {
+  const now = Date.now();
+  if (isFirestoreConfigured()) {
+    const allJobs = await fsListCollection('_bridge_jobs');
+    const candidates = allJobs
+      .filter((j) => j.bridgeId === bridgeId && j.status === 'queued' && (!j.expiresAt || j.expiresAt > now))
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    if (!candidates.length) return null;
+    const chosen = { ...candidates[0], status: 'claimed', claimedAt: now };
+    delete chosen._id;
+    await fsSetDoc('_bridge_jobs', chosen.jobId, chosen);
+    return chosen;
+  }
+  return mutateLocalBridgeState((state) => {
+    const candidates = Object.values(state.jobs)
+      .filter((j) => j.bridgeId === bridgeId && j.status === 'queued' && (!j.expiresAt || j.expiresAt > now))
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    if (!candidates.length) return null;
+    const chosen = candidates[0];
+    chosen.status = 'claimed';
+    chosen.claimedAt = now;
+    state.jobs[chosen.jobId] = chosen;
+    return { ...chosen };
+  });
+}
+
+export async function failJobsForBridge(bridgeId, errorMessage) {
+  const now = Date.now();
+  if (isFirestoreConfigured()) {
+    const allJobs = await fsListCollection('_bridge_jobs');
+    const targets = allJobs.filter(
+      (j) => j.bridgeId === bridgeId && (j.status === 'queued' || j.status === 'claimed')
+    );
+    await Promise.all(
+      targets.map((j) => {
+        const updated = { ...j, status: 'error', error: errorMessage, completedAt: now };
+        delete updated._id;
+        return fsSetDoc('_bridge_jobs', j.jobId, updated).catch(() => {});
+      })
+    );
+    return targets.length;
+  }
+  return mutateLocalBridgeState((state) => {
+    let count = 0;
+    for (const j of Object.values(state.jobs)) {
+      if (j.bridgeId === bridgeId && (j.status === 'queued' || j.status === 'claimed')) {
+        j.status = 'error';
+        j.error = errorMessage;
+        j.completedAt = now;
+        count += 1;
+      }
+    }
+    return count;
+  });
+}
+
+export async function pruneExpiredRecords(bridgeTtlMs = 60_000) {
+  const now = Date.now();
+  if (isFirestoreConfigured()) {
+    const [pairings, devices, jobs] = await Promise.all([
+      fsListCollection('_bridge_pairings').catch(() => []),
+      fsListCollection('_bridge_devices').catch(() => []),
+      fsListCollection('_bridge_jobs').catch(() => []),
+    ]);
+    const deletes = [];
+    for (const p of pairings) {
+      if (p.expiresAt && p.expiresAt <= now) deletes.push(fsDeleteDoc('_bridge_pairings', p.code || p._id).catch(() => {}));
+    }
+    for (const d of devices) {
+      if (d.lastSeenAt && now - d.lastSeenAt > bridgeTtlMs) {
+        deletes.push(fsDeleteDoc('_bridge_devices', d.bridgeId || d._id).catch(() => {}));
+      }
+    }
+    for (const j of jobs) {
+      if ((j.expiresAt && j.expiresAt <= now) || (j.completedAt && now - j.completedAt > 5 * 60_000)) {
+        deletes.push(fsDeleteDoc('_bridge_jobs', j.jobId || j._id).catch(() => {}));
+      }
+    }
+    if (deletes.length) await Promise.all(deletes);
+    return;
+  }
+  await mutateLocalBridgeState((state) => {
+    for (const [code, p] of Object.entries(state.pairings)) {
+      if (p.expiresAt && p.expiresAt <= now) delete state.pairings[code];
+    }
+    for (const [id, d] of Object.entries(state.devices)) {
+      if (d.lastSeenAt && now - d.lastSeenAt > bridgeTtlMs) delete state.devices[id];
+    }
+    for (const [jobId, j] of Object.entries(state.jobs)) {
+      if ((j.expiresAt && j.expiresAt <= now) || (j.completedAt && now - j.completedAt > 5 * 60_000)) {
+        delete state.jobs[jobId];
+      }
+    }
+  });
+}
+
+// ───────────────────────── AI Routing & BYOK Key Store ─────────────────────────
+
+export async function loadAiConfigDoc() {
+  if (isFirestoreConfigured()) {
+    const doc = await fsGetDoc('_app_config', 'ai_routing').catch(() => null);
+    if (doc) return doc;
+  }
+  const local = await readJsonFile(AI_CONFIG_FILE, {});
+  return local && typeof local === 'object' ? local : {};
+}
+
+export async function saveAiConfigDoc(doc) {
+  const payload = {
+    routing: doc.routing || {},
+    encryptedKeys: doc.encryptedKeys || {},
+    updatedAt: new Date().toISOString(),
+  };
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_app_config', 'ai_routing', payload);
+    return payload;
+  }
+  await serializeFileOp(async () => {
+    await writeJsonFileAtomic(AI_CONFIG_FILE, payload);
+  });
+  return payload;
+}
+
+export function resolveStoredKeyInfo(configDoc, canonicalId) {
+  const spec = CLOUD_KEY_SPECS[canonicalId];
+  if (!spec) return { key: '', masked: '', configured: false, source: 'none' };
+
+  const encEntry = configDoc?.encryptedKeys?.[canonicalId];
+  if (encEntry && typeof encEntry === 'object') {
+    const decrypted = decryptSecret(encEntry);
+    if (decrypted) {
+      return {
+        key: decrypted,
+        masked: encEntry.masked || maskSecret(decrypted),
+        configured: true,
+        source: 'saved',
+      };
+    }
+  }
+
+  const envVal = getEnvValue(spec.envVar);
+  if (envVal) {
+    return {
+      key: envVal,
+      masked: maskSecret(envVal),
+      configured: true,
+      source: 'env',
+    };
+  }
+
+  return { key: '', masked: '', configured: false, source: 'none' };
+}
+
+export function buildMaskedKeysSummary(configDoc) {
+  const keys = {};
+  for (const id of Object.keys(CLOUD_KEY_SPECS)) {
+    const info = resolveStoredKeyInfo(configDoc, id);
+    keys[id] = {
+      configured: info.configured,
+      masked: info.masked,
+      source: info.source,
+    };
+  }
+  return keys;
+}
+
+// ───────────────────────── Generic App Doc Store (Vercel EROFS safe) ─────────────────────────
+
+export async function loadAppDoc(docId, fallback = null) {
+  if (isFirestoreConfigured()) {
+    const doc = await fsGetDoc('_app_config', docId).catch(() => null);
+    if (doc && 'payload' in doc) return doc.payload;
+  }
+  const all = await readJsonFile(APP_DOCS_FILE, {});
+  return docId in all ? all[docId] : fallback;
+}
+
+export async function saveAppDoc(docId, payload) {
+  if (isFirestoreConfigured()) {
+    await fsSetDoc('_app_config', docId, { payload, updatedAt: new Date().toISOString() });
+    return true;
+  }
+  await serializeFileOp(async () => {
+    const all = await readJsonFile(APP_DOCS_FILE, {});
+    all[docId] = payload;
+    await writeJsonFileAtomic(APP_DOCS_FILE, all);
+  });
+  return true;
+}
+
+// ───────────────────────── Cloudflare R2 SigV4 Presign & Storage Status ─────────────────────────
+
+const MAX_CHUNKED_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+const VERCEL_MAX_DIRECT_BYTES = 4_500_000; // 4.5 MB serverless body limit
+
+let _zdProbeCache = { checkedAt: 0, cliAvailable: false, connected: false };
+
+async function probeLocalZeroDrive() {
+  if (IS_VERCEL) return { cliAvailable: false, connected: false };
+  if (Date.now() - _zdProbeCache.checkedAt < 15_000) {
+    return _zdProbeCache;
+  }
+  let cliPath = '';
+  for (const bin of ['zd', 'zerodrive']) {
+    try {
+      const { stdout } = await execFileAsync(process.platform === 'win32' ? 'where' : 'which', [bin], {
+        timeout: 2000,
+      });
+      if (stdout && stdout.trim()) {
+        cliPath = stdout.trim().split(/\r?\n/)[0];
+        break;
+      }
+    } catch {}
+  }
+  if (!cliPath) {
+    _zdProbeCache = { checkedAt: Date.now(), cliAvailable: false, connected: false };
+    return _zdProbeCache;
+  }
+  let connected = false;
+  try {
+    const { stdout, stderr } = await execFileAsync(cliPath, ['--no-color', 'status'], { timeout: 3000 });
+    const text = `${stdout}\n${stderr}`.toLowerCase();
+    connected = text.includes('mounted') && !text.includes('not mounted') && !text.includes('secret_access_key not found');
+  } catch {}
+  _zdProbeCache = { checkedAt: Date.now(), cliAvailable: true, connected };
+  return _zdProbeCache;
+}
+
+export function getR2Config() {
+  const accountId = getEnvValue('R2_ACCOUNT_ID');
+  const accessKeyId = getEnvValue('R2_ACCESS_KEY_ID');
+  const secretAccessKey = getEnvValue('R2_SECRET_ACCESS_KEY');
+  const bucket = getEnvValue('R2_BUCKET');
+  const prefix = (getEnvValue('R2_PREFIX') || 'OutlierLab').replace(/^\/+|\/+$/g, '') || 'OutlierLab';
+  const publicBaseUrl = getEnvValue('R2_PUBLIC_URL').replace(/\/+$/, '');
+  const configured = Boolean(accountId && accessKeyId && secretAccessKey && bucket);
+  return { accountId, accessKeyId, secretAccessKey, bucket, prefix, publicBaseUrl, configured };
+}
+
+export async function getStorageStatus() {
+  const r2 = getR2Config();
+  const zd = await probeLocalZeroDrive();
+  const firestoreConfigured = isFirestoreConfigured();
+  const mode = r2.configured
+    ? 'r2_presign'
+    : zd.connected
+      ? 'zerodrive_cli'
+      : 'local_disk';
+
+  return {
+    ok: true,
+    mode,
+    r2Configured: r2.configured,
+    r2Bucket: r2.configured ? r2.bucket : '',
+    r2Prefix: r2.prefix,
+    zerodriveConnected: zd.connected,
+    zerodriveCliAvailable: zd.cliAvailable,
+    firestoreConfigured,
+    persistence: getPersistenceMode(),
+    maxDirectUploadBytes: IS_VERCEL ? VERCEL_MAX_DIRECT_BYTES : MAX_CHUNKED_UPLOAD_BYTES,
+    maxChunkedUploadBytes: MAX_CHUNKED_UPLOAD_BYTES,
+    isServerless: IS_VERCEL,
+  };
+}
+
+function hmacSha256(key, data) {
+  return crypto.createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+function sha256Hex(data) {
+  return crypto.createHash('sha256').update(data, 'utf8').digest('hex');
+}
+
+function encodeRfc3986(str) {
+  return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+export function createR2PresignedPut({ workspaceId = 'aisimple', filename = 'draft.mp4', contentType = 'video/mp4', draftId = '', expiresSec = 900 }) {
+  const r2 = getR2Config();
+  if (!r2.configured) {
+    return {
+      ok: false,
+      fallback: 'local_chunked',
+      message:
+        'Cloudflare R2 credentials (R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET) are not configured on this server. Use local 2 MB chunked upload or connect Local Bridge.',
+    };
+  }
+
+  const safeWs = String(workspaceId || 'aisimple')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'aisimple';
+  const cleanName = path
+    .basename(String(filename || 'draft.mp4'))
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .slice(0, 120) || 'draft.mp4';
+  const uniqueTag = draftId
+    ? String(draftId).replace(/[^a-zA-Z0-9_-]+/g, '').slice(0, 64)
+    : `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const objectKey = `${r2.prefix}/${safeWs}/drafts/${uniqueTag}_${cleanName}`;
+
+  const host = `${r2.accountId}.r2.cloudflarestorage.com`;
+  const region = 'auto';
+  const service = 's3';
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
+  const credential = `${r2.accessKeyId}/${credentialScope}`;
+  const ttl = Math.max(60, Math.min(3600, Number(expiresSec) || 900));
+
+  const canonicalUri = `/${encodeRfc3986(r2.bucket)}/${objectKey.split('/').map(encodeRfc3986).join('/')}`;
+  const signedHeaders = 'host';
+  const queryParams = [
+    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+    ['X-Amz-Credential', credential],
+    ['X-Amz-Date', amzDate],
+    ['X-Amz-Expires', String(ttl)],
+    ['X-Amz-SignedHeaders', signedHeaders],
+  ].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const canonicalQuery = queryParams.map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`).join('&');
+  const canonicalHeaders = `host:${host}\n`;
+  const canonicalRequest = ['PUT', canonicalUri, canonicalQuery, canonicalHeaders, signedHeaders, 'UNSIGNED-PAYLOAD'].join('\n');
+
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, credentialScope, sha256Hex(canonicalRequest)].join('\n');
+  const kDate = hmacSha256(`AWS4${r2.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, service);
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+
+  const uploadUrl = `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+  const publicUrl = r2.publicBaseUrl
+    ? `${r2.publicBaseUrl}/${objectKey.split('/').map(encodeURIComponent).join('/')}`
+    : `r2://${r2.bucket}/${objectKey}`;
+
+  return {
+    ok: true,
+    mode: 'r2_presign',
+    uploadUrl,
+    method: 'PUT',
+    headers: { 'Content-Type': contentType || 'video/mp4' },
+    objectKey,
+    bucket: r2.bucket,
+    publicUrl,
+    expiresAt: Date.now() + ttl * 1000,
+    maxBytes: MAX_CHUNKED_UPLOAD_BYTES,
+  };
+}

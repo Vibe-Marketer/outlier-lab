@@ -1206,6 +1206,9 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     writeLS(LS_ACTIVE_WS, _activeWsId);
     closeWorkspaceMenu();
     loadBrain(target.id);
+    if (window.OL_FIREBASE && typeof window.OL_FIREBASE.setActiveWorkspace === "function") {
+      try { window.OL_FIREBASE.setActiveWorkspace(target.id); } catch (_) {}
+    }
     refreshSidebar();
     emit("workspace:change", target);
     renderCurrentRoute();
@@ -2325,18 +2328,32 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     try {
       const res = await api("/api/ai/status", undefined, { timeout: 3500 });
       window.__LIVE_STUDIO__ = true;
-      _aiStatus = { checked: true, live: true, ...res };
-      const hasProvider = Boolean(res.default || res.claude || res.codex || res.anthropic_api || res.openai_api);
+      _aiStatus = { checked: true, live: true, online: true, ...res };
+      const providerReady = Array.isArray(res.providers) && res.providers.some((p) => p && p.ready);
+      const hasProvider = Boolean(
+        res.default ||
+        Number(res.bridgeCount || 0) > 0 ||
+        providerReady ||
+        res.claude ||
+        res.codex ||
+        res.gemini ||
+        res.anthropic ||
+        res.anthropic_api ||
+        res.openai ||
+        res.openai_api ||
+        res.openrouter ||
+        res.fal
+      );
       if (dot) {
         dot.classList.remove("warn", "off");
         dot.classList.add(hasProvider ? "ok" : "warn");
-        dot.title = hasProvider ? ("Live AI ready (" + (res.default || "connected") + ")") : "Local server connected — configure AI provider";
+        dot.title = hasProvider ? ("Live AI ready (" + (res.default || "connected") + ")") : "Server connected — configure Local Bridge or Backup AI";
       }
       emit("ai:status", _aiStatus);
       // Hydrate active workspace brain from server once live studio confirmed
       loadBrain(_activeWsId);
     } catch (_) {
-      _aiStatus = { checked: true, live: false, default: null };
+      _aiStatus = { checked: true, live: false, online: false, default: null };
       if (dot) {
         dot.classList.remove("ok");
         dot.classList.add("warn");

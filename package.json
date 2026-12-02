@@ -6,8 +6,8 @@
     "build:firebase": "esbuild src/firebase-client.js --bundle --format=iife --outfile=dist/firebase-client.bundle.js",
     "dev": "npm run build:firebase && node server.js",
     "start": "node server.js",
-    "build": "npm run build:firebase && node --check server.js && node --check ai-router.js && node --check bridge-script.js && node --check ai-bridge-ui.js",
-    "lint": "eslint firestore.rules && node --check server.js && node --check ai-router.js && node --check bridge-script.js && node --check ai-bridge-ui.js",
+    "build": "npm run build:firebase && node --check server.js && node --check ai-router.js && node --check bridge-store.js && node --check bridge-script.js && node --check ai-bridge-ui.js && node --check auth.js && node --check api/index.js",
+    "lint": "eslint firestore.rules && node --check server.js && node --check ai-router.js && node --check bridge-store.js && node --check bridge-script.js && node --check ai-bridge-ui.js && node --check auth.js && node --check api/index.js",
     "test:auth": "node --test tests/auth.test.js"
   },
   "dependencies": {

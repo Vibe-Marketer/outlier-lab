@@ -13,6 +13,13 @@ def main():
         shutil.rmtree(output)
     output.mkdir()
     shutil.copy2(ROOT / "index.html", output / "index.html")
+    bridge_ui = ROOT / "ai-bridge-ui.js"
+    if bridge_ui.is_file():
+        shutil.copy2(bridge_ui, output / "ai-bridge-ui.js")
+    firebase_bundle = ROOT / "dist" / "firebase-client.bundle.js"
+    if firebase_bundle.is_file():
+        (output / "dist").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(firebase_bundle, output / "dist" / "firebase-client.bundle.js")
     # Only the public key is embedded. The secret key stays in Vercel's server
     # environment and is used exclusively by middleware.js.
     public_key = os.environ.get("CLERK_PUBLISHABLE_KEY")

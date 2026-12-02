@@ -13,10 +13,13 @@ where you can:
 Pure stdlib — no pip install needed. Localhost-only binding.
 """
 
+import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import socketserver
 import subprocess
@@ -48,14 +51,899 @@ ROOT = Path(__file__).resolve().parent
 ENV_FILE = ROOT / ".env"
 CONFIG_FILE = ROOT / "config.json"
 ADMIN_HTML = ROOT / "admin.html"
+BRIDGE_STATE_FILE = ROOT / ".cache" / "bridge-state.json"
+AI_CONFIG_FILE = ROOT / ".cache" / "ai-config.json"
 
 PORT = 4747
 HOST = "127.0.0.1"
 CONFIG_LOCK = threading.RLock()
 BRAIN_LOCK = threading.RLock()
+BRIDGE_LOCK = threading.RLock()
 
 # Apify actor IDs
 IG_SCRAPER = "shu8hvrXbJbY3Eb9W"  # apify/instagram-scraper (general)
+
+# ───────────────────────── Bridge, Multi-Provider AI & Storage Helpers ─────────────────────────
+
+_MODALITY_LANES = [
+    {"id": "text", "label": "Text & Strategy", "shortLabel": "Text", "description": "Chief of Staff chat, scripts, breakdowns, and creative arsenal."},
+    {"id": "vision", "label": "Vision & Reel Audits", "shortLabel": "Vision", "description": "Watch Frames and multimodal visual pacing audits."},
+    {"id": "image", "label": "Image Generation", "shortLabel": "Image", "description": "Text-to-Image and Image-to-Image thumbnails & visual concepts."},
+    {"id": "text_to_video", "label": "Text → Video", "shortLabel": "T2V", "description": "Generate B-roll or concept clips directly from text prompts."},
+    {"id": "image_to_video", "label": "Image → Video", "shortLabel": "I2V", "description": "Animate reference frames or thumbnails into motion clips."},
+    {"id": "video_to_video", "label": "Video → Video", "shortLabel": "V2V", "description": "Edit, restyle, upscale, or lip-sync existing video footage."},
+]
+
+_AI_PROVIDER_CATALOG = [
+    {
+        "id": "bridge:codex",
+        "label": "Codex CLI (Local Bridge)",
+        "shortLabel": "Bridge · Codex CLI",
+        "tier": "bridge",
+        "capabilityKey": "codex",
+        "description": "Uses your local ChatGPT / Codex CLI subscription via the Local Subscription Bridge ($0 API).",
+        "defaultModel": "default",
+        "models": ["default", "gpt-5-codex", "o4-mini", "gpt-4.1"],
+        "modalities": ["text", "vision"],
+        "modelsByModality": {
+            "text": ["default", "gpt-5-codex", "o4-mini", "gpt-4.1"],
+            "vision": ["default", "gpt-5-codex", "gpt-4.1"],
+        },
+        "allowCustomModel": True,
+    },
+    {
+        "id": "bridge:claude",
+        "label": "Claude Code CLI (Local Bridge)",
+        "shortLabel": "Bridge · Claude Code",
+        "tier": "bridge",
+        "capabilityKey": "claude",
+        "description": "Uses your local Claude Pro / Max subscription via the Local Subscription Bridge ($0 API).",
+        "defaultModel": "sonnet",
+        "models": ["sonnet", "opus", "haiku"],
+        "modalities": ["text", "vision"],
+        "modelsByModality": {
+            "text": ["sonnet", "opus", "haiku"],
+            "vision": ["sonnet", "opus"],
+        },
+        "allowCustomModel": True,
+    },
+    {
+        "id": "bridge:gemini",
+        "label": "Gemini CLI (Local Bridge)",
+        "shortLabel": "Bridge · Gemini CLI",
+        "tier": "bridge",
+        "capabilityKey": "gemini_cli",
+        "description": "Uses your local Gemini CLI subscription via the Local Subscription Bridge ($0 API).",
+        "defaultModel": "default",
+        "models": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+        "modalities": ["text", "vision"],
+        "modelsByModality": {
+            "text": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+            "vision": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+        },
+        "allowCustomModel": True,
+    },
+    {
+        "id": "bridge:ollama",
+        "label": "Ollama / Local LLM (Local Bridge)",
+        "shortLabel": "Bridge · Ollama",
+        "tier": "bridge",
+        "capabilityKey": "ollama",
+        "description": "Routes locally to Ollama on your machine ($0 API, 100% private).",
+        "defaultModel": "llama3.2",
+        "models": ["llama3.2", "qwen2.5:14b", "deepseek-r1:14b", "mistral"],
+        "modalities": ["text"],
+        "modelsByModality": {
+            "text": ["llama3.2", "qwen2.5:14b", "deepseek-r1:14b", "mistral"],
+        },
+        "allowCustomModel": True,
+    },
+    {
+        "id": "anthropic",
+        "label": "Anthropic API (Backup Cloud)",
+        "shortLabel": "Backup · Anthropic",
+        "tier": "cloud",
+        "envVar": "ANTHROPIC_API_KEY",
+        "description": "Direct Anthropic Messages API for strategy, scripts, and multimodal vision audits.",
+        "defaultModel": "claude-sonnet-4-20250514",
+        "models": ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest", "claude-opus-4-20250514"],
+        "modalities": ["text", "vision"],
+        "modelsByModality": {
+            "text": ["claude-sonnet-4-20250514", "claude-3-5-haiku-latest", "claude-opus-4-20250514"],
+            "vision": ["claude-sonnet-4-20250514", "claude-opus-4-20250514"],
+        },
+        "allowCustomModel": True,
+    },
+    {
+        "id": "openai",
+        "label": "OpenAI API (Backup Cloud)",
+        "shortLabel": "Backup · OpenAI",
+        "tier": "cloud",
+        "envVar": "OPENAI_API_KEY",
+        "description": "Direct OpenAI API for text, vision audits, and gpt-image-1 image generation.",
+        "defaultModel": "gpt-4.1-mini",
+        "models": ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+        "modalities": ["text", "vision", "image"],
+        "modelsByModality": {
+            "text": ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+            "vision": ["gpt-4.1", "gpt-4.1-mini"],
+            "image": ["gpt-image-1"],
+        },
+        "allowCustomModel": True,
+    },
+    {
+        "id": "gemini",
+        "label": "Google Gemini API (Backup Cloud)",
+        "shortLabel": "Backup · Gemini",
+        "tier": "cloud",
+        "envVar": "GEMINI_API_KEY",
+        "description": "Official Google Gemini API for text, vision, Imagen image generation, and Veo text-to-video.",
+        "defaultModel": "gemini-2.5-flash",
+        "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+        "modalities": ["text", "vision", "image", "text_to_video"],
+        "modelsByModality": {
+            "text": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+            "vision": ["gemini-2.5-flash", "gemini-2.5-pro"],
+            "image": ["imagen-3.0-generate-002", "gemini-2.5-flash-image-preview"],
+            "text_to_video": ["veo-2.0-generate-001", "veo-3.0-generate-preview"],
+        },
+        "allowCustomModel": True,
+    },
+    {
+        "id": "openrouter",
+        "label": "OpenRouter (Backup Cloud)",
+        "shortLabel": "Backup · OpenRouter",
+        "tier": "cloud",
+        "envVar": "OPENROUTER_API_KEY",
+        "description": "Multi-model cloud router for text and vision LLMs.",
+        "defaultModel": "anthropic/claude-sonnet-4",
+        "models": [
+            "anthropic/claude-sonnet-4",
+            "openai/gpt-4.1-mini",
+            "google/gemini-2.5-flash",
+            "meta-llama/llama-3.3-70b-instruct",
+        ],
+        "modalities": ["text", "vision"],
+        "modelsByModality": {
+            "text": [
+                "anthropic/claude-sonnet-4",
+                "openai/gpt-4.1-mini",
+                "google/gemini-2.5-flash",
+                "meta-llama/llama-3.3-70b-instruct",
+            ],
+            "vision": ["anthropic/claude-sonnet-4", "openai/gpt-4.1", "google/gemini-2.5-flash"],
+        },
+        "allowCustomModel": True,
+    },
+    {
+        "id": "fal",
+        "label": "Fal.ai (Visual & Video Media)",
+        "shortLabel": "Media · Fal.ai",
+        "tier": "cloud",
+        "envVar": "FAL_KEY",
+        "description": "Dedicated media generation API for Image (Flux/Ideogram/Recraft), T2V, I2V, and V2V (Veo 3, Kling, Wan, Topaz, Sync).",
+        "defaultModel": "fal-ai/flux-pro/v1.1",
+        "models": [
+            "fal-ai/flux-pro/v1.1",
+            "fal-ai/flux/schnell",
+            "fal-ai/ideogram/v3",
+            "fal-ai/recraft-v3",
+            "fal-ai/veo3",
+            "fal-ai/kling-video/v2.1/master/text-to-video",
+            "fal-ai/wan-25-preview/text-to-video",
+            "fal-ai/minimax/hailuo-02/standard/text-to-video",
+            "fal-ai/kling-video/v2.1/master/image-to-video",
+            "fal-ai/veo3/image-to-video",
+            "fal-ai/wan-25-preview/image-to-video",
+            "fal-ai/luma-dream-machine/ray-2/image-to-video",
+            "fal-ai/kling-video/o1/video-to-video/edit",
+            "fal-ai/wan-25-preview/video-to-video",
+            "fal-ai/topaz/upscale/video",
+            "fal-ai/sync-lipsync/v2",
+        ],
+        "modalities": ["image", "text_to_video", "image_to_video", "video_to_video"],
+        "modelsByModality": {
+            "image": ["fal-ai/flux-pro/v1.1", "fal-ai/flux/schnell", "fal-ai/ideogram/v3", "fal-ai/recraft-v3"],
+            "text_to_video": [
+                "fal-ai/veo3",
+                "fal-ai/kling-video/v2.1/master/text-to-video",
+                "fal-ai/wan-25-preview/text-to-video",
+                "fal-ai/minimax/hailuo-02/standard/text-to-video",
+            ],
+            "image_to_video": [
+                "fal-ai/kling-video/v2.1/master/image-to-video",
+                "fal-ai/veo3/image-to-video",
+                "fal-ai/wan-25-preview/image-to-video",
+                "fal-ai/luma-dream-machine/ray-2/image-to-video",
+            ],
+            "video_to_video": [
+                "fal-ai/kling-video/o1/video-to-video/edit",
+                "fal-ai/wan-25-preview/video-to-video",
+                "fal-ai/topaz/upscale/video",
+                "fal-ai/sync-lipsync/v2",
+            ],
+        },
+        "allowCustomModel": True,
+    },
+]
+
+_AI_PROVIDER_BY_ID = {p["id"]: p for p in _AI_PROVIDER_CATALOG}
+_AI_PROVIDER_ALIASES = {
+    "bridge:gemini_cli": "bridge:gemini",
+    "anthropic_api": "anthropic",
+    "openai_api": "openai",
+    "gemini_api": "gemini",
+    "fal.ai": "fal",
+    "fal_ai": "fal",
+}
+_CLOUD_ENV_VARS = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "fal": "FAL_KEY",
+}
+_BRIDGE_TTL_MS = 65_000
+_PAIR_TTL_MS = 10 * 60_000
+_BRIDGE_SCRIPT_CACHE = {"mtime": 0.0, "text": ""}
+
+
+def _canon_provider(raw):
+    k = str(raw or "").strip().lower()
+    if k in _AI_PROVIDER_BY_ID:
+        return k
+    return _AI_PROVIDER_ALIASES.get(k, "")
+
+
+def _env_map():
+    out = {}
+    if ENV_FILE.exists():
+        try:
+            for line in ENV_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    return out
+
+
+def _env_get(name):
+    return (os.environ.get(name) or _env_map().get(name, "")).strip()
+
+
+def _mask_secret(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return ("*" * max(4, len(s) - 2)) + s[-2:]
+    m = re.match(r"^([a-zA-Z0-9_-]{2,8}[-_])", s)
+    prefix = m.group(1) if m else s[:3]
+    return f"{prefix}••••••{s[-4:]}"
+
+
+def _atomic_write_private_json(file_path, payload):
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=file_path.parent, delete=False) as fh:
+            tmp_name = fh.name
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, file_path)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _default_modality_defaults():
+    return {
+        "text": {"provider": "auto", "model": ""},
+        "vision": {"provider": "auto", "model": ""},
+        "image": {"provider": "fal", "model": "fal-ai/flux-pro/v1.1"},
+        "text_to_video": {"provider": "fal", "model": "fal-ai/veo3"},
+        "image_to_video": {"provider": "fal", "model": "fal-ai/kling-video/v2.1/master/image-to-video"},
+        "video_to_video": {"provider": "fal", "model": "fal-ai/kling-video/o1/video-to-video/edit"},
+    }
+
+
+def _provider_supports_modality(pid, modality="text"):
+    meta = _AI_PROVIDER_BY_ID.get(_canon_provider(pid))
+    return bool(meta and modality in (meta.get("modalities") or []))
+
+
+def _default_ai_routing():
+    return {
+        "mode": "bridge_first",
+        "fallbackOrder": [p["id"] for p in _AI_PROVIDER_CATALOG],
+        "providers": {p["id"]: {"enabled": True, "model": p["defaultModel"]} for p in _AI_PROVIDER_CATALOG},
+        "modalityDefaults": _default_modality_defaults(),
+    }
+
+
+def _normalize_ai_routing(raw):
+    base = _default_ai_routing()
+    if not isinstance(raw, dict):
+        return base
+    mode = raw.get("mode") if raw.get("mode") in {"bridge_first", "bridge_only", "cloud_first"} else base["mode"]
+    seen = set()
+    order = []
+    if isinstance(raw.get("fallbackOrder"), list):
+        for item in raw["fallbackOrder"]:
+            cid = _canon_provider(item)
+            if cid and cid not in seen:
+                seen.add(cid)
+                order.append(cid)
+    for p in _AI_PROVIDER_CATALOG:
+        if p["id"] not in seen:
+            order.append(p["id"])
+    incoming = {}
+    if isinstance(raw.get("providers"), dict):
+        for k, v in raw["providers"].items():
+            cid = _canon_provider(k)
+            if cid and isinstance(v, dict):
+                incoming[cid] = {**incoming.get(cid, {}), **v}
+    providers = {}
+    for p in _AI_PROVIDER_CATALOG:
+        inc = incoming.get(p["id"], {})
+        raw_model = str(inc.get("model") or "").strip()[:120]
+        if p["id"] == "gemini" and raw_model in {"gemini-4-hydrogen", "gemini-3.1-flash-lite"}:
+            raw_model = p["defaultModel"]
+        if p["id"] == "fal" and raw_model == "fal-ai/any-llm":
+            raw_model = p["defaultModel"]
+        model = raw_model if raw_model and (p["allowCustomModel"] or raw_model in p["models"]) else p["defaultModel"]
+        providers[p["id"]] = {
+            "enabled": inc["enabled"] if isinstance(inc.get("enabled"), bool) else True,
+            "model": model,
+        }
+    inc_mod = raw.get("modalityDefaults") if isinstance(raw.get("modalityDefaults"), dict) else {}
+    mod_defaults = {}
+    for lane in _MODALITY_LANES:
+        lid = lane["id"]
+        d = base["modalityDefaults"][lid]
+        inc = inc_mod.get(lid) if isinstance(inc_mod.get(lid), dict) else {}
+        raw_prov = str(inc.get("provider") or d["provider"] or "auto").strip().lower()
+        prov = d["provider"]
+        if raw_prov == "auto":
+            prov = "auto"
+        else:
+            cid = _canon_provider(raw_prov)
+            if cid and _provider_supports_modality(cid, lid):
+                prov = cid
+        mdl = str(inc.get("model") or "").strip()[:140]
+        if prov != "auto":
+            pmeta = _AI_PROVIDER_BY_ID.get(prov) or {}
+            lmodels = (pmeta.get("modelsByModality") or {}).get(lid) or []
+            if not mdl:
+                mdl = lmodels[0] if lmodels else pmeta.get("defaultModel", "")
+        else:
+            mdl = ""
+        mod_defaults[lid] = {"provider": prov, "model": mdl}
+    return {"mode": mode, "fallbackOrder": order, "providers": providers, "modalityDefaults": mod_defaults}
+
+
+def _load_ai_config_doc():
+    if AI_CONFIG_FILE.exists():
+        try:
+            doc = json.loads(AI_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                return doc
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
+
+
+def _build_ai_keys_summary(doc):
+    enc = doc.get("encryptedKeys") if isinstance(doc.get("encryptedKeys"), dict) else {}
+    keys = {}
+    for cid, env_var in _CLOUD_ENV_VARS.items():
+        env_val = _env_get(env_var)
+        enc_entry = enc.get(cid) if isinstance(enc.get(cid), dict) else None
+        if enc_entry and enc_entry.get("masked"):
+            keys[cid] = {"configured": True, "masked": str(enc_entry["masked"]), "source": "saved"}
+        elif env_val:
+            keys[cid] = {"configured": True, "masked": _mask_secret(env_val), "source": "env"}
+        else:
+            keys[cid] = {"configured": False, "masked": "", "source": "none"}
+    return keys
+
+
+def _save_ai_config_payload(body):
+    with BRIDGE_LOCK:
+        doc = _load_ai_config_doc()
+        base_routing = _normalize_ai_routing(doc.get("routing"))
+        has_routing = any(k in body for k in ("mode", "fallbackOrder", "providers", "modalityDefaults"))
+        if has_routing:
+            merged_providers = dict(base_routing["providers"])
+            if isinstance(body.get("providers"), dict):
+                merged_providers.update(body["providers"])
+            merged_mod = dict(base_routing.get("modalityDefaults") or _default_modality_defaults())
+            if isinstance(body.get("modalityDefaults"), dict):
+                merged_mod.update(body["modalityDefaults"])
+            routing = _normalize_ai_routing({
+                "mode": body.get("mode", base_routing["mode"]),
+                "fallbackOrder": body.get("fallbackOrder", base_routing["fallbackOrder"]),
+                "providers": merged_providers,
+                "modalityDefaults": merged_mod,
+            })
+        else:
+            routing = base_routing
+
+        enc = dict(doc.get("encryptedKeys") if isinstance(doc.get("encryptedKeys"), dict) else {})
+        clear_keys = body.get("clearKeys") if isinstance(body.get("clearKeys"), list) else []
+        for raw_id in clear_keys:
+            cid = _canon_provider(raw_id)
+            if cid in _CLOUD_ENV_VARS:
+                enc.pop(cid, None)
+                update_env(ENV_FILE, _CLOUD_ENV_VARS[cid], "")
+
+        api_keys = body.get("apiKeys") if isinstance(body.get("apiKeys"), dict) else {}
+        for raw_id, raw_val in api_keys.items():
+            cid = _canon_provider(raw_id)
+            if cid not in _CLOUD_ENV_VARS:
+                continue
+            val = str(raw_val or "").strip()
+            if not val or "••••" in val:
+                continue
+            update_env(ENV_FILE, _CLOUD_ENV_VARS[cid], val)
+            enc.pop(cid, None)
+
+        new_doc = {
+            "routing": routing,
+            "encryptedKeys": enc,
+            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        _atomic_write_private_json(AI_CONFIG_FILE, new_doc)
+        return routing, _build_ai_keys_summary(new_doc)
+
+
+def _read_bridge_state():
+    if BRIDGE_STATE_FILE.exists():
+        try:
+            data = json.loads(BRIDGE_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    "pairings": data.get("pairings") if isinstance(data.get("pairings"), dict) else {},
+                    "devices": data.get("devices") if isinstance(data.get("devices"), dict) else {},
+                    "jobs": data.get("jobs") if isinstance(data.get("jobs"), dict) else {},
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"pairings": {}, "devices": {}, "jobs": {}}
+
+
+def _prune_bridge_state(state):
+    now_ms = int(time.time() * 1000)
+    state["pairings"] = {
+        k: v for k, v in state["pairings"].items()
+        if isinstance(v, dict) and (not v.get("expiresAt") or v["expiresAt"] > now_ms)
+    }
+    state["devices"] = {
+        k: v for k, v in state["devices"].items()
+        if isinstance(v, dict) and (not v.get("lastSeenAt") or now_ms - v["lastSeenAt"] <= _BRIDGE_TTL_MS)
+    }
+    state["jobs"] = {
+        k: v for k, v in state["jobs"].items()
+        if isinstance(v, dict)
+        and (not v.get("expiresAt") or v["expiresAt"] > now_ms)
+        and (not v.get("completedAt") or now_ms - v["completedAt"] <= 300_000)
+    }
+
+
+def _bridge_extract_token(headers):
+    x_tok = (headers.get("X-Bridge-Token") or "").strip()
+    if re.fullmatch(r"[a-fA-F0-9]{64}", x_tok):
+        return x_tok.lower()
+    auth = (headers.get("Authorization") or "").strip()
+    m = re.match(r"^Bearer\s+([a-fA-F0-9]{64})$", auth)
+    return m.group(1).lower() if m else ""
+
+
+def _bridge_auth_device(headers):
+    token = _bridge_extract_token(headers)
+    if not token:
+        return None
+    cand_hex = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now_ms = int(time.time() * 1000)
+    with BRIDGE_LOCK:
+        state = _read_bridge_state()
+        for dev in state["devices"].values():
+            if not isinstance(dev, dict):
+                continue
+            if dev.get("lastSeenAt") and now_ms - dev["lastSeenAt"] > _BRIDGE_TTL_MS * 2:
+                continue
+            expected = str(dev.get("tokenHashHex") or "")
+            if expected and hmac.compare_digest(cand_hex, expected):
+                return dict(dev)
+    return None
+
+
+def _bridge_list_devices():
+    now_ms = int(time.time() * 1000)
+    with BRIDGE_LOCK:
+        state = _read_bridge_state()
+        _prune_bridge_state(state)
+        out = []
+        for dev in state["devices"].values():
+            out.append({
+                "bridgeId": dev.get("bridgeId", ""),
+                "deviceName": dev.get("deviceName", "Local Machine"),
+                "capabilities": dev.get("capabilities") or {},
+                "connectedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((dev.get("connectedAt") or now_ms) / 1000)),
+                "lastSeenAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((dev.get("lastSeenAt") or now_ms) / 1000)),
+                "online": True,
+            })
+        return out
+
+
+def _bridge_script_text():
+    src = ROOT / "bridge-script.js"
+    try:
+        mtime = src.stat().st_mtime
+        if _BRIDGE_SCRIPT_CACHE["text"] and _BRIDGE_SCRIPT_CACHE["mtime"] == mtime:
+            return _BRIDGE_SCRIPT_CACHE["text"]
+        proc = subprocess.run(
+            ["node", "-e", "import('./bridge-script.js').then(m => process.stdout.write(m.generateBridgeScript()))"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            _BRIDGE_SCRIPT_CACHE["mtime"] = mtime
+            _BRIDGE_SCRIPT_CACHE["text"] = proc.stdout
+            return proc.stdout
+    except Exception:
+        pass
+    return "// Unable to generate outlier-bridge.mjs: ensure Node 18+ is installed.\n"
+
+
+def _build_storage_status():
+    r2_acct = _env_get("R2_ACCOUNT_ID")
+    r2_key = _env_get("R2_ACCESS_KEY_ID")
+    r2_sec = _env_get("R2_SECRET_ACCESS_KEY")
+    r2_bucket = _env_get("R2_BUCKET")
+    r2_prefix = (_env_get("R2_PREFIX") or "OutlierLab").strip("/") or "OutlierLab"
+    r2_configured = bool(r2_acct and r2_key and r2_sec and r2_bucket)
+    zd_cli = bool(zerodrive_bridge._find_cli()) if hasattr(zerodrive_bridge, "_find_cli") else False
+    zd_connected = False
+    if zd_cli:
+        try:
+            zd_info = zerodrive_bridge._inspect_cli_status(zerodrive_bridge._find_cli())
+            zd_connected = bool(zd_info.get("mounted"))
+        except Exception:
+            zd_connected = False
+    fs_configured = bool(_env_get("FIREBASE_SERVICE_ACCOUNT_JSON") or (_env_get("FIREBASE_CLIENT_EMAIL") and _env_get("FIREBASE_PRIVATE_KEY")))
+    mode = "r2_presign" if r2_configured else ("zerodrive_cli" if zd_connected else "local_disk")
+    return {
+        "ok": True,
+        "mode": mode,
+        "r2Configured": r2_configured,
+        "r2Bucket": r2_bucket if r2_configured else "",
+        "r2Prefix": r2_prefix,
+        "zerodriveConnected": zd_connected,
+        "zerodriveCliAvailable": zd_cli,
+        "firestoreConfigured": fs_configured,
+        "persistence": "firestore" if fs_configured else "local_file",
+        "maxDirectUploadBytes": reel_analyzer.MAX_UPLOAD_BYTES,
+        "maxChunkedUploadBytes": reel_analyzer.MAX_UPLOAD_BYTES,
+        "isServerless": False,
+    }
+
+
+def _build_enriched_ai_status():
+    local_det = ai_engine.detect_providers()
+    doc = _load_ai_config_doc()
+    routing = _normalize_ai_routing(doc.get("routing"))
+    keys = _build_ai_keys_summary(doc)
+    bridges = _bridge_list_devices()
+    storage = _build_storage_status()
+
+    def _has_bridge_cap(cap_key):
+        return any(bool((b.get("capabilities") or {}).get(cap_key)) for b in bridges)
+
+    providers_list = []
+    for meta in _AI_PROVIDER_CATALOG:
+        pid = meta["id"]
+        pref = routing["providers"].get(pid, {"enabled": True, "model": meta["defaultModel"]})
+        if meta["tier"] == "bridge":
+            local_ok = (pid == "bridge:claude" and bool(local_det.get("claude"))) or (pid == "bridge:codex" and bool(local_det.get("codex")))
+            ready = _has_bridge_cap(meta["capabilityKey"]) or local_ok
+            providers_list.append({
+                **meta,
+                "configured": ready,
+                "keySource": "bridge" if _has_bridge_cap(meta["capabilityKey"]) else ("local_cli" if local_ok else "none"),
+                "maskedKey": "",
+                "enabled": pref["enabled"],
+                "model": pref["model"],
+                "ready": ready,
+                "priority": routing["fallbackOrder"].index(pid) + 1,
+            })
+        else:
+            kinfo = keys.get(pid, {"configured": False, "masked": "", "source": "none"})
+            providers_list.append({
+                **meta,
+                "configured": kinfo["configured"],
+                "keySource": kinfo["source"],
+                "maskedKey": kinfo["masked"],
+                "enabled": pref["enabled"],
+                "model": pref["model"],
+                "ready": kinfo["configured"],
+                "priority": routing["fallbackOrder"].index(pid) + 1,
+            })
+
+    ready_by_id = {p["id"]: p["ready"] for p in providers_list}
+
+    def _lane_active(lane_id):
+        enabled_order = [
+            pid for pid in routing["fallbackOrder"]
+            if routing["providers"].get(pid, {}).get("enabled", True) and _provider_supports_modality(pid, lane_id)
+        ]
+        bridge_ids = [pid for pid in enabled_order if _AI_PROVIDER_BY_ID[pid]["tier"] == "bridge"]
+        cloud_ids = [pid for pid in enabled_order if _AI_PROVIDER_BY_ID[pid]["tier"] == "cloud"]
+        if routing["mode"] == "bridge_only":
+            cand = bridge_ids
+        elif routing["mode"] == "cloud_first":
+            cand = cloud_ids + bridge_ids
+        else:
+            cand = bridge_ids + cloud_ids
+        pref_prov = (routing.get("modalityDefaults") or {}).get(lane_id, {}).get("provider", "auto")
+        if pref_prov and pref_prov != "auto" and pref_prov in cand:
+            cand = [pref_prov] + [c for c in cand if c != pref_prov]
+        return next((pid for pid in cand if ready_by_id.get(pid)), None)
+
+    active_by_modality = {lane["id"]: _lane_active(lane["id"]) for lane in _MODALITY_LANES}
+    active_default = active_by_modality.get("text") or local_det.get("default")
+
+    return {
+        **local_det,
+        "claude": bool(local_det.get("claude") or _has_bridge_cap("claude")),
+        "codex": bool(local_det.get("codex") or _has_bridge_cap("codex")),
+        "geminiCli": _has_bridge_cap("gemini_cli"),
+        "ollama": _has_bridge_cap("ollama"),
+        "gemini": ready_by_id.get("gemini", False),
+        "anthropic": ready_by_id.get("anthropic", False),
+        "anthropic_api": ready_by_id.get("anthropic", False),
+        "anthropicApi": ready_by_id.get("anthropic", False),
+        "openai": ready_by_id.get("openai", False),
+        "openai_api": ready_by_id.get("openai", False),
+        "openaiApi": ready_by_id.get("openai", False),
+        "openrouter": ready_by_id.get("openrouter", False),
+        "fal": ready_by_id.get("fal", False),
+        "ytdlp": bool(social_sync._ytdlp_bin()),
+        "default": active_default,
+        "activeByModality": active_by_modality,
+        "routing": routing,
+        "modalities": _MODALITY_LANES,
+        "bridgeCount": len(bridges),
+        "bridges": bridges,
+        "providers": providers_list,
+        "storage": storage,
+        "persistence": storage["persistence"],
+    }
+
+
+def _bridge_pair(device_label="", origin="http://127.0.0.1:4747"):
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    p1 = "".join(secrets.choice(alphabet) for _ in range(4))
+    p2 = "".join(secrets.choice(alphabet) for _ in range(4))
+    code = f"OL-{p1}-{p2}"
+    now_ms = int(time.time() * 1000)
+    entry = {
+        "code": code,
+        "deviceLabel": str(device_label or "").strip()[:60],
+        "createdAt": now_ms,
+        "expiresAt": now_ms + _PAIR_TTL_MS,
+    }
+    with BRIDGE_LOCK:
+        state = _read_bridge_state()
+        _prune_bridge_state(state)
+        state["pairings"][code] = entry
+        _atomic_write_private_json(BRIDGE_STATE_FILE, state)
+    safe_origin = str(origin or "http://127.0.0.1:4747").rstrip("/")
+    return {
+        "ok": True,
+        **entry,
+        "commandMac": f'curl -fsSL "{safe_origin}/api/bridge/script" -o outlier-bridge.mjs && node outlier-bridge.mjs --server "{safe_origin}" --pair "{code}"',
+        "commandWin": f'curl.exe -fsSL "{safe_origin}/api/bridge/script" -o outlier-bridge.mjs; node outlier-bridge.mjs --server "{safe_origin}" --pair "{code}"',
+    }
+
+
+def _bridge_register(pair_code, device_name="", capabilities=None):
+    code = str(pair_code or "").strip().upper()
+    now_ms = int(time.time() * 1000)
+    with BRIDGE_LOCK:
+        state = _read_bridge_state()
+        _prune_bridge_state(state)
+        pairing = state["pairings"].pop(code, None)
+        if not pairing or (pairing.get("expiresAt") and pairing["expiresAt"] <= now_ms):
+            _atomic_write_private_json(BRIDGE_STATE_FILE, state)
+            return 401, {"ok": False, "message": "Invalid or expired pairing code. Generate a new code in Settings → AI Engine & Bridge."}
+        bridge_id = f"br_{secrets.token_hex(6)}"
+        token = secrets.token_hex(32)
+        caps = capabilities if isinstance(capabilities, dict) else {}
+        safe_caps = {
+            "codex": bool(caps.get("codex")),
+            "claude": bool(caps.get("claude")),
+            "gemini_cli": bool(caps.get("gemini_cli") or caps.get("gemini")),
+            "ollama": bool(caps.get("ollama")),
+            "ollamaModels": [str(m)[:80] for m in (caps.get("ollamaModels") or [])[:20]] if isinstance(caps.get("ollamaModels"), list) else [],
+            "zerodrive": bool(caps.get("zerodrive")),
+            "ffmpeg": bool(caps.get("ffmpeg")),
+            "platform": str(caps.get("platform") or "")[:32],
+            "arch": str(caps.get("arch") or "")[:32],
+            "nodeVersion": str(caps.get("nodeVersion") or "")[:32],
+        }
+        state["devices"][bridge_id] = {
+            "bridgeId": bridge_id,
+            "tokenHashHex": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            "deviceName": str(device_name or pairing.get("deviceLabel") or "Local Machine").strip()[:80],
+            "capabilities": safe_caps,
+            "connectedAt": now_ms,
+            "lastSeenAt": now_ms,
+        }
+        _atomic_write_private_json(BRIDGE_STATE_FILE, state)
+        return 200, {"ok": True, "bridgeId": bridge_id, "token": token}
+
+
+def _bridge_poll(device, capabilities=None):
+    bid = device.get("bridgeId")
+    deadline = time.time() + 8.0
+    while True:
+        now_ms = int(time.time() * 1000)
+        with BRIDGE_LOCK:
+            state = _read_bridge_state()
+            dev = state["devices"].get(bid)
+            if not dev:
+                return 401, {"ok": False, "disconnected": True, "message": "Bridge disconnected."}
+            dev["lastSeenAt"] = now_ms
+            if isinstance(capabilities, dict):
+                dev["capabilities"] = {
+                    **(dev.get("capabilities") or {}),
+                    "codex": bool(capabilities.get("codex")),
+                    "claude": bool(capabilities.get("claude")),
+                    "gemini_cli": bool(capabilities.get("gemini_cli") or capabilities.get("gemini")),
+                    "ollama": bool(capabilities.get("ollama")),
+                    "zerodrive": bool(capabilities.get("zerodrive")),
+                    "ffmpeg": bool(capabilities.get("ffmpeg")),
+                }
+            queued = [
+                j for j in state["jobs"].values()
+                if isinstance(j, dict) and j.get("bridgeId") == bid and j.get("status") == "queued"
+                and (not j.get("expiresAt") or j["expiresAt"] > now_ms)
+            ]
+            queued.sort(key=lambda j: j.get("createdAt") or 0)
+            if queued:
+                job = queued[0]
+                job["status"] = "claimed"
+                job["claimedAt"] = now_ms
+                _atomic_write_private_json(BRIDGE_STATE_FILE, state)
+                return 200, {
+                    "ok": True,
+                    "job": {
+                        "jobId": job.get("jobId", ""),
+                        "jobType": job.get("jobType", "text"),
+                        "provider": job.get("provider", ""),
+                        "model": job.get("model", ""),
+                        "prompt": job.get("prompt", ""),
+                        "system": job.get("system", ""),
+                        "payload": job.get("payload"),
+                    },
+                }
+            _atomic_write_private_json(BRIDGE_STATE_FILE, state)
+        if time.time() >= deadline:
+            return 200, {"ok": True, "job": None}
+        time.sleep(0.4)
+
+
+def _bridge_complete(device, payload):
+    bid = device.get("bridgeId")
+    job_id = str((payload or {}).get("jobId") or "").strip()
+    if not job_id:
+        return 400, {"ok": False, "message": "Missing jobId."}
+    now_ms = int(time.time() * 1000)
+    with BRIDGE_LOCK:
+        state = _read_bridge_state()
+        job = state["jobs"].get(job_id)
+        if not job or job.get("bridgeId") != bid:
+            return 400, {"ok": False, "message": "Unknown or expired jobId."}
+        if bid in state["devices"]:
+            state["devices"][bid]["lastSeenAt"] = now_ms
+        ok_flag = bool(payload.get("ok"))
+        job["status"] = "done" if ok_flag else "error"
+        job["completedAt"] = now_ms
+        job["resultText"] = str(payload.get("text") or "") if ok_flag else ""
+        job["resultEngine"] = str(payload.get("engine") or job.get("provider") or "bridge") if ok_flag else ""
+        job["resultLatencyMs"] = int(payload.get("latencyMs") or 0)
+        job["error"] = "" if ok_flag else str(payload.get("error") or "Local bridge execution failed")
+        _atomic_write_private_json(BRIDGE_STATE_FILE, state)
+    return 200, {"ok": True}
+
+
+def _bridge_disconnect(bridge_id):
+    now_ms = int(time.time() * 1000)
+    with BRIDGE_LOCK:
+        state = _read_bridge_state()
+        removed = bridge_id in state["devices"]
+        state["devices"].pop(bridge_id, None)
+        for j in state["jobs"].values():
+            if isinstance(j, dict) and j.get("bridgeId") == bridge_id and j.get("status") in {"queued", "claimed"}:
+                j["status"] = "error"
+                j["error"] = "Local bridge disconnected."
+                j["completedAt"] = now_ms
+        _atomic_write_private_json(BRIDGE_STATE_FILE, state)
+        return removed
+
+
+def _test_ai_provider_local(provider="auto", modality=""):
+    t0 = time.time()
+    cid = _canon_provider(provider)
+    if cid == "fal":
+        key = _env_get("FAL_KEY")
+        if not key:
+            return 503, {"ok": False, "latencyMs": 0, "message": "Fal.ai API key (FAL_KEY) is not configured yet.", "attempts": [{"provider": "fal", "status": "skipped", "reason": "FAL_KEY not configured"}]}
+        doc = _load_ai_config_doc()
+        routing = _normalize_ai_routing(doc.get("routing"))
+        model = (routing.get("modalityDefaults") or {}).get("image", {}).get("model") or "fal-ai/flux-pro/v1.1"
+        req = urllib.request.Request(
+            f"https://api.fal.ai/v1/models?endpoint_id={urllib.parse.quote(model, safe='')}",
+            headers={"Authorization": f"Key {key}", "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                _ = r.read(256)
+            ms = int((time.time() - t0) * 1000)
+            return 200, {"ok": True, "engine": f"fal ({model})", "providerId": "fal", "tier": "cloud", "modality": "image", "latencyMs": ms, "reply": f"Fal.ai API verified for visual/video modalities (Image, T2V, I2V, V2V) — model {model} ready.", "attempts": [{"provider": "fal", "status": "ok", "latencyMs": ms}]}
+        except urllib.error.HTTPError as exc:
+            ms = int((time.time() - t0) * 1000)
+            if exc.code == 404:
+                return 200, {"ok": True, "engine": f"fal ({model})", "providerId": "fal", "tier": "cloud", "modality": "image", "latencyMs": ms, "reply": f"Fal.ai API key accepted — visual/video modalities ready.", "attempts": [{"provider": "fal", "status": "ok", "latencyMs": ms}]}
+            return 503, {"ok": False, "latencyMs": ms, "message": f"Fal.ai API error ({exc.code})", "attempts": [{"provider": "fal", "status": "error", "latencyMs": ms, "reason": f"HTTP {exc.code}"}]}
+        except Exception as exc:
+            ms = int((time.time() - t0) * 1000)
+            return 503, {"ok": False, "latencyMs": ms, "message": str(exc)[:220], "attempts": [{"provider": "fal", "status": "error", "latencyMs": ms, "reason": str(exc)[:180]}]}
+
+    mapped = {
+        "bridge:claude": "claude",
+        "bridge:codex": "codex",
+        "anthropic": "anthropic_api",
+        "openai": "openai_api",
+    }.get(cid, provider or "auto")
+    try:
+        text, engine = ai_engine.run_ai(
+            "Confirm Outlier Lab AI routing is online in under 10 words.",
+            provider=mapped,
+            timeout=35,
+            expect_json=False,
+        )
+        ms = int((time.time() - t0) * 1000)
+        return 200, {
+            "ok": True,
+            "engine": engine,
+            "providerId": cid or engine,
+            "tier": "bridge" if str(cid).startswith("bridge:") else "cloud",
+            "modality": modality or "text",
+            "latencyMs": ms,
+            "reply": (text or "").strip()[:300],
+            "attempts": [{"provider": cid or engine, "status": "ok", "latencyMs": ms}],
+        }
+    except Exception as exc:
+        ms = int((time.time() - t0) * 1000)
+        return 503, {
+            "ok": False,
+            "latencyMs": ms,
+            "message": str(exc)[:260],
+            "attempts": [{"provider": cid or provider or "auto", "status": "error", "latencyMs": ms, "reason": str(exc)[:200]}],
+        }
 
 
 # ───────────────────────── helpers ─────────────────────────
@@ -262,9 +1150,38 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ai/status":
-            providers = ai_engine.detect_providers()
-            providers["ytdlp"] = bool(social_sync._ytdlp_bin())
-            self._json(200, providers)
+            self._json(200, _build_enriched_ai_status())
+            return
+
+        if path == "/api/ai/config":
+            doc = _load_ai_config_doc()
+            st = _build_storage_status()
+            self._json(200, {
+                "ok": True,
+                "routing": _normalize_ai_routing(doc.get("routing")),
+                "keys": _build_ai_keys_summary(doc),
+                "modalities": _MODALITY_LANES,
+                "persistence": st["persistence"],
+            })
+            return
+
+        if path == "/api/bridge/script":
+            body = _bridge_script_text().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="outlier-bridge.mjs"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/api/bridge/devices":
+            self._json(200, {"ok": True, "bridges": _bridge_list_devices()})
+            return
+
+        if path == "/api/storage/status":
+            self._json(200, _build_storage_status())
             return
 
         if path == "/api/ai/batch":
@@ -397,7 +1314,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         relative = urllib.parse.unquote(path).lstrip("/") or "index.html"
         parts = Path(relative).parts
         if any(part.startswith(".") for part in parts) or not (
-            relative in {"index.html", "admin.html", "refresh.log"}
+            relative in {"index.html", "admin.html", "refresh.log", "ai-bridge-ui.js", "dist/firebase-client.bundle.js"}
             or (parts and parts[0] in {"data", "thumbs", "clips"})
         ):
             self._json(404, {"error": "not_found"})
@@ -454,7 +1371,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", ct)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(file_size))
-            if ct.startswith("text/html"):
+            if ct.startswith("text/html") or relative in {"ai-bridge-ui.js", "dist/firebase-client.bundle.js"}:
                 self.send_header("Cache-Control", "no-store")
             self.end_headers()
             with open(safe_path, "rb") as fh:
@@ -485,6 +1402,82 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._post(path)
 
     def _post(self, path):
+
+        if path == "/api/ai/config":
+            data = self._body()
+            routing, keys = _save_ai_config_payload(data)
+            status = _build_enriched_ai_status()
+            self._json(200, {
+                "ok": True,
+                "routing": routing,
+                "keys": keys,
+                "modalities": _MODALITY_LANES,
+                "persistence": status["persistence"],
+                "status": status,
+            })
+            return
+
+        if path == "/api/ai/test":
+            data = self._body()
+            code, payload = _test_ai_provider_local(
+                provider=str(data.get("provider") or "auto").strip().lower(),
+                modality=str(data.get("modality") or "").strip().lower(),
+            )
+            self._json(code, payload)
+            return
+
+        if path == "/api/bridge/pair":
+            data = self._body()
+            host = self.headers.get("Host") or f"127.0.0.1:{PORT}"
+            origin = f"http://{host}"
+            self._json(200, _bridge_pair(data.get("deviceLabel") or "", origin=origin))
+            return
+
+        if path == "/api/bridge/register":
+            data = self._body()
+            code, payload = _bridge_register(
+                pair_code=data.get("pairCode") or "",
+                device_name=data.get("deviceName") or "",
+                capabilities=data.get("capabilities"),
+            )
+            self._json(code, payload)
+            return
+
+        if path == "/api/bridge/poll":
+            dev = _bridge_auth_device(self.headers)
+            if not dev:
+                self._json(401, {"ok": False, "message": "Unauthorized bridge token."})
+                return
+            data = self._body()
+            code, payload = _bridge_poll(dev, capabilities=data.get("capabilities"))
+            self._json(code, payload)
+            return
+
+        if path == "/api/bridge/result":
+            dev = _bridge_auth_device(self.headers)
+            if not dev:
+                self._json(401, {"ok": False, "message": "Unauthorized bridge token."})
+                return
+            data = self._body()
+            code, payload = _bridge_complete(dev, data)
+            self._json(code, payload)
+            return
+
+        if path == "/api/storage/presign":
+            st = _build_storage_status()
+            if not st["r2Configured"]:
+                self._json(200, {
+                    "ok": False,
+                    "fallback": "local_chunked",
+                    "message": "Cloudflare R2 credentials are not configured locally. Using local 2 MB chunked streaming upload.",
+                })
+                return
+            self._json(200, {
+                "ok": False,
+                "fallback": "local_chunked",
+                "message": "Use local 2 MB chunked streaming upload on localhost:4747.",
+            })
+            return
 
         if path == "/api/scopes":
             data = self._body()
@@ -1572,6 +2565,22 @@ class AdminHandler(BaseHTTPRequestHandler):
     def _delete(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        m = re.match(r"^/api/bridge/devices/(?P<bid>[a-zA-Z0-9_-]+)$", path)
+        if m:
+            bid = m.group("bid")
+            has_auth = bool(self.headers.get("Authorization") or self.headers.get("X-Bridge-Token"))
+            if has_auth:
+                dev = _bridge_auth_device(self.headers)
+                if not dev:
+                    self._json(401, {"ok": False, "message": "Unauthorized bridge token."})
+                    return
+                if dev.get("bridgeId") != bid:
+                    self._json(403, {"ok": False, "message": "Bridge token does not own this device."})
+                    return
+            removed = _bridge_disconnect(bid)
+            self._json(200, {"ok": removed, "bridgeId": bid})
+            return
 
         m = re.match(r"^/api/creators/(?P<handle>[^/]+)$", path)
         if m:

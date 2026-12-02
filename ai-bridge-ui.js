@@ -1,10 +1,319 @@
 /* ============================================================================
- * Outlier Lab — In-App AI Engine & Local Subscription Bridge Manager
- * Native UI/UX inside Settings & Integrations + Chat Engine Selector sync.
+ * Outlier Lab — In-App AI Engine, Local Subscription Bridge & Storage Manager
+ * First-class UI/UX inside Settings -> AI Engine & Bridge + Chief of Staff pill
  * ============================================================================ */
 (function initOutlierAiBridgeUI() {
   if (window.__OUTLIER_BRIDGE_UI_LOADED__) return;
   window.__OUTLIER_BRIDGE_UI_LOADED__ = true;
+
+  const LS_PREFERRED_ENGINE = 'ol_v2_preferred_engine';
+
+  const MODALITY_LANES = [
+    {
+      id: 'text',
+      label: 'Text & Strategy',
+      shortBadge: 'Text',
+      badgeCls: 'olb-pill--blue',
+      desc: 'Chief of Staff chat, scripts, breakdowns, offers & hooks',
+      allowAuto: true,
+    },
+    {
+      id: 'vision',
+      label: 'Vision & Reel Audit',
+      shortBadge: 'Vision',
+      badgeCls: 'olb-pill--lav',
+      desc: 'Watch frames, multimodal Reel Analyzer & keyframe scoring',
+      allowAuto: true,
+    },
+    {
+      id: 'image',
+      label: 'Image Generation',
+      shortBadge: 'Image',
+      badgeCls: 'olb-pill--ok',
+      desc: 'Text-to-Image & Image-to-Image thumbnails, stills & ads',
+      allowAuto: false,
+    },
+    {
+      id: 'text_to_video',
+      label: 'Text → Video',
+      shortBadge: 'T2V',
+      badgeCls: 'olb-pill--warn',
+      desc: 'Generate fresh B-roll and video concepts from text prompts',
+      allowAuto: false,
+    },
+    {
+      id: 'image_to_video',
+      label: 'Image → Video',
+      shortBadge: 'I2V',
+      badgeCls: 'olb-pill--warn',
+      desc: 'Animate still images, keyframes, and product shots into motion',
+      allowAuto: false,
+    },
+    {
+      id: 'video_to_video',
+      label: 'Video → Video',
+      shortBadge: 'V2V',
+      badgeCls: 'olb-pill--warn',
+      desc: 'Restyle footage, upscale video, and run lip-sync transformations',
+      allowAuto: false,
+    },
+  ];
+
+  const MODALITY_META = Object.fromEntries(MODALITY_LANES.map((m) => [m.id, m]));
+
+  const DEFAULT_PROVIDERS = [
+    {
+      id: 'bridge:codex',
+      label: 'Codex CLI (Local Bridge)',
+      shortLabel: 'Bridge · Codex CLI',
+      tier: 'bridge',
+      capabilityKey: 'codex',
+      description: 'Uses your local ChatGPT / Codex CLI subscription via Local Bridge ($0 API cost).',
+      defaultModel: 'default',
+      model: 'default',
+      models: ['default', 'gpt-5-codex', 'o4-mini', 'gpt-4.1'],
+      modalities: ['text', 'vision'],
+      modelsByModality: {
+        text: ['default', 'gpt-5-codex', 'o4-mini', 'gpt-4.1'],
+        vision: ['default', 'gpt-5-codex', 'gpt-4.1'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      priority: 1,
+    },
+    {
+      id: 'bridge:claude',
+      label: 'Claude Code CLI (Local Bridge)',
+      shortLabel: 'Bridge · Claude Code',
+      tier: 'bridge',
+      capabilityKey: 'claude',
+      description: 'Uses your local Claude Pro / Max CLI subscription via Local Bridge ($0 API cost).',
+      defaultModel: 'sonnet',
+      model: 'sonnet',
+      models: ['sonnet', 'opus', 'haiku'],
+      modalities: ['text', 'vision'],
+      modelsByModality: {
+        text: ['sonnet', 'opus', 'haiku'],
+        vision: ['sonnet', 'opus'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      priority: 2,
+    },
+    {
+      id: 'bridge:gemini',
+      label: 'Gemini CLI (Local Bridge)',
+      shortLabel: 'Bridge · Gemini CLI',
+      tier: 'bridge',
+      capabilityKey: 'gemini_cli',
+      description: 'Uses your local Gemini CLI subscription via Local Bridge ($0 API cost).',
+      defaultModel: 'default',
+      model: 'default',
+      models: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+      modalities: ['text', 'vision'],
+      modelsByModality: {
+        text: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+        vision: ['default', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      priority: 3,
+    },
+    {
+      id: 'bridge:ollama',
+      label: 'Ollama / Local LLM (Local Bridge)',
+      shortLabel: 'Bridge · Ollama',
+      tier: 'bridge',
+      capabilityKey: 'ollama',
+      description: 'Runs 100% locally via Ollama on your paired machine ($0 API cost).',
+      defaultModel: 'llama3.2',
+      model: 'llama3.2',
+      models: ['llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+      modalities: ['text'],
+      modelsByModality: {
+        text: ['llama3.2', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      priority: 4,
+    },
+    {
+      id: 'anthropic',
+      label: 'Anthropic API',
+      shortLabel: 'Backup · Anthropic API',
+      tier: 'cloud',
+      envVar: 'ANTHROPIC_API_KEY',
+      description: 'Optional fallback for Text & Vision via Anthropic Messages API.',
+      defaultModel: 'claude-sonnet-4-20250514',
+      model: 'claude-sonnet-4-20250514',
+      models: ['claude-sonnet-4-20250514', 'claude-3-5-haiku-latest'],
+      modalities: ['text', 'vision'],
+      modelsByModality: {
+        text: ['claude-sonnet-4-20250514', 'claude-3-5-haiku-latest'],
+        vision: ['claude-sonnet-4-20250514', 'claude-3-5-haiku-latest'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      configured: false,
+      keySource: 'none',
+      maskedKey: '',
+      priority: 5,
+    },
+    {
+      id: 'openai',
+      label: 'OpenAI API',
+      shortLabel: 'Backup · OpenAI API',
+      tier: 'cloud',
+      envVar: 'OPENAI_API_KEY',
+      description: 'Optional fallback for Text, Vision & Image (gpt-image-1) via OpenAI API.',
+      defaultModel: 'gpt-4.1-mini',
+      model: 'gpt-4.1-mini',
+      models: ['gpt-4.1-mini', 'gpt-4.1', 'o4-mini'],
+      modalities: ['text', 'vision', 'image'],
+      modelsByModality: {
+        text: ['gpt-4.1-mini', 'gpt-4.1', 'o4-mini'],
+        vision: ['gpt-4.1-mini', 'gpt-4.1'],
+        image: ['gpt-image-1'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      configured: false,
+      keySource: 'none',
+      maskedKey: '',
+      priority: 6,
+    },
+    {
+      id: 'gemini',
+      label: 'Google Gemini API',
+      shortLabel: 'Backup · Google Gemini',
+      tier: 'cloud',
+      envVar: 'GEMINI_API_KEY',
+      description: 'Optional fallback for Text, Vision, Image (Imagen) & Text-to-Video (Veo).',
+      defaultModel: 'gemini-2.5-flash',
+      model: 'gemini-2.5-flash',
+      models: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+      modalities: ['text', 'vision', 'image', 'text_to_video'],
+      modelsByModality: {
+        text: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+        vision: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+        image: ['imagen-3.0-generate-002', 'gemini-2.0-flash-preview-image-generation'],
+        text_to_video: ['veo-3.0-generate-preview', 'veo-2.0-generate-001'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      configured: false,
+      keySource: 'none',
+      maskedKey: '',
+      priority: 7,
+    },
+    {
+      id: 'openrouter',
+      label: 'OpenRouter',
+      shortLabel: 'Backup · OpenRouter',
+      tier: 'cloud',
+      envVar: 'OPENROUTER_API_KEY',
+      description: 'Multi-model cloud fallback for Text & Vision via OpenRouter.',
+      defaultModel: 'anthropic/claude-sonnet-4',
+      model: 'anthropic/claude-sonnet-4',
+      models: [
+        'anthropic/claude-sonnet-4',
+        'openai/gpt-4.1-mini',
+        'google/gemini-2.5-flash',
+        'meta-llama/llama-3.3-70b-instruct',
+      ],
+      modalities: ['text', 'vision'],
+      modelsByModality: {
+        text: [
+          'anthropic/claude-sonnet-4',
+          'openai/gpt-4.1-mini',
+          'google/gemini-2.5-flash',
+          'meta-llama/llama-3.3-70b-instruct',
+        ],
+        vision: [
+          'anthropic/claude-sonnet-4',
+          'openai/gpt-4.1-mini',
+          'google/gemini-2.5-flash',
+        ],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      configured: false,
+      keySource: 'none',
+      maskedKey: '',
+      priority: 8,
+    },
+    {
+      id: 'fal',
+      label: 'Fal.ai (Media Studio)',
+      shortLabel: 'Media · Fal.ai',
+      tier: 'cloud',
+      envVar: 'FAL_KEY',
+      description: 'Dedicated media generation engine for Image, Text-to-Video, Image-to-Video & Video-to-Video (never routed for text chat).',
+      defaultModel: 'fal-ai/flux-pro/v1.1',
+      model: 'fal-ai/flux-pro/v1.1',
+      models: ['fal-ai/flux-pro/v1.1', 'fal-ai/flux/schnell', 'fal-ai/ideogram/v3', 'fal-ai/recraft-v3'],
+      modalities: ['image', 'text_to_video', 'image_to_video', 'video_to_video'],
+      modelsByModality: {
+        image: ['fal-ai/flux-pro/v1.1', 'fal-ai/flux/schnell', 'fal-ai/ideogram/v3', 'fal-ai/recraft-v3'],
+        text_to_video: ['fal-ai/veo3', 'fal-ai/kling-video/v2.1/master/text-to-video', 'fal-ai/wan-25-preview/text-to-video', 'fal-ai/minimax/hailuo-02/standard/text-to-video'],
+        image_to_video: ['fal-ai/kling-video/v2.1/master/image-to-video', 'fal-ai/veo3/image-to-video', 'fal-ai/wan-25-preview/image-to-video', 'fal-ai/luma-dream-machine/ray-2/image-to-video'],
+        video_to_video: ['fal-ai/kling-video/v2/master/video-to-video', 'fal-ai/wan-25-preview/video-to-video', 'fal-ai/topaz/upscale/video', 'fal-ai/sync-lipsync'],
+      },
+      allowCustomModel: true,
+      enabled: true,
+      ready: false,
+      configured: false,
+      keySource: 'none',
+      maskedKey: '',
+      priority: 9,
+    },
+  ];
+
+  const DEFAULT_PROVIDER_BY_ID = Object.fromEntries(DEFAULT_PROVIDERS.map((p) => [p.id, p]));
+
+  function canonicalizeId(id) {
+    const s = String(id || '').trim().toLowerCase();
+    if (s === 'anthropic_api') return 'anthropic';
+    if (s === 'openai_api') return 'openai';
+    if (s === 'bridge:gemini_cli') return 'bridge:gemini';
+    if (s === 'fal.ai') return 'fal';
+    return s;
+  }
+
+  function providerSupportsModality(p, laneId) {
+    if (!p) return false;
+    const mods = Array.isArray(p.modalities) && p.modalities.length
+      ? p.modalities
+      : (DEFAULT_PROVIDER_BY_ID[canonicalizeId(p.id)]?.modalities || ['text']);
+    return mods.includes(laneId);
+  }
+
+  function providerModelsForLane(p, laneId) {
+    if (!p) return [];
+    const fallbackDef = DEFAULT_PROVIDER_BY_ID[canonicalizeId(p.id)];
+    const mbm = (p.modelsByModality && typeof p.modelsByModality === 'object' ? p.modelsByModality : null) ||
+      (fallbackDef && fallbackDef.modelsByModality) || {};
+    if (Array.isArray(mbm[laneId]) && mbm[laneId].length) return mbm[laneId];
+    if (Array.isArray(p.models) && p.models.length) return p.models;
+    return [p.model || p.defaultModel || 'default'];
+  }
+
+  function renderModalityBadges(modalities) {
+    const list = Array.isArray(modalities) ? modalities : [];
+    return list.map((mId) => {
+      const meta = MODALITY_META[mId];
+      if (!meta) return `<span class="olb-pill">${esc(mId)}</span>`;
+      return `<span class="olb-pill ${meta.badgeCls}" title="${esc(meta.label)}: ${esc(meta.desc)}">${esc(meta.shortBadge)}</span>`;
+    }).join('');
+  }
 
   function esc(str) {
     return String(str == null ? '' : str)
@@ -15,26 +324,279 @@
       .replace(/'/g, '&#39;');
   }
 
-  async function apiJson(url, body) {
-    const opts =
-      body !== undefined
-        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
-        : { method: 'GET' };
+  function extractMsg(val, fallback) {
+    if (window.OL && typeof window.OL.extractMessage === 'function') {
+      return window.OL.extractMessage(val, fallback || 'Request failed');
+    }
+    if (val == null) return fallback || 'Request failed';
+    if (typeof val === 'string') return val.trim() || (fallback || 'Request failed');
+    if (val instanceof Error) return val.message || (fallback || 'Request failed');
+    if (typeof val === 'object') {
+      if (typeof val.message === 'string' && val.message.trim()) return val.message.trim();
+      if (typeof val.error === 'string' && val.error.trim()) return val.error.trim();
+      if (val.error && typeof val.error.message === 'string' && val.error.message.trim()) return val.error.message.trim();
+    }
+    return fallback || 'Request failed';
+  }
+
+  function providerApiKeyField(providerId) {
+    const id = String(providerId || '').toLowerCase();
+    if (id === 'anthropic' || id === 'anthropic_api') return 'anthropic';
+    if (id === 'openai' || id === 'openai_api') return 'openai';
+    if (id === 'gemini') return 'gemini';
+    if (id === 'openrouter') return 'openrouter';
+    if (id === 'fal' || id === 'fal.ai') return 'fal';
+    return null;
+  }
+
+  function keyPlaceholder(keyField) {
+    const map = {
+      anthropic: 'sk-ant-api03-…',
+      openai: 'sk-proj-…',
+      gemini: 'AIzaSy…',
+      openrouter: 'sk-or-v1-…',
+      fal: 'fal_key_…',
+    };
+    return map[keyField] || 'Paste API key…';
+  }
+
+  function formatBytes(bytes) {
+    const b = Number(bytes || 0);
+    if (!b) return '0 B';
+    if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(0)} GB`;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.round(b / 1024)} KB`;
+  }
+
+  function getPreferredEngine() {
+    try {
+      return localStorage.getItem(LS_PREFERRED_ENGINE) || 'auto';
+    } catch (_) {
+      return 'auto';
+    }
+  }
+
+  function setPreferredEngine(val) {
+    try {
+      localStorage.setItem(LS_PREFERRED_ENGINE, val || 'auto');
+    } catch (_) {}
+  }
+
+  function ensureStyles() {
+    if (document.getElementById('ol-bridge-ui-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'ol-bridge-ui-styles';
+    style.textContent = `
+      .olb-stack { display: flex; flex-direction: column; gap: 16px; }
+      .olb-card {
+        background: var(--surface, #ffffff);
+        border: 1px solid var(--border, #e7e5df);
+        border-radius: 16px;
+        padding: 20px;
+        color: var(--ink, #18181b);
+        transition: border-color 0.15s ease, background 0.15s ease;
+      }
+      .olb-card--hero {
+        background: linear-gradient(135deg, var(--gold-soft, rgba(255,199,29,0.16)) 0%, var(--surface, #ffffff) 72%);
+        border-color: var(--gold-border, rgba(217,159,0,0.35));
+      }
+      .olb-card--soft {
+        background: var(--surface-2, #f2f0ea);
+        border-color: var(--border, #e7e5df);
+      }
+      .olb-title {
+        font-family: var(--font-display, "Sora", sans-serif);
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        margin: 0 0 4px;
+        color: var(--ink, #18181b);
+      }
+      .olb-hero-title {
+        font-family: var(--font-display, "Sora", sans-serif);
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.025em;
+        margin: 0 0 6px;
+        color: var(--ink, #18181b);
+      }
+      .olb-sub { font-size: 13px; color: var(--muted, #6b6a65); line-height: 1.5; margin: 0; }
+      .olb-muted { font-size: 12px; color: var(--muted, #6b6a65); line-height: 1.45; }
+      .olb-eyebrow {
+        font-size: 11px;
+        font-weight: 800;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--muted, #6b6a65);
+      }
+      .olb-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+      .olb-row-start { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .olb-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+      .olb-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+      @media (max-width: 900px) { .olb-grid-2, .olb-grid-3 { grid-template-columns: 1fr; } }
+
+      .olb-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 11.5px;
+        font-weight: 700;
+        background: var(--surface-2, #f2f0ea);
+        color: var(--ink-2, #3f3f46);
+        border: 1px solid var(--border, #e7e5df);
+      }
+      .olb-pill--ok { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); border-color: transparent; }
+      .olb-pill--warn { background: var(--amber-soft, rgba(180,83,9,0.12)); color: var(--amber, #b45309); border-color: transparent; }
+      .olb-pill--err { background: var(--red-soft, rgba(185,28,28,0.12)); color: var(--red, #b91c1c); border-color: transparent; }
+      .olb-pill--blue { background: var(--blue-soft, rgba(29,78,216,0.11)); color: var(--blue, #1d4ed8); border-color: transparent; }
+      .olb-pill--lav { background: var(--purple-soft, rgba(109,40,217,0.11)); color: var(--purple, #6d28d9); border-color: transparent; }
+      .olb-pill--gold { background: var(--gold, #ffc71d); color: #18181b; border-color: transparent; }
+
+      .olb-mode-card {
+        text-align: left;
+        padding: 14px 16px;
+        border-radius: 14px;
+        border: 1.5px solid var(--border, #e7e5df);
+        background: var(--surface, #ffffff);
+        color: var(--ink, #18181b);
+        cursor: pointer;
+        transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+      }
+      .olb-mode-card:hover { border-color: var(--border-strong, #d4d1c7); transform: translateY(-1px); }
+      .olb-mode-card.is-active {
+        border-color: var(--gold, #ffc71d);
+        background: var(--gold-soft, rgba(255,199,29,0.15));
+      }
+
+      .olb-provider-card {
+        padding: 14px 16px;
+        border-radius: 14px;
+        border: 1px solid var(--border, #e7e5df);
+        background: var(--surface, #ffffff);
+        margin-bottom: 10px;
+      }
+      .olb-provider-card.is-paused { opacity: 0.66; }
+
+      .olb-input, .olb-select {
+        padding: 7px 11px;
+        border-radius: 9px;
+        border: 1px solid var(--border-strong, #d4d1c7);
+        background: var(--surface, #ffffff);
+        color: var(--ink, #18181b);
+        font-size: 12.5px;
+        outline: none;
+        transition: border-color 0.14s ease, box-shadow 0.14s ease;
+      }
+      .olb-input:focus, .olb-select:focus {
+        border-color: var(--gold, #ffc71d);
+        box-shadow: 0 0 0 3px var(--gold-soft, rgba(255,199,29,0.18));
+      }
+      .olb-key-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border-subtle, #efede8);
+      }
+      .olb-code-box {
+        background: #141418;
+        color: #f4f4f5;
+        padding: 12px 14px;
+        border-radius: 10px;
+        font-family: var(--font-mono, monospace);
+        font-size: 12px;
+        overflow-x: auto;
+        white-space: pre-wrap;
+        word-break: break-all;
+        border: 1px solid rgba(255,255,255,0.08);
+        margin: 8px 0 10px;
+      }
+      .olb-steps {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: 14px;
+      }
+      @media (max-width: 820px) { .olb-steps { grid-template-columns: 1fr; } }
+      .olb-step {
+        padding: 11px 13px;
+        border-radius: 12px;
+        background: var(--surface-2, #f2f0ea);
+        border: 1px solid var(--border, #e7e5df);
+        font-size: 12px;
+        color: var(--ink-2, #3f3f46);
+      }
+      .olb-step strong { color: var(--ink, #18181b); display: block; margin-bottom: 2px; font-size: 12.5px; }
+
+      .olb-toggle-lbl {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        padding: 5px 9px;
+        border-radius: 8px;
+        background: var(--surface-2, #f2f0ea);
+        color: var(--ink, #18181b);
+        border: 1px solid var(--border, #e7e5df);
+      }
+
+      /* Chief of Staff quick engine status pill */
+      .olb-chat-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        border-radius: 999px;
+        font-size: 11.5px;
+        font-weight: 700;
+        border: 1px solid var(--border-strong, #d4d1c7);
+        background: var(--surface, #ffffff);
+        color: var(--ink-2, #3f3f46);
+        cursor: pointer;
+        transition: background 0.14s ease, border-color 0.14s ease;
+        white-space: nowrap;
+      }
+      .olb-chat-pill:hover { background: var(--surface-2, #f2f0ea); border-color: var(--gold, #ffc71d); }
+      .olb-chat-pill--ok { background: var(--green-soft, rgba(21,128,61,0.12)); color: var(--green, #15803d); border-color: transparent; }
+      .olb-chat-pill--warn { background: var(--amber-soft, rgba(180,83,9,0.12)); color: var(--amber, #b45309); border-color: transparent; }
+      .olb-dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; background: currentColor; }
+    `;
+    document.head.appendChild(style);
+  }
+
+  async function apiJson(url, body, methodOverride) {
+    const method = methodOverride || (body !== undefined ? 'POST' : 'GET');
+    const opts = { method, headers: { Accept: 'application/json' } };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok && !data.ok && data.ok !== false) {
-      throw new Error(data.message || data.error || `HTTP ${res.status}`);
+    if (!res.ok && data.ok !== false) {
+      throw new Error(extractMsg(data.message != null ? data.message : data.error, `HTTP ${res.status}`));
     }
     return data;
   }
 
   function toast(msg, type) {
+    const clean = extractMsg(msg, 'Notice');
     if (window.OL && typeof window.OL.toast === 'function') {
-      window.OL.toast(msg, type || 'info');
+      window.OL.toast(clean, type || 'info');
     }
   }
 
   function copyText(text, label) {
+    if (window.OL && typeof window.OL.copyText === 'function') {
+      window.OL.copyText(text, label || 'Copied to clipboard');
+      return;
+    }
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(
         () => toast(label || 'Copied to clipboard', 'success'),
@@ -45,15 +607,63 @@
     }
   }
 
+  // ───────────────────────── Shared Reactive State ─────────────────────────
+
   let latestAiStatus = null;
+  let latestAiConfig = null;
+  let latestStorageStatus = null;
+  let serverReachable = true;
+
+  const uiState = {
+    activeInSettings: false,
+    shellTab: 'unix', // 'unix' | 'win'
+    deviceLabel: '',
+    pairing: null, // { code, expiresAt, commandMac, commandWin }
+    pairingBusy: false,
+    savingConfig: false,
+    savingKeyField: null,
+    testingId: null, // 'auto' or provider id
+    editingCustomModelId: null,
+    testResult: null,
+    pollTimer: null,
+    keyDrafts: {}, // { anthropic: '', openai: '', ... }
+  };
+
+  function getMergedProviders(status) {
+    const rawList = status && Array.isArray(status.providers) && status.providers.length
+      ? status.providers
+      : DEFAULT_PROVIDERS;
+    const cfgKeys = (latestAiConfig && latestAiConfig.keys) || {};
+    return rawList.map((p, idx) => {
+      const canon = canonicalizeId(p.id);
+      const fallbackDef = DEFAULT_PROVIDER_BY_ID[canon] || {};
+      const keyField = providerApiKeyField(p.id);
+      const keyInfo = keyField && cfgKeys[keyField] ? cfgKeys[keyField] : null;
+      const modalities = Array.isArray(p.modalities) && p.modalities.length
+        ? p.modalities
+        : (fallbackDef.modalities || ['text']);
+      const modelsByModality = (p.modelsByModality && typeof p.modelsByModality === 'object' && Object.keys(p.modelsByModality).length)
+        ? p.modelsByModality
+        : (fallbackDef.modelsByModality || {});
+      return {
+        ...p,
+        modalities,
+        modelsByModality,
+        priority: p.priority != null ? p.priority : idx + 1,
+        configured: keyInfo ? Boolean(keyInfo.configured) : Boolean(p.configured),
+        keySource: (keyInfo && keyInfo.source) || p.keySource || (p.configured ? 'env' : 'none'),
+        maskedKey: (keyInfo && keyInfo.masked) || p.maskedKey || '',
+      };
+    });
+  }
 
   function updateSidebarBadge(status) {
     if (!status) return;
-    latestAiStatus = status;
     const dot = document.getElementById('sidebar-ai-status');
     const label = document.getElementById('sidebar-ai-label');
     const bridgeCount = Number(status.bridgeCount || 0);
-    const hasReady = Boolean(status.default);
+    const providers = getMergedProviders(status);
+    const hasReady = Boolean(status.default || bridgeCount > 0 || providers.some((p) => p.ready));
 
     if (dot) {
       dot.classList.remove('ok', 'warn', 'off');
@@ -61,176 +671,296 @@
       dot.title = bridgeCount > 0
         ? `Local Bridge online (${bridgeCount} device${bridgeCount > 1 ? 's' : ''}) · Active: ${status.default || 'ready'}`
         : hasReady
-          ? `Backup AI ready (${status.default}) · Connect Local Bridge for CLI subscriptions`
-          : 'Configure Local Bridge or Backup AI in Settings';
+          ? `Backup Cloud AI ready (${status.default || 'connected'}) · Pair Local Bridge for $0 CLI subscriptions`
+          : 'Configure Local CLI Bridge or Backup Cloud API keys in Settings';
     }
     if (label) {
       if (bridgeCount > 0) {
-        label.textContent = `Bridge Live · Settings`;
+        label.textContent = `Bridge Live (${bridgeCount}) · Settings`;
+      } else if (hasReady) {
+        label.textContent = 'AI Ready · Settings';
       } else {
-        label.textContent = `AI Bridge & Settings`;
+        label.textContent = 'AI Engine & Bridge';
       }
     }
-    syncChatEngineDropdown();
+    syncChatEngineControls();
   }
 
-  async function refreshStatus() {
+  async function refreshAllStatus() {
     try {
-      const st = await apiJson('/api/ai/status');
-      updateSidebarBadge(st);
-      return st;
-    } catch {
+      const [st, cfg, storage] = await Promise.all([
+        apiJson('/api/ai/status').catch(() => null),
+        apiJson('/api/ai/config').catch(() => null),
+        apiJson('/api/storage/status').catch(() => null),
+      ]);
+      if (st) {
+        serverReachable = true;
+        latestAiStatus = st;
+        if (st.storage && !storage) latestStorageStatus = st.storage;
+      } else {
+        serverReachable = false;
+      }
+      if (cfg && cfg.ok !== false) latestAiConfig = cfg;
+      if (storage && typeof storage === 'object') latestStorageStatus = storage;
+      if (latestAiStatus) updateSidebarBadge(latestAiStatus);
+      else syncChatEngineControls();
+      return latestAiStatus;
+    } catch (_) {
+      serverReachable = false;
+      syncChatEngineControls();
       return null;
     }
   }
 
-  // Upgrade the Chief of Staff Chat Engine dropdown whenever it mounts
-  function syncChatEngineDropdown() {
+  // ───────────────────────── Chief of Staff Quick Pill & Engine Switcher ─────────────────────────
+
+  function syncChatEngineControls() {
     const sel = document.getElementById('cos-chat-engine');
-    if (!sel || sel.dataset.bridgeEnhanced === '1') return;
+    const pillSlot = document.getElementById('ol-cos-engine-pill-slot');
 
-    const currentVal = sel.value || 'auto';
-    const providers = (latestAiStatus && Array.isArray(latestAiStatus.providers))
-      ? latestAiStatus.providers
-      : [];
+    if (sel) {
+      const currentVal = sel.value || sel.getAttribute('data-selected-engine') || getPreferredEngine() || 'auto';
+      const textProviders = getMergedProviders(latestAiStatus).filter((p) => providerSupportsModality(p, 'text'));
+      const sig = textProviders.map((p) => `${p.id}:${p.ready ? 1 : 0}`).join('|');
 
-    const options = [
-      { value: 'auto', label: 'Auto (Local Bridge → Cloud Backup)' },
-      { value: 'bridge:codex', label: 'Bridge · Codex CLI (Subscription)' },
-      { value: 'bridge:claude', label: 'Bridge · Claude Code CLI (Subscription)' },
-      { value: 'bridge:gemini_cli', label: 'Bridge · Gemini CLI (Subscription)' },
-      { value: 'bridge:ollama', label: 'Bridge · Ollama (Local)' },
-      { value: 'gemini', label: 'Backup · Gemini' },
-      { value: 'anthropic_api', label: 'Backup · Anthropic API' },
-      { value: 'openai_api', label: 'Backup · OpenAI API' },
-      { value: 'openrouter', label: 'Backup · OpenRouter' },
-      { value: 'fal', label: 'Backup · Fal.ai' },
-    ];
-
-    sel.innerHTML = '';
-    for (const opt of options) {
-      const info = providers.find((p) => p.id === opt.value);
-      const tag = info ? (info.ready ? ' ●' : ' ○') : '';
-      const el = document.createElement('option');
-      el.value = opt.value;
-      el.textContent = `${opt.label}${tag}`;
-      if (opt.value === currentVal) el.selected = true;
-      sel.appendChild(el);
+      if (sel.dataset.bridgeSig !== sig) {
+        const options = [{ value: 'auto', label: 'Auto (Local Bridge → Text Cloud Backup)' }];
+        for (const p of textProviders) {
+          const dot = p.ready ? ' ●' : ' ○';
+          options.push({
+            value: p.id,
+            label: `${p.shortLabel || p.label}${dot}`,
+          });
+        }
+        sel.innerHTML = '';
+        let matched = false;
+        const canonCurrent = canonicalizeId(currentVal);
+        for (const opt of options) {
+          const el = document.createElement('option');
+          el.value = opt.value;
+          el.textContent = opt.label;
+          if (opt.value === currentVal || canonicalizeId(opt.value) === canonCurrent) {
+            el.selected = true;
+            matched = true;
+          }
+          sel.appendChild(el);
+        }
+        if (!matched && sel.options.length) sel.options[0].selected = true;
+        sel.dataset.bridgeSig = sig;
+      }
     }
-    sel.dataset.bridgeEnhanced = '1';
+
+    if (pillSlot) {
+      const bridgeCount = Number((latestAiStatus && latestAiStatus.bridgeCount) || 0);
+      const textProviders = getMergedProviders(latestAiStatus).filter((p) => providerSupportsModality(p, 'text'));
+      const readyCloud = textProviders.filter((p) => p.tier === 'cloud' && p.ready);
+      let cls = 'olb-chat-pill olb-chat-pill--warn';
+      let txt = 'Setup AI Bridge';
+      let title = 'Open Settings → AI Engine & Bridge to pair Local CLI Bridge or add Backup Cloud API keys';
+      if (bridgeCount > 0) {
+        cls = 'olb-chat-pill olb-chat-pill--ok';
+        txt = `Bridge Live (${bridgeCount})`;
+        title = `Local Subscription Bridge active (${latestAiStatus.default || 'ready'}) — click to manage`;
+      } else if (readyCloud.length > 0 || (latestAiStatus && latestAiStatus.default)) {
+        cls = 'olb-chat-pill olb-chat-pill--ok';
+        const activeP = textProviders.find((p) => p.id === (latestAiStatus && latestAiStatus.default)) || readyCloud[0];
+        txt = activeP ? (activeP.shortLabel || activeP.label) : 'Cloud AI Ready';
+        title = 'Backup Cloud AI active — click to manage or pair Local CLI Bridge';
+      } else if (!serverReachable) {
+        cls = 'olb-chat-pill';
+        txt = 'Offline Mode';
+        title = 'API server offline — click to view AI Engine settings';
+      }
+
+      let pillBtn = pillSlot.querySelector('#ol-cos-engine-pill');
+      if (!pillBtn) {
+        pillBtn = document.createElement('button');
+        pillBtn.type = 'button';
+        pillBtn.id = 'ol-cos-engine-pill';
+        pillBtn.addEventListener('click', () => {
+          uiState.activeInSettings = true;
+          if (window.OL && typeof window.OL.navigate === 'function') {
+            window.OL.navigate('settings');
+          }
+        });
+        pillSlot.innerHTML = '';
+        pillSlot.appendChild(pillBtn);
+      }
+      const pillSig = `${cls}|${txt}|${title}`;
+      if (pillBtn.dataset.pillSig !== pillSig) {
+        pillBtn.dataset.pillSig = pillSig;
+        pillBtn.className = cls;
+        pillBtn.title = title;
+        pillBtn.innerHTML = `<span class="olb-dot" aria-hidden="true"></span><span>${esc(txt)}</span>`;
+      }
+    }
   }
 
-  // Inject our "AI Engine & Bridge" tab seamlessly into the Settings & Integrations view
-  const uiState = {
-    activeInSettings: false,
-    shellTab: 'unix', // 'unix' | 'win'
-    pairing: null, // { code, expiresAt }
-    pairingBusy: false,
-    savingConfig: false,
-    testingId: null, // 'auto' or provider id
-    editingCustomModelId: null,
-    testResult: null,
-    pollTimer: null,
-  };
+  // ───────────────────────── Settings → AI Engine & Bridge Panel ─────────────────────────
 
-  function buildBridgeCommand(code, shell) {
+  function buildBridgeCommand(pairing, shell) {
+    if (!pairing || !pairing.code) return '';
+    if (shell === 'win' && pairing.commandWin) return pairing.commandWin;
+    if (shell === 'unix' && pairing.commandMac) return pairing.commandMac;
     const origin = window.location.origin;
     if (shell === 'win') {
-      return `curl.exe -fsSL "${origin}/api/bridge/script" -o outlier-bridge.mjs; node outlier-bridge.mjs --server "${origin}" --pair "${code}"`;
+      return `curl.exe -fsSL "${origin}/api/bridge/script" -o outlier-bridge.mjs; node outlier-bridge.mjs --server "${origin}" --pair "${pairing.code}"`;
     }
-    return `curl -fsSL "${origin}/api/bridge/script" -o outlier-bridge.mjs && node outlier-bridge.mjs --server "${origin}" --pair "${code}"`;
+    return `curl -fsSL "${origin}/api/bridge/script" -o outlier-bridge.mjs && node outlier-bridge.mjs --server "${origin}" --pair "${pairing.code}"`;
   }
 
   function renderBridgePanel(panelEl, status) {
     if (!panelEl) return;
-    const st = status || latestAiStatus || { routing: { mode: 'bridge_first', fallbackOrder: [], providers: {} }, providers: [], bridges: [] };
-    const routing = st.routing || { mode: 'bridge_first', fallbackOrder: [], providers: {} };
-    const providers = Array.isArray(st.providers) ? st.providers : [];
-    const bridges = Array.isArray(st.bridges) ? st.bridges : [];
-    const orderedProviders = [...providers].sort((a, b) => (a.priority || 99) - (b.priority || 99));
+    ensureStyles();
+
+    const st = status || latestAiStatus || {
+      default: null,
+      routing: { mode: 'bridge_first', fallbackOrder: DEFAULT_PROVIDERS.map((p) => p.id), providers: {} },
+      providers: DEFAULT_PROVIDERS,
+      bridges: [],
+      bridgeCount: 0,
+    };
+    const routing = st.routing || (latestAiConfig && latestAiConfig.routing) || {
+      mode: 'bridge_first',
+      fallbackOrder: DEFAULT_PROVIDERS.map((p) => p.id),
+      providers: {},
+    };
+    const providers = getMergedProviders(st);
+    const fallbackOrder = Array.isArray(routing.fallbackOrder) && routing.fallbackOrder.length
+      ? routing.fallbackOrder
+      : providers.map((p) => p.id);
+
+    const orderedProviders = [...providers].sort((a, b) => {
+      const ia = fallbackOrder.indexOf(a.id);
+      const ib = fallbackOrder.indexOf(b.id);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      return (a.priority || 99) - (b.priority || 99);
+    });
     const bridgeProviders = orderedProviders.filter((p) => p.tier === 'bridge');
     const cloudProviders = orderedProviders.filter((p) => p.tier === 'cloud');
+    const bridges = Array.isArray(st.bridges) ? st.bridges : [];
+    const storage = latestStorageStatus || st.storage || null;
+    const persistence = (latestAiConfig && latestAiConfig.persistence) || (storage && storage.persistence) || 'local_file';
 
     const activeProviderObj = providers.find((p) => p.id === st.default);
     const activeLabel = activeProviderObj
-      ? `${activeProviderObj.label} (${activeProviderObj.model})`
-      : 'None connected yet';
+      ? `${activeProviderObj.label} (${activeProviderObj.model || activeProviderObj.defaultModel})`
+      : 'Not configured yet';
 
-    const pairingValid = uiState.pairing && uiState.pairing.expiresAt > Date.now();
+    const pairingValid = uiState.pairing && Number(uiState.pairing.expiresAt || 0) > Date.now();
     const pairCode = pairingValid ? uiState.pairing.code : null;
-    const cmdText = pairCode ? buildBridgeCommand(pairCode, uiState.shellTab) : '';
+    const cmdText = pairingValid ? buildBridgeCommand(uiState.pairing, uiState.shellTab) : '';
+    const prefEngine = getPreferredEngine();
 
     const modeOptions = [
       {
         id: 'bridge_first',
-        title: 'Local Bridge First → Cloud Backup',
+        title: 'Local Bridge First → Backup APIs',
         badge: 'Recommended',
-        desc: 'Runs on your local Codex / Claude / Gemini CLI subscriptions first. Automatically falls back to enabled cloud APIs only when your bridge is offline.',
+        desc: 'Runs on your local Codex / Claude Code / Gemini CLI / Ollama subscriptions first ($0 API cost). Automatically falls back to Backup Cloud APIs only when your bridge is offline.',
       },
       {
         id: 'bridge_only',
         title: 'Local Bridge Only ($0 API)',
         badge: 'Strict Local',
-        desc: 'Routes exclusively through your connected local subscription CLIs and Ollama. Never calls cloud backup APIs.',
+        desc: 'Routes exclusively through paired local CLI subscriptions and Ollama. Never sends requests to cloud backup APIs.',
       },
       {
         id: 'cloud_first',
         title: 'Cloud Backup First',
         badge: 'Always-On Cloud',
-        desc: 'Uses server-side Gemini, Anthropic, OpenAI, OpenRouter, or Fal.ai first and falls back to Local Bridge if needed.',
+        desc: 'Uses your configured Anthropic, OpenAI, Gemini, OpenRouter, or Fal.ai keys first and falls back to Local Bridge if needed.',
       },
     ];
 
-    const renderProviderRow = (p) => {
+    const renderProviderCard = (p) => {
       const isBridge = p.tier === 'bridge';
-      const statusPill = p.ready
-        ? `<span class="cos-pill cos-pill--ok">${isBridge ? 'Bridge Online' : 'Server Ready'}</span>`
-        : `<span class="cos-pill ${isBridge ? 'cos-pill--warn' : ''}">${isBridge ? 'Awaiting Bridge' : `Set ${esc(p.envVar)}`}</span>`;
-
-      const globalIdx = routing.fallbackOrder.indexOf(p.id);
+      const keyField = providerApiKeyField(p.id);
+      const globalIdx = fallbackOrder.indexOf(p.id);
+      const rankNum = globalIdx >= 0 ? globalIdx + 1 : p.priority;
       const canMoveUp = globalIdx > 0;
-      const canMoveDown = globalIdx !== -1 && globalIdx < routing.fallbackOrder.length - 1;
+      const canMoveDown = globalIdx !== -1 && globalIdx < fallbackOrder.length - 1;
 
-      const modelList = Array.isArray(p.models) ? p.models : [p.defaultModel];
-      const hasCustom = !modelList.includes(p.model);
-      const modelOptions = [...modelList, ...(hasCustom ? [p.model] : [])];
+      const modelList = Array.isArray(p.models) && p.models.length ? p.models : [p.defaultModel || 'default'];
+      const curModel = p.model || p.defaultModel || modelList[0];
+      const hasCustom = curModel && !modelList.includes(curModel);
+      const modelOptions = [...modelList, ...(hasCustom ? [curModel] : [])];
       const isEditingCustom = uiState.editingCustomModelId === p.id;
+      const keyBusy = uiState.savingKeyField === keyField;
+      const draftVal = keyField ? (uiState.keyDrafts[keyField] || '') : '';
+
+      let statusPill = '';
+      if (isBridge) {
+        statusPill = p.ready
+          ? '<span class="olb-pill olb-pill--ok">Bridge Online</span>'
+          : '<span class="olb-pill olb-pill--warn">Awaiting Local Bridge</span>';
+      } else if (p.configured || p.ready) {
+        const srcText = p.keySource === 'saved' ? 'Key Saved (UI)' : 'Server Env Ready';
+        statusPill = `<span class="olb-pill olb-pill--ok">${esc(srcText)}</span>`;
+      } else {
+        statusPill = '<span class="olb-pill">Not Configured</span>';
+      }
 
       return `
-        <div class="cos-card" style="padding:14px 16px;margin-bottom:10px;opacity:${p.enabled ? '1' : '0.62'};">
-          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+        <div class="olb-provider-card ${p.enabled === false ? 'is-paused' : ''}" data-provider-card="${esc(p.id)}">
+          <div class="olb-row">
             <div style="display:flex;align-items:center;gap:10px;min-width:220px;flex:1;">
               <div style="display:flex;flex-direction:column;gap:3px;">
                 <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-move-up="${esc(p.id)}" ${canMoveUp ? '' : 'disabled'} title="Move up in priority" style="padding:2px 6px;font-size:11px;line-height:1;">↑</button>
                 <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-move-down="${esc(p.id)}" ${canMoveDown ? '' : 'disabled'} title="Move down in priority" style="padding:2px 6px;font-size:11px;line-height:1;">↓</button>
               </div>
               <div style="min-width:0;">
-                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-                  <span class="cos-mono" style="font-size:11px;color:#787479;">#${globalIdx + 1}</span>
+                <div class="olb-row-start">
+                  <span class="cos-mono olb-muted">#${esc(rankNum)}</span>
                   <strong style="font-size:14px;">${esc(p.label)}</strong>
                   ${statusPill}
+                  ${renderModalityBadges(p.modalities)}
+                  ${!isBridge && p.maskedKey ? `<span class="olb-pill cos-mono" style="font-size:11px;" title="Masked saved API key">${esc(p.maskedKey)}</span>` : ''}
                 </div>
-                <div style="font-size:12px;color:#686469;margin-top:3px;">${esc(p.description)}</div>
+                <div class="olb-muted" style="margin-top:3px;">${esc(p.description || '')}</div>
               </div>
             </div>
 
-            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-              <select data-model-sel="${esc(p.id)}" aria-label="Model for ${esc(p.label)}" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-strong,#d4d1c7);background:var(--surface,#fff);font-size:12px;max-width:210px;">
-                ${modelOptions.map((m) => `<option value="${esc(m)}" ${m === p.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+            <div class="olb-row-start">
+              <select class="olb-select" data-model-sel="${esc(p.id)}" aria-label="Model for ${esc(p.label)}" style="max-width:210px;">
+                ${modelOptions.map((m) => `<option value="${esc(m)}" ${m === curModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
               </select>
-              ${p.allowCustomModel ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-custom-model="${esc(p.id)}" title="Set custom model slug">${isEditingCustom ? 'Cancel' : 'Custom'}</button>` : ''}
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer;padding:4px 8px;border-radius:8px;background:var(--surface-2,#f2f0ea);">
-                <input type="checkbox" data-toggle-provider="${esc(p.id)}" ${p.enabled ? 'checked' : ''}>
-                <span>${p.enabled ? 'Enabled' : 'Paused'}</span>
+              ${p.allowCustomModel !== false ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-custom-model="${esc(p.id)}" title="Set custom model slug">${isEditingCustom ? 'Cancel' : 'Custom'}</button>` : ''}
+              <label class="olb-toggle-lbl">
+                <input type="checkbox" data-toggle-provider="${esc(p.id)}" ${p.enabled !== false ? 'checked' : ''}>
+                <span>${p.enabled !== false ? 'Enabled' : 'Paused'}</span>
               </label>
               <button type="button" class="cos-btn cos-btn--sm" data-test-provider="${esc(p.id)}" ${uiState.testingId ? 'disabled' : ''}>
-                ${uiState.testingId === p.id ? 'Testing…' : 'Test'}
+                ${uiState.testingId === p.id ? 'Testing…' : 'Test Connection'}
               </button>
             </div>
           </div>
+
+          ${!isBridge && keyField ? `
+            <div class="olb-key-bar">
+              <input
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                class="olb-input"
+                data-api-key-input="${esc(keyField)}"
+                value="${esc(draftVal)}"
+                placeholder="${p.configured ? `Replace ${p.label} key (${p.maskedKey || 'saved'})` : `Enter ${p.label} key (${keyPlaceholder(keyField)})`}"
+                aria-label="${esc(p.label)} API Key"
+                style="flex:1;min-width:220px;"
+              />
+              <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-save-api-key="${esc(keyField)}" ${keyBusy ? 'disabled' : ''}>
+                ${keyBusy ? 'Saving…' : (p.configured ? 'Update Key' : 'Save Key')}
+              </button>
+              ${p.keySource === 'saved' ? `
+                <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-clear-api-key="${esc(keyField)}" ${keyBusy ? 'disabled' : ''}>Clear</button>
+              ` : ''}
+            </div>
+          ` : ''}
+
           ${isEditingCustom ? `
-            <div style="display:flex;gap:8px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px solid var(--border-subtle,#efede8);">
-              <input type="text" data-custom-model-input="${esc(p.id)}" value="${esc(p.model)}" placeholder="Enter model slug (e.g. anthropic/claude-sonnet-4)" style="flex:1;padding:7px 10px;border-radius:8px;border:1px solid var(--border-strong,#d4d1c7);background:var(--surface,#fff);font-size:12.5px;">
+            <div class="olb-key-bar">
+              <input type="text" class="olb-input" data-custom-model-input="${esc(p.id)}" value="${esc(curModel)}" placeholder="Enter model slug (e.g. anthropic/claude-sonnet-4)" style="flex:1;min-width:220px;">
               <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" data-custom-model-save="${esc(p.id)}">Save Model</button>
             </div>
           ` : ''}
@@ -238,344 +968,512 @@
       `;
     };
 
+    const textCapableProviders = orderedProviders.filter((p) => providerSupportsModality(p, 'text'));
+    const modalityDefaults = (routing && routing.modalityDefaults && typeof routing.modalityDefaults === 'object')
+      ? routing.modalityDefaults
+      : {};
+
+    const resolveLaneSelection = (lane) => {
+      const eligible = orderedProviders.filter((p) => providerSupportsModality(p, lane.id));
+      const saved = modalityDefaults[lane.id] && typeof modalityDefaults[lane.id] === 'object'
+        ? modalityDefaults[lane.id]
+        : null;
+      let selectedProviderId = saved && saved.provider ? saved.provider : (lane.allowAuto ? 'auto' : (eligible[0]?.id || ''));
+      if (selectedProviderId !== 'auto' && !eligible.some((p) => p.id === selectedProviderId)) {
+        const canonMatch = eligible.find((p) => canonicalizeId(p.id) === canonicalizeId(selectedProviderId));
+        selectedProviderId = canonMatch ? canonMatch.id : (lane.allowAuto ? 'auto' : (eligible[0]?.id || ''));
+      }
+      const chosenProvider = selectedProviderId === 'auto'
+        ? (eligible.find((p) => p.ready && p.enabled !== false) || eligible[0] || null)
+        : (eligible.find((p) => p.id === selectedProviderId) || eligible[0] || null);
+      const laneModels = chosenProvider ? providerModelsForLane(chosenProvider, lane.id) : [];
+      const selectedModel = (saved && saved.model) || laneModels[0] || (chosenProvider ? chosenProvider.model : '');
+      const modelOptions = selectedModel && !laneModels.includes(selectedModel)
+        ? [...laneModels, selectedModel]
+        : laneModels;
+      const laneReady = selectedProviderId === 'auto'
+        ? eligible.some((p) => p.ready && p.enabled !== false)
+        : Boolean(chosenProvider && chosenProvider.ready);
+      return { eligible, selectedProviderId, chosenProvider, selectedModel, modelOptions, laneReady };
+    };
+
+    const fb = window.OL_FIREBASE && typeof window.OL_FIREBASE.getState === 'function' ? window.OL_FIREBASE.getState() : null;
+    const fbUser = fb ? fb.user : null;
+    const fbAssets = fb && Array.isArray(fb.assets) ? fb.assets : [];
+    const fbWorkspaces = fb && Array.isArray(fb.workspaces) ? fb.workspaces : [];
+
+    const storageMode = (storage && storage.mode) || 'local_disk';
+    const storageModeLabel = storageMode === 'r2_presign'
+      ? 'Cloudflare R2 Direct Presign'
+      : storageMode === 'zerodrive_cli'
+        ? 'ZeroDrive R2 CLI Vault'
+        : 'Local Disk (2 MB Chunked)';
+    const maxUploadLabel = formatBytes((storage && storage.maxChunkedUploadBytes) || 2 * 1024 * 1024 * 1024);
+
     panelEl.innerHTML = `
-      <div class="cos-card cos-card--hero" style="flex-direction:column;align-items:stretch;gap:14px;margin-bottom:18px;">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:14px;">
-          <div style="flex:1;min-width:260px;">
-            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;">
-              <span class="cos-pill cos-pill--dark">Self-Service AI Router</span>
-              <span class="cos-pill ${bridges.length > 0 ? 'cos-pill--ok' : 'cos-pill--warn'}">
-                ${bridges.length > 0 ? `${bridges.length} Local Bridge Connected` : 'No Local Bridge Paired Yet'}
-              </span>
-              <span class="cos-pill ${st.default ? 'cos-pill--ok' : 'cos-pill--err'}">
-                Active Route: ${esc(activeLabel)}
-              </span>
-            </div>
-            <h3 style="font-family:'Sora',sans-serif;font-size:19px;font-weight:600;letter-spacing:-0.02em;margin:0 0 6px;">
-              Local Subscription Bridge + Multi-Provider Backup Router
-            </h3>
-            <p style="font-size:13px;color:#4a474c;margin:0;line-height:1.55;">
-              Connect your own machine in 30 seconds to run Outlier Lab through your existing <strong>Codex CLI</strong>, <strong>Claude Code</strong>, <strong>Gemini CLI</strong>, or <strong>Ollama</strong> subscriptions first — with <strong>Gemini</strong>, <strong>Anthropic</strong>, <strong>OpenAI</strong>, <strong>OpenRouter</strong>, and <strong>Fal.ai</strong> standing by as automatic fallbacks.
-            </p>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="cos-btn cos-btn--primary" id="ol-test-auto-route" ${uiState.testingId ? 'disabled' : ''}>
-              ${uiState.testingId === 'auto' ? 'Testing Route…' : 'Test Active Route'}
-            </button>
-            <button type="button" class="cos-btn" id="ol-refresh-bridge-status">Refresh Status</button>
-          </div>
-        </div>
-
-        ${uiState.testResult ? `
-          <div class="cos-card cos-card--soft" style="padding:14px;margin-top:4px;">
-            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;">
-              <span class="cos-pill ${uiState.testResult.ok ? 'cos-pill--ok' : 'cos-pill--err'}">${uiState.testResult.ok ? 'ROUTE PASSED' : 'ROUTE FAILED'}</span>
-              ${uiState.testResult.engine ? `<span class="cos-pill cos-pill--lav">Engine: ${esc(uiState.testResult.engine)}</span>` : ''}
-              ${uiState.testResult.latencyMs != null ? `<span class="cos-pill">${esc(uiState.testResult.latencyMs)} ms</span>` : ''}
-            </div>
-            ${uiState.testResult.reply ? `<div style="font-size:13px;margin-bottom:8px;"><strong>Reply:</strong> ${esc(uiState.testResult.reply)}</div>` : ''}
-            ${uiState.testResult.message && !uiState.testResult.ok ? `<div style="font-size:13px;color:#b42318;margin-bottom:8px;"><strong>Error:</strong> ${esc(uiState.testResult.message)}</div>` : ''}
-            ${Array.isArray(uiState.testResult.attempts) && uiState.testResult.attempts.length ? `
-              <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">
-                ${uiState.testResult.attempts.map((a) => `
-                  <span class="cos-mono" style="font-size:11px;padding:3px 8px;border-radius:6px;background:var(--surface-2,#f2f0ea);border:1px solid var(--border,#e7e5df);">
-                    ${esc(a.provider)}: ${esc(a.status)}${a.latencyMs ? ` (${a.latencyMs}ms)` : ''}${a.reason ? ` — ${esc(a.reason.slice(0, 70))}` : ''}
-                  </span>
-                `).join('')}
+      <div class="olb-stack">
+        <!-- Hero Status Banner -->
+        <div class="olb-card olb-card--hero">
+          <div class="olb-row" style="align-items:flex-start;">
+            <div style="flex:1;min-width:260px;">
+              <div class="olb-row-start" style="margin-bottom:8px;">
+                <span class="olb-pill olb-pill--gold">AI Engine &amp; Bridge</span>
+                <span class="olb-pill ${bridges.length > 0 ? 'olb-pill--ok' : 'olb-pill--warn'}">
+                  ${bridges.length > 0 ? `${bridges.length} Local Bridge Connected` : 'No Local Bridge Paired'}
+                </span>
+                <span class="olb-pill ${st.default ? 'olb-pill--ok' : 'olb-pill--err'}">
+                  Active: ${esc(activeLabel)}
+                </span>
+                <span class="olb-pill">${persistence === 'firestore' ? 'Synced via Firestore' : 'Local Config Store'}</span>
               </div>
-            ` : ''}
-          </div>
-        ` : ''}
-      </div>
-
-      <!-- Routing Mode Selector -->
-      <div class="cos-card" style="margin-bottom:18px;">
-        <div style="margin-bottom:12px;">
-          <h4 style="font-family:'Sora',sans-serif;font-size:15px;margin:0 0 3px;">1. Routing Policy</h4>
-          <div style="font-size:12.5px;color:#686469;">Choose whether Outlier Lab prioritizes your local CLI subscriptions or cloud backup APIs.</div>
-        </div>
-        <div class="cos-grid-3">
-          ${modeOptions.map((m) => {
-            const active = routing.mode === m.id;
-            return `
-              <button type="button" data-routing-mode="${esc(m.id)}" class="cos-card" style="text-align:left;padding:14px;cursor:pointer;border:1.5px solid ${active ? 'var(--gold,#ffc71d)' : 'var(--border,#e7e5df)'};background:${active ? 'var(--gold-soft,rgba(255,199,29,0.14))' : 'var(--surface,#fff)'};">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
-                  <strong style="font-size:13.5px;">${esc(m.title)}</strong>
-                  <span class="cos-pill ${active ? 'cos-pill--warn' : ''}">${esc(m.badge)}</span>
-                </div>
-                <div style="font-size:12px;color:#686469;line-height:1.45;">${esc(m.desc)}</div>
+              <h3 class="olb-hero-title">Local CLI Subscription Bridge + Backup Cloud APIs</h3>
+              <p class="olb-sub">
+                Run Outlier Lab on your own <strong>Codex CLI</strong>, <strong>Claude Code</strong>, <strong>Gemini CLI</strong>, or <strong>Ollama</strong> subscriptions first at <strong>$0 API cost</strong> — with optional <strong>Anthropic</strong>, <strong>OpenAI</strong>, <strong>Google Gemini</strong>, <strong>OpenRouter</strong>, and <strong>Fal.ai</strong> keys standing by as automatic fallbacks.
+              </p>
+            </div>
+            <div class="olb-row-start">
+              <button type="button" class="cos-btn cos-btn--primary" id="ol-test-auto-route" ${uiState.testingId ? 'disabled' : ''}>
+                ${uiState.testingId === 'auto' ? 'Testing Route…' : 'Test Active Route'}
               </button>
-            `;
-          }).join('')}
-        </div>
-      </div>
-
-      <!-- Local Subscription Bridge Onboarding (TryScaleBot-style) -->
-      <div class="cos-card" style="margin-bottom:18px;">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px;">
-          <div>
-            <h4 style="font-family:'Sora',sans-serif;font-size:15px;margin:0 0 3px;">2. Local Subscription Bridge (Connect Your Machine)</h4>
-            <div style="font-size:12.5px;color:#686469;">
-              Any user with access to this app can run the zero-dependency bridge script on their own computer to connect local <strong>Codex</strong>, <strong>Claude Code</strong>, <strong>Gemini CLI</strong>, or <strong>Ollama</strong> subscriptions — outbound over HTTPS, no port forwarding needed.
+              <button type="button" class="cos-btn" id="ol-refresh-bridge-status">Refresh Status</button>
             </div>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="cos-btn cos-btn--primary" id="ol-gen-pair-code" ${uiState.pairingBusy ? 'disabled' : ''}>
-              ${uiState.pairingBusy ? 'Generating…' : (pairCode ? 'New Pairing Code' : 'Generate Pairing Code')}
-            </button>
-            <a class="cos-btn" href="/api/bridge/script" download="outlier-bridge.mjs">Download outlier-bridge.mjs</a>
-          </div>
-        </div>
 
-        ${pairCode ? `
-          <div class="cos-card cos-card--soft" style="padding:14px;margin-bottom:14px;">
-            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="font-size:12px;font-weight:700;">Pairing Code (10 min):</span>
-                <span class="cos-mono" style="font-size:15px;font-weight:700;padding:4px 10px;border-radius:8px;background:var(--gold,#ffc71d);color:#18181b;">${esc(pairCode)}</span>
-              </div>
-              <div style="display:flex;gap:6px;">
-                <button type="button" class="cos-btn cos-btn--sm ${uiState.shellTab === 'unix' ? 'cos-btn--primary' : ''}" data-shell-tab="unix">macOS / Linux</button>
-                <button type="button" class="cos-btn cos-btn--sm ${uiState.shellTab === 'win' ? 'cos-btn--primary' : ''}" data-shell-tab="win">Windows PowerShell</button>
-              </div>
+          ${!serverReachable ? `
+            <div class="olb-card olb-card--soft" style="padding:12px 14px;margin-top:12px;">
+              <strong style="font-size:13px;">Offline / Static Preview Mode</strong>
+              <div class="olb-muted" style="margin-top:3px;">Live AI Bridge and API key persistence require the Outlier Lab server (<code>outlier.aisimple.co</code> or local <code>127.0.0.1:4747</code>). You can still review your configuration layout below.</div>
             </div>
-            <div style="font-size:12px;color:#686469;margin-bottom:6px;">Paste this one-liner into your terminal (requires Node.js 18+):</div>
-            <pre class="cos-mono" style="background:#18181b;color:#f4f4f5;padding:12px;border-radius:10px;overflow-x:auto;font-size:12px;margin:0 0 10px;white-space:pre-wrap;word-break:break-all;">${esc(cmdText)}</pre>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <button type="button" class="cos-btn cos-btn--sm cos-btn--primary" id="ol-copy-bridge-cmd">Copy One-Line Command</button>
-              <span style="font-size:12px;color:#686469;">This page auto-detects your bridge within seconds once started.</span>
-            </div>
-          </div>
-        ` : `
-          <div style="padding:12px 14px;border-radius:10px;background:var(--surface-2,#f2f0ea);font-size:12.5px;color:#57554e;margin-bottom:14px;">
-            Click <strong>Generate Pairing Code</strong> to get a one-line terminal command that pairs your local <code>codex</code>, <code>claude</code>, <code>gemini</code>, or <code>ollama</code> tools with this app.
-          </div>
-        `}
+          ` : ''}
 
-        <div>
-          <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#686469;margin-bottom:8px;">
-            Connected Local Bridges (${bridges.length})
-          </div>
-          ${bridges.length ? bridges.map((b) => {
-            const caps = b.capabilities || {};
-            const capBadges = [
-              { key: 'codex', label: 'Codex CLI' },
-              { key: 'claude', label: 'Claude Code' },
-              { key: 'gemini_cli', label: 'Gemini CLI' },
-              { key: 'ollama', label: 'Ollama' },
-            ];
-            return `
-              <div class="cos-card cos-card--soft" style="padding:12px 14px;margin-bottom:8px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
-                <div>
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <span class="cos-pill cos-pill--ok">Online</span>
-                    <strong>${esc(b.deviceName)}</strong>
-                    <span class="cos-mono" style="font-size:11px;color:#787479;">${esc(b.bridgeId)} · ${esc(caps.platform || '')}</span>
-                  </div>
-                  <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
-                    ${capBadges.map((cb) => `<span class="cos-pill ${caps[cb.key] ? 'cos-pill--ok' : ''}">${esc(cb.label)}: ${caps[cb.key] ? 'Ready' : 'Not found'}</span>`).join('')}
-                  </div>
-                </div>
-                <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" style="color:#b42318;" data-disconnect-bridge="${esc(b.bridgeId)}">Disconnect</button>
+          ${uiState.testResult ? `
+            <div class="olb-card olb-card--soft" style="padding:14px;margin-top:12px;">
+              <div class="olb-row-start" style="margin-bottom:8px;">
+                <span class="olb-pill ${uiState.testResult.ok ? 'olb-pill--ok' : 'olb-pill--err'}">${uiState.testResult.ok ? 'CONNECTION PASSED' : 'CONNECTION FAILED'}</span>
+                ${uiState.testResult.engine ? `<span class="olb-pill olb-pill--lav">Engine: ${esc(uiState.testResult.engine)}</span>` : ''}
+                ${uiState.testResult.latencyMs != null ? `<span class="olb-pill">${esc(uiState.testResult.latencyMs)} ms</span>` : ''}
               </div>
-            `;
-          }).join('') : `
-            <div style="font-size:12.5px;color:#787479;">No local bridges connected right now. Your cloud backup providers will handle requests if enabled.</div>
-          `}
-        </div>
-      </div>
-
-      <!-- Provider Priority & Fallback Chain -->
-      <div class="cos-card" style="margin-bottom:18px;">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
-          <div>
-            <h4 style="font-family:'Sora',sans-serif;font-size:15px;margin:0 0 3px;">3. Primary Subscriptions &amp; Backup Fallback Order</h4>
-            <div style="font-size:12.5px;color:#686469;">
-              Reorder with ↑ / ↓, select models, toggle any engine on/off, or click <strong>Test</strong> to verify a specific provider live.
-            </div>
-          </div>
-          ${uiState.savingConfig ? '<span class="cos-pill cos-pill--warn">Saving…</span>' : '<span class="cos-pill">Auto-saved</span>'}
-        </div>
-
-        <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:#686469;margin:10px 0 8px;">
-          Tier 1 — Local Subscription Bridge CLIs
-        </div>
-        ${bridgeProviders.map((p, i) => renderProviderRow(p, i, bridgeProviders)).join('')}
-
-        <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:#686469;margin:18px 0 8px;">
-          Tier 2 — Server-Side Backup Cloud APIs (Fallback Only)
-        </div>
-        ${cloudProviders.map((p, i) => renderProviderRow(p, i, cloudProviders)).join('')}
-
-        <div style="margin-top:14px;padding:12px 14px;border-radius:10px;background:var(--surface-2,#f2f0ea);font-size:12.5px;color:#57554e;line-height:1.5;">
-          <strong>Server-Side Credential Safeguard:</strong> Cloud API keys stay exclusively on the server and are never entered or stored in the browser. To enable backup cloud providers, set <code>GEMINI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>FAL_KEY</code> in <strong>Settings → Secrets</strong> (or your local <code>.env</code>).
-        </div>
-      </div>
-
-      ${(() => {
-        const fb = window.OL_FIREBASE ? window.OL_FIREBASE.getState() : null;
-        if (!fb) return '';
-        const u = fb.user;
-        const assets = Array.isArray(fb.assets) ? fb.assets : [];
-        const workspaces = Array.isArray(fb.workspaces) ? fb.workspaces : [];
-        return `
-          <div class="cos-card" style="margin-bottom:18px;">
-            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px;">
-              <div>
-                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;">
-                  <span class="cos-pill ${fb.connected ? 'cos-pill--ok' : 'cos-pill--warn'}">${fb.connected ? 'Firestore Connected' : 'Connecting…'}</span>
-                  <span class="cos-mono" style="font-size:11px;color:#787479;">Project: ${esc(fb.projectId)}</span>
-                </div>
-                <h4 style="font-family:'Sora',sans-serif;font-size:15px;margin:0 0 3px;">4. Firebase Cloud Persistence &amp; Hybrid Storage</h4>
-                <div style="font-size:12.5px;color:#686469;line-height:1.5;">
-                  Persists your workspaces, AI routing preferences, scripts, and upload pointers in Firestore across devices. Store large video/media binaries in <strong>Cloudflare R2 / ZeroDrive</strong> and save their metadata pointers here.
-                </div>
-              </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-                ${u ? `
-                  <span class="cos-pill cos-pill--ok">${esc(u.email || u.displayName)}</span>
-                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-fb-sync-ws">Sync Workspace &amp; Routing</button>
-                  <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-fb-signout">Sign Out</button>
-                ` : `
-                  <button type="button" class="cos-btn cos-btn--primary" id="ol-fb-signin">Sign in with Google (Firebase)</button>
-                `}
-              </div>
-            </div>
-
-            ${fb.lastError ? `<div style="padding:10px 12px;border-radius:8px;background:var(--red-soft,rgba(185,28,28,0.1));color:#b42318;font-size:12px;margin-bottom:12px;">${esc(fb.lastError)}</div>` : ''}
-
-            ${u ? `
-              <div class="cos-card cos-card--soft" style="padding:14px;margin-bottom:12px;">
-                <div style="font-size:12px;font-weight:700;margin-bottom:8px;">Save Asset or Cloudflare / ZeroDrive Upload Pointer to Firestore</div>
-                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-bottom:8px;">
-                  <input type="text" id="ol-fb-asset-title" placeholder="Title (e.g. Hook Breakdown or Raw Video Link)" maxlength="160" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong,#d4d1c7);background:var(--surface,#fff);font-size:12.5px;">
-                  <select id="ol-fb-asset-type" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong,#d4d1c7);background:var(--surface,#fff);font-size:12.5px;">
-                    <option value="upload_ref">Upload Pointer (Cloudflare / ZeroDrive)</option>
-                    <option value="script">Script</option>
-                    <option value="breakdown">Video Breakdown</option>
-                    <option value="framework">Framework</option>
-                    <option value="memory">Workspace Memory</option>
-                    <option value="hook">Viral Hook</option>
-                  </select>
-                  <select id="ol-fb-asset-storage" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong,#d4d1c7);background:var(--surface,#fff);font-size:12.5px;">
-                    <option value="cloudflare_r2">Cloudflare R2</option>
-                    <option value="zerodrive">ZeroDrive</option>
-                    <option value="firestore">Firestore Text</option>
-                    <option value="external_url">External URL</option>
-                  </select>
-                </div>
-                <div style="display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:10px;">
-                  <input type="url" id="ol-fb-asset-url" placeholder="Optional Cloudflare R2 / ZeroDrive / media URL (keep raw video binaries in R2)" maxlength="1000" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong,#d4d1c7);background:var(--surface,#fff);font-size:12.5px;">
-                  <textarea id="ol-fb-asset-content" rows="2" placeholder="Optional notes, script text, or metadata summary..." maxlength="20000" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-strong,#d4d1c7);background:var(--surface,#fff);font-size:12.5px;resize:vertical;"></textarea>
-                </div>
-                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-                  <span style="font-size:11.5px;color:#686469;">Synced Workspaces: <strong>${workspaces.length}</strong> · Workspace Assets: <strong>${assets.length}</strong></span>
-                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-fb-save-asset">Save to Cloud</button>
-                </div>
-              </div>
-
-              ${assets.length ? `
-                <div>
-                  ${assets.map((a) => `
-                    <div class="cos-card cos-card--soft" style="padding:10px 12px;margin-bottom:6px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
-                      <div style="min-width:200px;flex:1;">
-                        <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-                          <strong style="font-size:13px;">${esc(a.title)}</strong>
-                          <span class="cos-pill">${esc(a.assetType)}</span>
-                          <span class="cos-pill">${esc(a.storageProvider)}</span>
-                          <span class="cos-pill ${a.status === 'archived' ? 'cos-pill--warn' : 'cos-pill--ok'}">${esc(a.status)}</span>
-                        </div>
-                        ${a.externalUrl ? `<div class="cos-mono" style="font-size:11px;color:#686469;margin-top:3px;word-break:break-all;">${esc(a.externalUrl)}</div>` : ''}
-                        ${a.content ? `<div style="font-size:12px;color:#57554e;margin-top:3px;">${esc(a.content.slice(0, 180))}</div>` : ''}
-                      </div>
-                      <div style="display:flex;gap:6px;">
-                        ${a.status !== 'archived' ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-fb-archive="${esc(a.assetId || a.id)}">Archive</button>` : ''}
-                        <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" style="color:#b42318;" data-fb-delete="${esc(a.assetId || a.id)}">Delete</button>
-                      </div>
-                    </div>
+              ${uiState.testResult.reply ? `<div style="font-size:13px;margin-bottom:6px;"><strong>Reply:</strong> ${esc(uiState.testResult.reply)}</div>` : ''}
+              ${uiState.testResult.message && !uiState.testResult.ok ? `<div style="font-size:13px;color:var(--red,#b91c1c);margin-bottom:6px;"><strong>Error:</strong> ${esc(extractMsg(uiState.testResult.message))}</div>` : ''}
+              ${Array.isArray(uiState.testResult.attempts) && uiState.testResult.attempts.length ? `
+                <div class="olb-row-start" style="margin-top:6px;">
+                  ${uiState.testResult.attempts.map((a) => `
+                    <span class="olb-pill cos-mono" style="font-size:11px;">
+                      ${esc(a.provider)}: ${esc(a.status)}${a.latencyMs ? ` (${a.latencyMs}ms)` : ''}${a.reason ? ` — ${esc(String(a.reason).slice(0, 70))}` : ''}
+                    </span>
                   `).join('')}
                 </div>
-              ` : '<div style="font-size:12.5px;color:#787479;">No cloud-synced assets in this workspace yet. Click <strong>Sync Workspace &amp; Routing</strong> or save an asset above.</div>'}
-            ` : `
-              <div style="padding:12px 14px;border-radius:10px;background:var(--surface-2,#f2f0ea);font-size:12.5px;color:#57554e;">
-                Sign in with Google to enable real-time Firestore cloud persistence for your workspaces, AI routing order, and Cloudflare/ZeroDrive upload pointers.
+              ` : ''}
+            </div>
+          ` : ''}
+        </div>
+
+        <!-- 1. Local CLI Subscription Bridge (Primary — $0 API Cost) -->
+        <div class="olb-card">
+          <div class="olb-row" style="align-items:flex-start;margin-bottom:14px;">
+            <div style="flex:1;min-width:240px;">
+              <div class="olb-row-start" style="margin-bottom:4px;">
+                <h4 class="olb-title" style="margin:0;">1. Local CLI Subscription Bridge</h4>
+                <span class="olb-pill olb-pill--ok">Recommended Primary · $0 API Cost</span>
+              </div>
+              <p class="olb-sub">Pair any Mac, Linux, or Windows computer in 30 seconds. Runs outbound over HTTPS with zero port forwarding and auto-detects installed <strong>Codex CLI</strong>, <strong>Claude Code</strong>, <strong>Gemini CLI</strong>, and <strong>Ollama</strong>.</p>
+            </div>
+            <div class="olb-row-start">
+              <input type="text" class="olb-input" id="ol-bridge-device-label" value="${esc(uiState.deviceLabel)}" placeholder="Device label (e.g. Studio Mac)" style="width:185px;" aria-label="Optional device label">
+              <button type="button" class="cos-btn cos-btn--primary" id="ol-gen-pair-code" ${uiState.pairingBusy ? 'disabled' : ''}>
+                ${uiState.pairingBusy ? 'Generating…' : (pairCode ? 'New Pairing Code' : 'Generate Pairing Code')}
+              </button>
+              <a class="cos-btn" href="/api/bridge/script" download="outlier-bridge.mjs">Download Script</a>
+            </div>
+          </div>
+
+          <div class="olb-steps">
+            <div class="olb-step"><strong>Step 1 · Generate Code</strong>Create a 10-minute single-use <code>OL-XXXX-XXXX</code> pairing code.</div>
+            <div class="olb-step"><strong>Step 2 · Paste 1-Line Command</strong>Run <code>outlier-bridge.mjs</code> in your terminal (Node.js 18+).</div>
+            <div class="olb-step"><strong>Step 3 · Auto-Detect CLIs</strong>Your machine appears live below with detected CLI subscriptions ready to route.</div>
+          </div>
+
+          ${pairCode ? `
+            <div class="olb-card olb-card--soft" style="padding:14px;margin-bottom:14px;">
+              <div class="olb-row" style="margin-bottom:8px;">
+                <div class="olb-row-start">
+                  <span style="font-size:12px;font-weight:700;">Pairing Code (expires in 10 min):</span>
+                  <span class="olb-pill olb-pill--gold cos-mono" style="font-size:14px;padding:4px 12px;">${esc(pairCode)}</span>
+                </div>
+                <div class="olb-row-start">
+                  <button type="button" class="cos-btn cos-btn--sm ${uiState.shellTab === 'unix' ? 'cos-btn--primary' : ''}" data-shell-tab="unix">macOS / Linux</button>
+                  <button type="button" class="cos-btn cos-btn--sm ${uiState.shellTab === 'win' ? 'cos-btn--primary' : ''}" data-shell-tab="win">Windows PowerShell</button>
+                </div>
+              </div>
+              <div class="olb-muted">Paste this one-line command into your terminal:</div>
+              <pre class="olb-code-box">${esc(cmdText)}</pre>
+              <div class="olb-row-start">
+                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-copy-bridge-cmd">Copy 1-Line Command</button>
+                <span class="olb-muted">This dashboard refreshes automatically every few seconds once your terminal connects.</span>
+              </div>
+            </div>
+          ` : ''}
+
+          <div style="margin-bottom:16px;">
+            <div class="olb-eyebrow" style="margin-bottom:8px;">Connected Devices (${bridges.length})</div>
+            ${bridges.length ? bridges.map((b) => {
+              const caps = b.capabilities || {};
+              const capBadges = [
+                { key: 'codex', label: 'Codex CLI', providerId: 'bridge:codex' },
+                { key: 'claude', label: 'Claude Code', providerId: 'bridge:claude' },
+                { key: 'gemini_cli', label: 'Gemini CLI', providerId: 'bridge:gemini' },
+                { key: 'ollama', label: 'Ollama', providerId: 'bridge:ollama' },
+              ];
+              const firstReadyCap = capBadges.find((cb) => caps[cb.key]);
+              return `
+                <div class="olb-card olb-card--soft" style="padding:12px 14px;margin-bottom:8px;">
+                  <div class="olb-row">
+                    <div>
+                      <div class="olb-row-start">
+                        <span class="olb-pill olb-pill--ok">● Online</span>
+                        <strong style="font-size:14px;">${esc(b.deviceName || 'Local Machine')}</strong>
+                        <span class="cos-mono olb-muted">${esc(b.bridgeId)}${caps.platform ? ` · ${esc(caps.platform)}` : ''}${caps.nodeVersion ? ` · Node ${esc(caps.nodeVersion)}` : ''}</span>
+                      </div>
+                      <div class="olb-row-start" style="margin-top:8px;">
+                        ${capBadges.map((cb) => `<span class="olb-pill ${caps[cb.key] ? 'olb-pill--ok' : ''}">${esc(cb.label)}: ${caps[cb.key] ? 'Detected' : 'Not found'}</span>`).join('')}
+                        ${caps.zerodrive ? '<span class="olb-pill olb-pill--blue">ZeroDrive CLI Ready</span>' : ''}
+                        ${caps.ffmpeg ? '<span class="olb-pill olb-pill--blue">FFmpeg Ready</span>' : ''}
+                      </div>
+                    </div>
+                    <div class="olb-row-start">
+                      <button type="button" class="cos-btn cos-btn--sm" data-test-provider="${esc(firstReadyCap ? firstReadyCap.providerId : 'auto')}" ${uiState.testingId ? 'disabled' : ''}>Test Bridge</button>
+                      <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-disconnect-bridge="${esc(b.bridgeId)}">Disconnect</button>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('') : `
+              <div class="olb-card olb-card--soft" style="padding:12px 14px;">
+                <span class="olb-muted">No local machines paired yet. Click <strong>Generate Pairing Code</strong> above to connect your Mac/PC, or configure optional Backup Cloud API keys below.</span>
               </div>
             `}
           </div>
-        `;
-      })()}
+
+          <div class="olb-eyebrow" style="margin-bottom:8px;">Local CLI Subscription Providers (Tier 1)</div>
+          ${bridgeProviders.map(renderProviderCard).join('')}
+        </div>
+
+        <!-- 2. Routing Policy & Priority Mode -->
+        <div class="olb-card">
+          <div class="olb-row" style="margin-bottom:12px;">
+            <div>
+              <h4 class="olb-title">2. Routing Policy &amp; Default Mode</h4>
+              <p class="olb-sub">Control automatic failover order or pin Chief of Staff to a specific provider.</p>
+            </div>
+            ${uiState.savingConfig ? '<span class="olb-pill olb-pill--warn">Saving…</span>' : '<span class="olb-pill olb-pill--ok">Auto-saved</span>'}
+          </div>
+          <div class="olb-grid-3" style="margin-bottom:14px;">
+            ${modeOptions.map((m) => {
+              const active = routing.mode === m.id;
+              return `
+                <button type="button" data-routing-mode="${esc(m.id)}" class="olb-mode-card ${active ? 'is-active' : ''}">
+                  <div class="olb-row" style="margin-bottom:6px;gap:6px;">
+                    <strong style="font-size:13.5px;">${esc(m.title)}</strong>
+                    <span class="olb-pill ${active ? 'olb-pill--gold' : ''}">${esc(m.badge)}</span>
+                  </div>
+                  <div class="olb-muted">${esc(m.desc)}</div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+
+          <div class="olb-card olb-card--soft" style="padding:12px 14px;margin-bottom:16px;">
+            <div class="olb-row">
+              <div>
+                <strong style="font-size:13px;">Default Chat Engine Selection (Text Lane Only)</strong>
+                <div class="olb-muted">Choose <strong>Auto</strong> to follow your routing policy &amp; priority order across text-capable engines, or pin a specific text provider for Chief of Staff chats.</div>
+              </div>
+              <select id="ol-preferred-engine-select" class="olb-select" aria-label="Preferred Chat Engine" style="min-width:240px;">
+                <option value="auto" ${prefEngine === 'auto' ? 'selected' : ''}>Auto (Follow Priority &amp; Failover)</option>
+                ${textCapableProviders.map((p) => `<option value="${esc(p.id)}" ${prefEngine === p.id || canonicalizeId(prefEngine) === canonicalizeId(p.id) ? 'selected' : ''}>Specific · ${esc(p.shortLabel || p.label)}${p.ready ? ' ●' : ' ○'}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+
+          <!-- Model Routing by Modality (6 Separated Lanes) -->
+          <div id="ol-modality-routing">
+            <div class="olb-row" style="margin-bottom:10px;">
+              <div>
+                <div class="olb-eyebrow" style="margin-bottom:3px;">Modality-Aware Routing</div>
+                <strong style="font-size:14.5px;">Model Routing by Modality (Text · Vision · Image · Video)</strong>
+                <div class="olb-muted">Each creative lane is strictly filtered to capable providers &amp; models — text prompts never route to image/video-only APIs like Fal.ai, and video tools pick dedicated T2V / I2V / V2V models.</div>
+              </div>
+            </div>
+
+            <div class="olb-grid-2">
+              ${MODALITY_LANES.map((lane) => {
+                const sel = resolveLaneSelection(lane);
+                return `
+                  <div class="olb-card olb-card--soft" style="padding:14px;" data-modality-lane="${esc(lane.id)}">
+                    <div class="olb-row" style="margin-bottom:6px;gap:6px;">
+                      <div class="olb-row-start">
+                        <span class="olb-pill ${lane.badgeCls}">${esc(lane.shortBadge)}</span>
+                        <strong style="font-size:13.5px;">${esc(lane.label)}</strong>
+                      </div>
+                      <span class="olb-pill ${sel.laneReady ? 'olb-pill--ok' : 'olb-pill--warn'}">${sel.laneReady ? 'Ready' : 'Configure Key/Bridge'}</span>
+                    </div>
+                    <div class="olb-muted" style="margin-bottom:10px;">${esc(lane.desc)}</div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                      <div>
+                        <label class="olb-eyebrow" style="display:block;margin-bottom:4px;font-size:10px;">Provider</label>
+                        <select class="olb-select" data-modality-provider="${esc(lane.id)}" aria-label="${esc(lane.label)} Provider" style="width:100%;">
+                          ${lane.allowAuto ? `<option value="auto" ${sel.selectedProviderId === 'auto' ? 'selected' : ''}>Auto (Priority Order)</option>` : ''}
+                          ${sel.eligible.map((p) => `<option value="${esc(p.id)}" ${sel.selectedProviderId === p.id ? 'selected' : ''}>${esc(p.shortLabel || p.label)}${p.ready ? ' ●' : ' ○'}</option>`).join('')}
+                        </select>
+                      </div>
+                      <div>
+                        <label class="olb-eyebrow" style="display:block;margin-bottom:4px;font-size:10px;">Model</label>
+                        <select class="olb-select" data-modality-model="${esc(lane.id)}" aria-label="${esc(lane.label)} Model" style="width:100%;" ${sel.selectedProviderId === 'auto' ? 'disabled title="Follows active provider model in Auto mode"' : ''}>
+                          ${sel.selectedProviderId === 'auto'
+                            ? `<option value="">Auto (${esc(sel.chosenProvider ? (sel.chosenProvider.model || sel.selectedModel) : 'best ready')})</option>`
+                            : sel.modelOptions.map((m) => `<option value="${esc(m)}" ${m === sel.selectedModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. Backup Cloud API Keys (Optional Fallback — All 5 Providers in UI/UX) -->
+        <div class="olb-card">
+          <div class="olb-row" style="margin-bottom:12px;">
+            <div>
+              <div class="olb-row-start" style="margin-bottom:4px;">
+                <h4 class="olb-title" style="margin:0;">3. Backup Cloud API Keys (Optional Fallback)</h4>
+                <span class="olb-pill">5 Providers Supported</span>
+              </div>
+              <p class="olb-sub">Add keys directly here — keys are saved server-side (${persistence === 'firestore' ? 'encrypted in Firestore' : 'protected local config file'}) and only masked previews are ever returned to the browser.</p>
+            </div>
+          </div>
+
+          ${cloudProviders.map(renderProviderCard).join('')}
+        </div>
+
+        <!-- 4. Storage & Cloud Sync Status (Cloudflare R2 / ZeroDrive + Firebase Firestore) -->
+        <div class="olb-card">
+          <div class="olb-row" style="margin-bottom:14px;">
+            <div>
+              <h4 class="olb-title">4. Cloud Sync &amp; Large-Video Storage</h4>
+              <p class="olb-sub">Hybrid architecture: <strong>Cloudflare R2 / ZeroDrive</strong> handles large video binaries up to 2 GB at $0 egress, while <strong>Firebase Firestore</strong> syncs workspace metadata, AI routing, and asset pointers in real time.</p>
+            </div>
+            <button type="button" class="cos-btn cos-btn--sm" id="ol-open-reel-analyzer">Open Reel Analyzer →</button>
+          </div>
+
+          <div class="olb-grid-2" style="margin-bottom:14px;">
+            <!-- Cloudflare R2 / ZeroDrive Tile -->
+            <div class="olb-card olb-card--soft" style="padding:14px;">
+              <div class="olb-row-start" style="margin-bottom:8px;">
+                <span class="olb-pill ${storage && (storage.r2Configured || storage.zerodriveConnected) ? 'olb-pill--ok' : 'olb-pill--blue'}">${esc(storageModeLabel)}</span>
+                <span class="olb-pill">Max ${esc(maxUploadLabel)}</span>
+              </div>
+              <strong style="font-size:14px;display:block;margin-bottom:4px;">Cloudflare R2 / ZeroDrive Video Storage</strong>
+              <div class="olb-muted" style="margin-bottom:10px;">
+                ${storage && storage.r2Configured
+                  ? `Direct-to-R2 presigned uploads enabled${storage.r2Bucket ? ` (bucket: <code>${esc(storage.r2Bucket)}</code>)` : ''}. Large cuts stream straight to R2 without hitting serverless body limits.`
+                  : storage && storage.zerodriveConnected
+                    ? 'ZeroDrive R2 vault connected alongside local 2 MB chunked streaming uploads.'
+                    : 'Local 2 MB chunked streaming active (up to 2 GB). Add R2 credentials on Vercel to enable direct cloud video uploads from anywhere.'}
+              </div>
+              <div class="olb-row-start">
+                <span class="olb-pill ${storage && storage.r2Configured ? 'olb-pill--ok' : ''}">R2 Presign: ${storage && storage.r2Configured ? 'Active' : 'Not set'}</span>
+                <span class="olb-pill ${storage && storage.zerodriveConnected ? 'olb-pill--ok' : ''}">ZeroDrive CLI: ${storage && storage.zerodriveConnected ? 'Connected' : (storage && storage.zerodriveCliAvailable ? 'Installed' : 'Local Disk')}</span>
+              </div>
+            </div>
+
+            <!-- Firebase Firestore Sync Tile -->
+            <div class="olb-card olb-card--soft" style="padding:14px;">
+              <div class="olb-row-start" style="margin-bottom:8px;">
+                <span class="olb-pill ${fb && fb.connected ? 'olb-pill--ok' : (fb && fb.configured ? 'olb-pill--blue' : 'olb-pill--warn')}">
+                  ${fb && fb.connected ? 'Firestore Connected' : (fb && fb.configured ? 'Firebase Ready' : 'Not Configured')}
+                </span>
+                ${fb && fb.projectId ? `<span class="cos-mono olb-muted">${esc(fb.projectId)}</span>` : ''}
+              </div>
+              <strong style="font-size:14px;display:block;margin-bottom:4px;">Firebase Realtime Cloud Sync</strong>
+              <div class="olb-muted" style="margin-bottom:10px;">
+                ${fbUser
+                  ? `Signed in as <strong>${esc(fbUser.email || fbUser.displayName)}</strong> · ${fbWorkspaces.length} workspace(s) · ${fbAssets.length} synced asset(s).`
+                  : 'Optional Google sign-in syncs workspaces, AI routing preferences, and Cloudflare R2 / ZeroDrive upload pointers across devices.'}
+              </div>
+              <div class="olb-row-start">
+                ${fb ? (fbUser ? `
+                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-fb-sync-ws">Sync Workspace &amp; Routing</button>
+                  <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-fb-signout">Sign Out</button>
+                ` : `
+                  <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-fb-signin">Sign in with Google</button>
+                `) : '<span class="olb-muted">Firebase client bundle not loaded.</span>'}
+              </div>
+            </div>
+          </div>
+
+          ${fb && fb.lastError ? `
+            <div class="olb-card" style="padding:10px 12px;margin-bottom:12px;background:var(--red-soft,rgba(185,28,28,0.1));border-color:transparent;color:var(--red,#b91c1c);font-size:12px;">
+              ${esc(extractMsg(fb.lastError))}
+            </div>
+          ` : ''}
+
+          ${fb && fbUser ? `
+            <div class="olb-card olb-card--soft" style="padding:14px;margin-bottom:12px;">
+              <div style="font-size:12.5px;font-weight:700;margin-bottom:8px;">Save Asset or Cloudflare R2 / ZeroDrive Upload Pointer</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-bottom:8px;">
+                <input type="text" class="olb-input" id="ol-fb-asset-title" placeholder="Title (e.g. Hook Breakdown or Draft Cut URL)" maxlength="160">
+                <select class="olb-select" id="ol-fb-asset-type">
+                  <option value="upload_ref">Upload Pointer (Cloudflare R2 / ZeroDrive)</option>
+                  <option value="script">Script</option>
+                  <option value="breakdown">Video Breakdown</option>
+                  <option value="framework">Framework</option>
+                  <option value="memory">Workspace Memory</option>
+                  <option value="hook">Viral Hook</option>
+                </select>
+                <select class="olb-select" id="ol-fb-asset-storage">
+                  <option value="cloudflare_r2">Cloudflare R2</option>
+                  <option value="zerodrive">ZeroDrive</option>
+                  <option value="firestore">Firestore Text</option>
+                  <option value="external_url">External URL</option>
+                </select>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:10px;">
+                <input type="url" class="olb-input" id="ol-fb-asset-url" placeholder="Optional Cloudflare R2 / ZeroDrive URL (keep raw video binaries in R2)" maxlength="1000">
+                <textarea class="olb-input" id="ol-fb-asset-content" rows="2" placeholder="Optional notes, script text, or metadata summary…" maxlength="20000" style="resize:vertical;"></textarea>
+              </div>
+              <div class="olb-row">
+                <span class="olb-muted">Synced Workspaces: <strong>${fbWorkspaces.length}</strong> · Workspace Assets: <strong>${fbAssets.length}</strong></span>
+                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-fb-save-asset">Save to Cloud</button>
+              </div>
+            </div>
+
+            ${fbAssets.length ? fbAssets.map((a) => `
+              <div class="olb-card olb-card--soft" style="padding:10px 12px;margin-bottom:6px;">
+                <div class="olb-row">
+                  <div style="min-width:200px;flex:1;">
+                    <div class="olb-row-start">
+                      <strong style="font-size:13px;">${esc(a.title)}</strong>
+                      <span class="olb-pill">${esc(a.assetType)}</span>
+                      <span class="olb-pill">${esc(a.storageProvider)}</span>
+                      <span class="olb-pill ${a.status === 'archived' ? 'olb-pill--warn' : 'olb-pill--ok'}">${esc(a.status)}</span>
+                    </div>
+                    ${a.externalUrl ? `<div class="cos-mono olb-muted" style="margin-top:3px;word-break:break-all;">${esc(a.externalUrl)}</div>` : ''}
+                    ${a.content ? `<div class="olb-muted" style="margin-top:3px;">${esc(String(a.content).slice(0, 180))}</div>` : ''}
+                  </div>
+                  <div class="olb-row-start">
+                    ${a.status !== 'archived' ? `<button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" data-fb-archive="${esc(a.assetId || a.id)}">Archive</button>` : ''}
+                    <button type="button" class="cos-btn cos-btn--danger cos-btn--sm" data-fb-delete="${esc(a.assetId || a.id)}">Delete</button>
+                  </div>
+                </div>
+              </div>
+            `).join('') : '<div class="olb-muted">No cloud-synced assets in this workspace yet.</div>'}
+          ` : ''}
+        </div>
+      </div>
     `;
 
-    // Wire event listeners safely
-    const saveRouting = async (nextRouting) => {
+    // ───────────────────────── Event Wiring ─────────────────────────
+
+    const saveConfigPatch = async (patch, successMsg) => {
       uiState.savingConfig = true;
-      renderBridgePanel(panelEl, { ...st, routing: nextRouting });
+      renderBridgePanel(panelEl, latestAiStatus);
       try {
-        const res = await apiJson('/api/ai/config', nextRouting);
-        const refreshed = await refreshStatus();
-        toast('AI routing settings saved', 'success');
-        renderBridgePanel(panelEl, refreshed || res.status || st);
+        const res = await apiJson('/api/ai/config', patch);
+        if (res && res.ok !== false) {
+          latestAiConfig = {
+            ok: true,
+            routing: res.routing || (latestAiConfig && latestAiConfig.routing),
+            keys: res.keys || (latestAiConfig && latestAiConfig.keys),
+            persistence: res.persistence || (latestAiConfig && latestAiConfig.persistence),
+          };
+          if (res.status) {
+            latestAiStatus = res.status;
+            updateSidebarBadge(res.status);
+          }
+        }
+        await refreshAllStatus();
+        toast(successMsg || 'AI engine configuration saved', 'success');
       } catch (err) {
-        toast(`Failed to save routing: ${err.message}`, 'error');
+        toast(`Save failed: ${extractMsg(err)}`, 'error');
       } finally {
         uiState.savingConfig = false;
+        renderBridgePanel(panelEl, latestAiStatus);
       }
     };
 
-    const testAutoBtn = panelEl.querySelector('#ol-test-auto-route');
-    if (testAutoBtn) {
-      testAutoBtn.addEventListener('click', async () => {
-        uiState.testingId = 'auto';
+    const runProviderTest = async (providerId) => {
+      uiState.testingId = providerId;
+      renderBridgePanel(panelEl, latestAiStatus);
+      try {
+        const res = await apiJson('/api/ai/test', { provider: providerId });
+        uiState.testResult = res;
+        toast(
+          res.ok
+            ? `Verified ${res.engine || providerId}${res.latencyMs != null ? ` (${res.latencyMs}ms)` : ''}`
+            : extractMsg(res.message || res.error, `${providerId} test failed`),
+          res.ok ? 'success' : 'error'
+        );
+      } catch (err) {
+        const msg = extractMsg(err, 'Connection test failed');
+        uiState.testResult = { ok: false, message: msg };
+        toast(msg, 'error');
+      } finally {
+        uiState.testingId = null;
         renderBridgePanel(panelEl, latestAiStatus);
-        try {
-          const res = await apiJson('/api/ai/test', { provider: 'auto' });
-          uiState.testResult = res;
-          toast(res.ok ? `Route verified via ${res.engine}` : (res.message || 'Route test failed'), res.ok ? 'success' : 'error');
-        } catch (err) {
-          uiState.testResult = { ok: false, message: err.message };
-          toast(err.message, 'error');
-        } finally {
-          uiState.testingId = null;
-          renderBridgePanel(panelEl, latestAiStatus);
-        }
+      }
+    };
+
+    panelEl.querySelector('#ol-test-auto-route')?.addEventListener('click', () => runProviderTest('auto'));
+
+    panelEl.querySelector('#ol-refresh-bridge-status')?.addEventListener('click', async () => {
+      const refreshed = await refreshAllStatus();
+      renderBridgePanel(panelEl, refreshed);
+      toast('AI engine & storage status refreshed', 'info');
+    });
+
+    panelEl.querySelector('#ol-open-reel-analyzer')?.addEventListener('click', () => {
+      if (window.OL && typeof window.OL.navigate === 'function') window.OL.navigate('analyzer');
+    });
+
+    const devLabelInp = panelEl.querySelector('#ol-bridge-device-label');
+    if (devLabelInp) {
+      devLabelInp.addEventListener('input', () => {
+        uiState.deviceLabel = devLabelInp.value;
       });
     }
 
-    const refBtn = panelEl.querySelector('#ol-refresh-bridge-status');
-    if (refBtn) {
-      refBtn.addEventListener('click', async () => {
-        const refreshed = await refreshStatus();
-        renderBridgePanel(panelEl, refreshed);
-        toast('Status refreshed', 'info');
-      });
-    }
-
-    const genBtn = panelEl.querySelector('#ol-gen-pair-code');
-    if (genBtn) {
-      genBtn.addEventListener('click', async () => {
-        uiState.pairingBusy = true;
+    panelEl.querySelector('#ol-gen-pair-code')?.addEventListener('click', async () => {
+      uiState.pairingBusy = true;
+      renderBridgePanel(panelEl, latestAiStatus);
+      try {
+        const res = await apiJson('/api/bridge/pair', {
+          deviceLabel: uiState.deviceLabel.trim() || undefined,
+        });
+        uiState.pairing = {
+          code: res.code,
+          expiresAt: res.expiresAt || (Date.now() + 10 * 60 * 1000),
+          commandMac: res.commandMac || '',
+          commandWin: res.commandWin || '',
+        };
+        toast(`Pairing code ${res.code} generated`, 'success');
+      } catch (err) {
+        toast(`Could not generate pairing code: ${extractMsg(err)}`, 'error');
+      } finally {
+        uiState.pairingBusy = false;
         renderBridgePanel(panelEl, latestAiStatus);
-        try {
-          const res = await apiJson('/api/bridge/pair', {});
-          uiState.pairing = { code: res.code, expiresAt: res.expiresAt };
-          toast(`Pairing code ${res.code} generated`, 'success');
-        } catch (err) {
-          toast(`Could not generate pairing code: ${err.message}`, 'error');
-        } finally {
-          uiState.pairingBusy = false;
-          renderBridgePanel(panelEl, latestAiStatus);
-        }
-      });
-    }
+      }
+    });
 
     const copyBtn = panelEl.querySelector('#ol-copy-bridge-cmd');
     if (copyBtn && cmdText) {
-      copyBtn.addEventListener('click', () => copyText(cmdText, 'Bridge command copied — paste in your terminal'));
+      copyBtn.addEventListener('click', () => copyText(cmdText, 'Bridge command copied — paste into your terminal'));
     }
 
     panelEl.querySelectorAll('[data-shell-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        uiState.shellTab = btn.getAttribute('data-shell-tab');
+        uiState.shellTab = btn.getAttribute('data-shell-tab') || 'unix';
         renderBridgePanel(panelEl, latestAiStatus);
       });
     });
@@ -583,23 +1481,84 @@
     panelEl.querySelectorAll('[data-routing-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.getAttribute('data-routing-mode');
-        saveRouting({ ...routing, mode });
+        saveConfigPatch({ ...routing, mode }, 'Routing policy updated');
+      });
+    });
+
+    const prefSel = panelEl.querySelector('#ol-preferred-engine-select');
+    if (prefSel) {
+      prefSel.addEventListener('change', () => {
+        setPreferredEngine(prefSel.value);
+        const chatSel = document.getElementById('cos-chat-engine');
+        if (chatSel) {
+          chatSel.value = prefSel.value;
+          chatSel.setAttribute('data-selected-engine', prefSel.value);
+        }
+        toast(
+          prefSel.value === 'auto'
+            ? 'Default chat engine set to Auto failover'
+            : `Default chat engine pinned to ${prefSel.value}`,
+          'success'
+        );
+      });
+    }
+
+    panelEl.querySelectorAll('[data-modality-provider]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const laneId = sel.getAttribute('data-modality-provider');
+        const nextProviderId = sel.value;
+        let nextModel = '';
+        if (nextProviderId !== 'auto') {
+          const prov = providers.find((p) => p.id === nextProviderId);
+          const laneModels = providerModelsForLane(prov, laneId);
+          nextModel = laneModels[0] || (prov && prov.model) || '';
+        }
+        const nextModalityDefaults = {
+          ...modalityDefaults,
+          [laneId]: { provider: nextProviderId, model: nextModel },
+        };
+        saveConfigPatch(
+          { ...routing, modalityDefaults: nextModalityDefaults },
+          `${(MODALITY_META[laneId] && MODALITY_META[laneId].label) || laneId} route saved`
+        );
+      });
+    });
+
+    panelEl.querySelectorAll('[data-modality-model]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const laneId = sel.getAttribute('data-modality-model');
+        const provSel = panelEl.querySelector(`[data-modality-provider="${CSS.escape(laneId)}"]`);
+        const curProviderId = (provSel && provSel.value) || (modalityDefaults[laneId] && modalityDefaults[laneId].provider) || 'auto';
+        const nextModalityDefaults = {
+          ...modalityDefaults,
+          [laneId]: { provider: curProviderId, model: sel.value },
+        };
+        saveConfigPatch(
+          { ...routing, modalityDefaults: nextModalityDefaults },
+          `${(MODALITY_META[laneId] && MODALITY_META[laneId].label) || laneId} model updated`
+        );
       });
     });
 
     panelEl.querySelectorAll('[data-toggle-provider]').forEach((chk) => {
       chk.addEventListener('change', () => {
         const id = chk.getAttribute('data-toggle-provider');
-        const nextProviders = { ...routing.providers, [id]: { ...(routing.providers[id] || {}), enabled: chk.checked } };
-        saveRouting({ ...routing, providers: nextProviders });
+        const nextProviders = {
+          ...(routing.providers || {}),
+          [id]: { ...((routing.providers && routing.providers[id]) || {}), enabled: chk.checked },
+        };
+        saveConfigPatch({ ...routing, providers: nextProviders });
       });
     });
 
     panelEl.querySelectorAll('[data-model-sel]').forEach((sel) => {
       sel.addEventListener('change', () => {
         const id = sel.getAttribute('data-model-sel');
-        const nextProviders = { ...routing.providers, [id]: { ...(routing.providers[id] || {}), model: sel.value } };
-        saveRouting({ ...routing, providers: nextProviders });
+        const nextProviders = {
+          ...(routing.providers || {}),
+          [id]: { ...((routing.providers && routing.providers[id]) || {}), model: sel.value },
+        };
+        saveConfigPatch({ ...routing, providers: nextProviders }, `Model updated for ${id}`);
       });
     });
 
@@ -618,8 +1577,11 @@
         const next = inp ? inp.value.trim() : '';
         uiState.editingCustomModelId = null;
         if (next) {
-          const nextProviders = { ...routing.providers, [id]: { ...(routing.providers[id] || {}), model: next } };
-          saveRouting({ ...routing, providers: nextProviders });
+          const nextProviders = {
+            ...(routing.providers || {}),
+            [id]: { ...((routing.providers && routing.providers[id]) || {}), model: next },
+          };
+          saveConfigPatch({ ...routing, providers: nextProviders }, `Custom model saved for ${id}`);
         } else {
           renderBridgePanel(panelEl, latestAiStatus);
         }
@@ -629,11 +1591,11 @@
     panelEl.querySelectorAll('[data-move-up]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = btn.getAttribute('data-move-up');
-        const order = [...routing.fallbackOrder];
+        const order = [...fallbackOrder];
         const idx = order.indexOf(id);
         if (idx > 0) {
           [order[idx - 1], order[idx]] = [order[idx], order[idx - 1]];
-          saveRouting({ ...routing, fallbackOrder: order });
+          saveConfigPatch({ ...routing, fallbackOrder: order }, 'Priority order updated');
         }
       });
     });
@@ -641,31 +1603,90 @@
     panelEl.querySelectorAll('[data-move-down]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = btn.getAttribute('data-move-down');
-        const order = [...routing.fallbackOrder];
+        const order = [...fallbackOrder];
         const idx = order.indexOf(id);
         if (idx !== -1 && idx < order.length - 1) {
           [order[idx + 1], order[idx]] = [order[idx], order[idx + 1]];
-          saveRouting({ ...routing, fallbackOrder: order });
+          saveConfigPatch({ ...routing, fallbackOrder: order }, 'Priority order updated');
+        }
+      });
+    });
+
+    panelEl.querySelectorAll('[data-api-key-input]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const kf = inp.getAttribute('data-api-key-input');
+        uiState.keyDrafts[kf] = inp.value;
+      });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const kf = inp.getAttribute('data-api-key-input');
+          const saveBtn = panelEl.querySelector(`[data-save-api-key="${CSS.escape(kf)}"]`);
+          if (saveBtn) saveBtn.click();
+        }
+      });
+    });
+
+    panelEl.querySelectorAll('[data-save-api-key]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const kf = btn.getAttribute('data-save-api-key');
+        const inp = panelEl.querySelector(`[data-api-key-input="${CSS.escape(kf)}"]`);
+        const rawKey = (inp ? inp.value : uiState.keyDrafts[kf] || '').trim();
+        if (!rawKey) {
+          toast('Paste an API key first before saving', 'error');
+          return;
+        }
+        uiState.savingKeyField = kf;
+        renderBridgePanel(panelEl, latestAiStatus);
+        try {
+          const res = await apiJson('/api/ai/config', { apiKeys: { [kf]: rawKey } });
+          uiState.keyDrafts[kf] = '';
+          if (res && res.ok !== false) {
+            latestAiConfig = {
+              ok: true,
+              routing: res.routing || (latestAiConfig && latestAiConfig.routing),
+              keys: res.keys || (latestAiConfig && latestAiConfig.keys),
+              persistence: res.persistence || (latestAiConfig && latestAiConfig.persistence),
+            };
+            if (res.status) {
+              latestAiStatus = res.status;
+              updateSidebarBadge(res.status);
+            }
+          }
+          await refreshAllStatus();
+          toast(`${kf.toUpperCase()} API key saved securely`, 'success');
+        } catch (err) {
+          toast(`Failed to save API key: ${extractMsg(err)}`, 'error');
+        } finally {
+          uiState.savingKeyField = null;
+          renderBridgePanel(panelEl, latestAiStatus);
+        }
+      });
+    });
+
+    panelEl.querySelectorAll('[data-clear-api-key]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const kf = btn.getAttribute('data-clear-api-key');
+        uiState.savingKeyField = kf;
+        renderBridgePanel(panelEl, latestAiStatus);
+        try {
+          await apiJson('/api/ai/config', { clearKeys: [kf] });
+          uiState.keyDrafts[kf] = '';
+          await refreshAllStatus();
+          toast(`${kf.toUpperCase()} saved key cleared`, 'info');
+        } catch (err) {
+          toast(`Failed to clear key: ${extractMsg(err)}`, 'error');
+        } finally {
+          uiState.savingKeyField = null;
+          renderBridgePanel(panelEl, latestAiStatus);
         }
       });
     });
 
     panelEl.querySelectorAll('[data-test-provider]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
+      btn.addEventListener('click', () => {
         const id = btn.getAttribute('data-test-provider');
-        uiState.testingId = id;
-        renderBridgePanel(panelEl, latestAiStatus);
-        try {
-          const res = await apiJson('/api/ai/test', { provider: id });
-          uiState.testResult = res;
-          toast(res.ok ? `${id} responded in ${res.latencyMs}ms` : (res.message || `${id} test failed`), res.ok ? 'success' : 'error');
-        } catch (err) {
-          uiState.testResult = { ok: false, message: err.message };
-          toast(err.message, 'error');
-        } finally {
-          uiState.testingId = null;
-          renderBridgePanel(panelEl, latestAiStatus);
-        }
+        runProviderTest(id);
       });
     });
 
@@ -673,120 +1694,116 @@
       btn.addEventListener('click', async () => {
         const bridgeId = btn.getAttribute('data-disconnect-bridge');
         try {
-          await fetch(`/api/bridge/devices/${encodeURIComponent(bridgeId)}`, { method: 'DELETE' });
-          const refreshed = await refreshStatus();
+          await apiJson(`/api/bridge/devices/${encodeURIComponent(bridgeId)}`, undefined, 'DELETE');
+          const refreshed = await refreshAllStatus();
           renderBridgePanel(panelEl, refreshed);
           toast('Local bridge disconnected', 'info');
         } catch (err) {
-          toast(`Disconnect failed: ${err.message}`, 'error');
+          toast(`Disconnect failed: ${extractMsg(err)}`, 'error');
         }
       });
     });
 
     // Firebase Auth & Firestore handlers
-    const fbSignInBtn = panelEl.querySelector('#ol-fb-signin');
-    if (fbSignInBtn && window.OL_FIREBASE) {
-      fbSignInBtn.addEventListener('click', async () => {
-        try {
-          await window.OL_FIREBASE.signInWithGoogle();
-          toast('Signed in with Google (Firebase)', 'success');
-          renderBridgePanel(panelEl, latestAiStatus);
-        } catch (err) {
-          toast(`Firebase sign-in failed: ${err.message}`, 'error');
-        }
-      });
-    }
+    panelEl.querySelector('#ol-fb-signin')?.addEventListener('click', async () => {
+      if (!window.OL_FIREBASE) return;
+      try {
+        await window.OL_FIREBASE.signInWithGoogle();
+        toast('Signed in with Google (Firebase)', 'success');
+        renderBridgePanel(panelEl, latestAiStatus);
+      } catch (err) {
+        toast(`Firebase sign-in failed: ${extractMsg(err)}`, 'error');
+      }
+    });
 
-    const fbSignOutBtn = panelEl.querySelector('#ol-fb-signout');
-    if (fbSignOutBtn && window.OL_FIREBASE) {
-      fbSignOutBtn.addEventListener('click', async () => {
-        try {
-          await window.OL_FIREBASE.signOutUser();
-          toast('Signed out of Firebase', 'info');
-          renderBridgePanel(panelEl, latestAiStatus);
-        } catch (err) {
-          toast(`Sign-out failed: ${err.message}`, 'error');
-        }
-      });
-    }
+    panelEl.querySelector('#ol-fb-signout')?.addEventListener('click', async () => {
+      if (!window.OL_FIREBASE) return;
+      try {
+        await window.OL_FIREBASE.signOutUser();
+        toast('Signed out of Firebase', 'info');
+        renderBridgePanel(panelEl, latestAiStatus);
+      } catch (err) {
+        toast(`Sign-out failed: ${extractMsg(err)}`, 'error');
+      }
+    });
 
-    const fbSyncWsBtn = panelEl.querySelector('#ol-fb-sync-ws');
-    if (fbSyncWsBtn && window.OL_FIREBASE) {
-      fbSyncWsBtn.addEventListener('click', async () => {
-        try {
-          const activeWs = window.OL && typeof window.OL.activeWorkspace === 'function' ? window.OL.activeWorkspace() : null;
-          await window.OL_FIREBASE.syncWorkspaceToCloud({
-            workspaceId: (activeWs && activeWs.id) || 'aisimple',
-            name: (activeWs && activeWs.name) || 'AI Simple',
-            tagline: (activeWs && activeWs.tagline) || '',
-            niche: (activeWs && activeWs.niche) || '',
-            routingMode: routing.mode || 'bridge_first',
-            fallbackOrder: routing.fallbackOrder || [],
-          });
-          toast('Workspace & AI routing synced to Firestore', 'success');
-          renderBridgePanel(panelEl, latestAiStatus);
-        } catch (err) {
-          toast(`Sync failed: ${err.message}`, 'error');
-        }
-      });
-    }
+    panelEl.querySelector('#ol-fb-sync-ws')?.addEventListener('click', async () => {
+      if (!window.OL_FIREBASE) return;
+      try {
+        const activeWs = window.OL && typeof window.OL.activeWorkspace === 'function' ? window.OL.activeWorkspace() : null;
+        await window.OL_FIREBASE.syncWorkspaceToCloud({
+          workspaceId: (activeWs && activeWs.id) || 'aisimple',
+          name: (activeWs && activeWs.name) || 'AI Simple',
+          tagline: (activeWs && activeWs.tagline) || '',
+          niche: (activeWs && activeWs.niche) || '',
+          routingMode: routing.mode || 'bridge_first',
+          fallbackOrder,
+        });
+        toast('Workspace & AI routing synced to Firestore', 'success');
+        renderBridgePanel(panelEl, latestAiStatus);
+      } catch (err) {
+        toast(`Sync failed: ${extractMsg(err)}`, 'error');
+      }
+    });
 
-    const fbSaveAssetBtn = panelEl.querySelector('#ol-fb-save-asset');
-    if (fbSaveAssetBtn && window.OL_FIREBASE) {
-      fbSaveAssetBtn.addEventListener('click', async () => {
-        const titleEl = panelEl.querySelector('#ol-fb-asset-title');
-        const typeEl = panelEl.querySelector('#ol-fb-asset-type');
-        const storageEl = panelEl.querySelector('#ol-fb-asset-storage');
-        const urlEl = panelEl.querySelector('#ol-fb-asset-url');
-        const contentEl = panelEl.querySelector('#ol-fb-asset-content');
-        const title = titleEl ? titleEl.value.trim() : '';
-        if (!title) {
-          toast('Enter an asset title first', 'error');
-          return;
-        }
-        try {
-          const fbState = window.OL_FIREBASE.getState();
-          await window.OL_FIREBASE.saveAssetToCloud(fbState.activeWorkspaceId || 'aisimple', {
-            title,
-            assetType: typeEl ? typeEl.value : 'upload_ref',
-            storageProvider: storageEl ? storageEl.value : 'cloudflare_r2',
-            externalUrl: urlEl ? urlEl.value.trim() : '',
-            content: contentEl ? contentEl.value.trim() : '',
-          });
-          toast('Saved to Firestore', 'success');
-          renderBridgePanel(panelEl, latestAiStatus);
-        } catch (err) {
-          toast(`Save failed: ${err.message}`, 'error');
-        }
-      });
-    }
+    panelEl.querySelector('#ol-fb-save-asset')?.addEventListener('click', async () => {
+      if (!window.OL_FIREBASE) return;
+      const titleEl = panelEl.querySelector('#ol-fb-asset-title');
+      const typeEl = panelEl.querySelector('#ol-fb-asset-type');
+      const storageEl = panelEl.querySelector('#ol-fb-asset-storage');
+      const urlEl = panelEl.querySelector('#ol-fb-asset-url');
+      const contentEl = panelEl.querySelector('#ol-fb-asset-content');
+      const title = titleEl ? titleEl.value.trim() : '';
+      if (!title) {
+        toast('Enter an asset title first', 'error');
+        return;
+      }
+      try {
+        const fbState = window.OL_FIREBASE.getState();
+        await window.OL_FIREBASE.saveAssetToCloud(fbState.activeWorkspaceId || 'aisimple', {
+          title,
+          assetType: typeEl ? typeEl.value : 'upload_ref',
+          storageProvider: storageEl ? storageEl.value : 'cloudflare_r2',
+          externalUrl: urlEl ? urlEl.value.trim() : '',
+          content: contentEl ? contentEl.value.trim() : '',
+        });
+        toast('Saved to Firestore', 'success');
+        renderBridgePanel(panelEl, latestAiStatus);
+      } catch (err) {
+        toast(`Save failed: ${extractMsg(err)}`, 'error');
+      }
+    });
 
     panelEl.querySelectorAll('[data-fb-archive]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        if (!window.OL_FIREBASE) return;
         const assetId = btn.getAttribute('data-fb-archive');
         try {
           const fbState = window.OL_FIREBASE.getState();
           await window.OL_FIREBASE.archiveAssetInCloud(fbState.activeWorkspaceId || 'aisimple', assetId);
           toast('Asset archived', 'info');
         } catch (err) {
-          toast(`Archive failed: ${err.message}`, 'error');
+          toast(`Archive failed: ${extractMsg(err)}`, 'error');
         }
       });
     });
 
     panelEl.querySelectorAll('[data-fb-delete]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        if (!window.OL_FIREBASE) return;
         const assetId = btn.getAttribute('data-fb-delete');
         try {
           const fbState = window.OL_FIREBASE.getState();
           await window.OL_FIREBASE.deleteAssetFromCloud(fbState.activeWorkspaceId || 'aisimple', assetId);
           toast('Asset deleted', 'info');
         } catch (err) {
-          toast(`Delete failed: ${err.message}`, 'error');
+          toast(`Delete failed: ${extractMsg(err)}`, 'error');
         }
       });
     });
   }
+
+  // ───────────────────────── Settings Tab Injection ─────────────────────────
 
   function enhanceSettingsPageIfPresent() {
     const tabsBar = document.querySelector('.cos-page .cos-tabs');
@@ -800,7 +1817,6 @@
 
     if (tabsBar.querySelector('[data-stab="ai-bridge"]')) return;
 
-    const pageEl = tabsBar.closest('.cos-page');
     const bridgeTabBtn = document.createElement('button');
     bridgeTabBtn.type = 'button';
     bridgeTabBtn.className = 'cos-tab';
@@ -813,11 +1829,18 @@
     panel.hidden = true;
     tabsBar.insertAdjacentElement('afterend', panel);
 
+    const isUserInteractingInPanel = () => {
+      const activeTag = document.activeElement && document.activeElement.tagName;
+      return (
+        panel.contains(document.activeElement) &&
+        (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT')
+      );
+    };
+
     const showBridgePanel = async () => {
       uiState.activeInSettings = true;
       tabsBar.querySelectorAll('.cos-tab').forEach((t) => t.classList.remove('is-active'));
       bridgeTabBtn.classList.add('is-active');
-      // Hide sibling content nodes after tabsBar except our panel
       let sibling = panel.nextElementSibling;
       while (sibling) {
         sibling.dataset.olPrevHidden = sibling.hidden ? '1' : '0';
@@ -825,8 +1848,11 @@
         sibling = sibling.nextElementSibling;
       }
       panel.hidden = false;
-      const st = await refreshStatus();
-      renderBridgePanel(panel, st);
+      renderBridgePanel(panel, latestAiStatus);
+      const st = await refreshAllStatus();
+      if (document.body.contains(panel) && !panel.hidden && !isUserInteractingInPanel()) {
+        renderBridgePanel(panel, st);
+      }
       if (!uiState.pollTimer) {
         uiState.pollTimer = setInterval(async () => {
           if (!document.body.contains(panel) || panel.hidden) {
@@ -834,13 +1860,18 @@
             uiState.pollTimer = null;
             return;
           }
-          const updated = await refreshStatus();
-          const activeTag = document.activeElement && document.activeElement.tagName;
-          const typingInPanel = panel.contains(document.activeElement) && (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
-          if (updated && !uiState.testingId && !uiState.savingConfig && !uiState.editingCustomModelId && !typingInPanel) {
+          const updated = await refreshAllStatus();
+          if (
+            updated &&
+            !uiState.testingId &&
+            !uiState.savingConfig &&
+            !uiState.savingKeyField &&
+            !uiState.editingCustomModelId &&
+            !isUserInteractingInPanel()
+          ) {
             renderBridgePanel(panel, updated);
           }
-        }, 4500);
+        }, 5000);
       }
     };
 
@@ -866,36 +1897,51 @@
       });
     });
 
-    // Open AI Engine & Bridge by default when entering Settings for the first time or returning to it
     if (uiState.activeInSettings || !window.__OL_SETTINGS_OPENED_ONCE__) {
       window.__OL_SETTINGS_OPENED_ONCE__ = true;
       showBridgePanel();
     }
   }
 
-  // Observe DOM updates from the SPA router so Settings and Chat are always upgraded cleanly
+  // ───────────────────────── DOM Observer & Boot ─────────────────────────
+
+  let observerRaf = null;
   const observer = new MutationObserver(() => {
-    enhanceSettingsPageIfPresent();
-    syncChatEngineDropdown();
+    if (observerRaf !== null) return;
+    observerRaf = requestAnimationFrame(() => {
+      observerRaf = null;
+      enhanceSettingsPageIfPresent();
+      syncChatEngineControls();
+    });
   });
 
   function bootObserver() {
+    ensureStyles();
     if (document.body) {
       observer.observe(document.body, { childList: true, subtree: true });
       enhanceSettingsPageIfPresent();
-      syncChatEngineDropdown();
+      syncChatEngineControls();
     }
     if (window.OL_FIREBASE && typeof window.OL_FIREBASE.subscribe === 'function') {
       window.OL_FIREBASE.subscribe(() => {
         const panel = document.getElementById('ol-ai-bridge-panel');
-        if (panel && !panel.hidden && !uiState.testingId && !uiState.savingConfig && !uiState.editingCustomModelId) {
+        if (
+          panel &&
+          !panel.hidden &&
+          !uiState.testingId &&
+          !uiState.savingConfig &&
+          !uiState.savingKeyField &&
+          !uiState.editingCustomModelId
+        ) {
           const activeTag = document.activeElement && document.activeElement.tagName;
-          const typingInPanel = panel.contains(document.activeElement) && (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
+          const typingInPanel =
+            panel.contains(document.activeElement) &&
+            (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
           if (!typingInPanel) renderBridgePanel(panel, latestAiStatus);
         }
       });
     }
-    refreshStatus();
+    refreshAllStatus();
   }
 
   if (document.readyState === 'loading') {

@@ -1,11 +1,21 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "python3 export_site.py",
+  "buildCommand": "npm run build:firebase && python3 export_site.py",
   "outputDirectory": "public",
   "framework": null,
   "cleanUrls": false,
   "trailingSlash": false,
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60,
+      "memory": 1024
+    }
+  },
   "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.js"
+    },
     {
       "source": "/",
       "destination": "/index.html"

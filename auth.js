@@ -7,6 +7,14 @@ export const ALLOWED_EMAILS = new Set([
 
 const privateHeaders = { 'Cache-Control': 'private, no-store', 'Vary': 'Cookie, Authorization' };
 
+function extractBridgeToken(request) {
+  const xTok = request.headers.get('x-bridge-token');
+  if (xTok && /^[a-f0-9]{64}$/i.test(xTok.trim())) return xTok.trim();
+  const auth = request.headers.get('authorization') || '';
+  const match = auth.trim().match(/^Bearer\s+([a-f0-9]{64})$/i);
+  return match ? match[1] : null;
+}
+
 export function returnPath(value) {
   if (!value || value.length > 2000 || !value.startsWith('/') || value.startsWith('//') || /[\\\r\n]/.test(value)) return '/';
   const target = new URL(value, CANONICAL_ORIGIN);
@@ -58,6 +66,28 @@ export function createAuthGate({ getClient, proceed, env = process.env, now = Da
       return new Response(loginPage(env.CLERK_PUBLISHABLE_KEY, url.searchParams.get('return_to')), {
         status: 200, headers: { ...privateHeaders, 'Content-Type': 'text/html; charset=utf-8' },
       });
+    }
+    // Narrow local bridge daemon routes only. Dashboard HTML, media, JSON, /api/ai/*,
+    // /api/bridge/pair, and GET /api/bridge/devices remain strictly behind Clerk below.
+    if (request.method === 'GET' && url.pathname === '/api/bridge/script') {
+      return proceed({ headers: privateHeaders });
+    }
+    if (request.method === 'POST' && url.pathname === '/api/bridge/register') {
+      return proceed({ headers: privateHeaders });
+    }
+    if (request.method === 'POST' && (url.pathname === '/api/bridge/poll' || url.pathname === '/api/bridge/result')) {
+      if (!extractBridgeToken(request)) {
+        return new Response(JSON.stringify({ ok: false, message: 'Unauthorized bridge token.' }), {
+          status: 401,
+          headers: { ...privateHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      }
+      return proceed({ headers: privateHeaders });
+    }
+    if (request.method === 'DELETE' && /^\/api\/bridge\/devices\/[a-zA-Z0-9_-]+$/.test(url.pathname)) {
+      if (extractBridgeToken(request)) {
+        return proceed({ headers: privateHeaders });
+      }
     }
     try {
       const client = getClient();

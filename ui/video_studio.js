@@ -5695,7 +5695,13 @@
     analyzerState.loadedOnce = true;
     renderAnalyzer(container, true);
     try {
-      const res = await apiGet(`/api/analyzer/drafts?workspace=${encodeURIComponent(ws.id)}`);
+      const [res, storageRes] = await Promise.all([
+        apiGet(`/api/analyzer/drafts?workspace=${encodeURIComponent(ws.id)}`).catch(() => null),
+        apiGet("/api/storage/status").catch(() => null),
+      ]);
+      if (storageRes && typeof storageRes === "object") {
+        analyzerState.storageStatus = storageRes;
+      }
       const list = Array.isArray(res?.drafts) ? res.drafts : [];
       analyzerState.drafts = list;
       if (analyzerState.selectedDraftId && !list.some((d) => d.draftId === analyzerState.selectedDraftId)) {
@@ -6045,18 +6051,48 @@
         </div>`;
     };
 
-    const isStaticCloudHost = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "") && !(OL.aiStatus && OL.aiStatus.online);
+    const storageSt = analyzerState.storageStatus || (OL.aiStatus && OL.aiStatus.storage) || null;
+    const isR2Direct = Boolean(storageSt && storageSt.mode === "r2_presign" && storageSt.r2Configured);
+    const isLiveStudio = Boolean(OL.aiStatus && (OL.aiStatus.online || OL.aiStatus.live));
+    const isStaticCloudHost = !/^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname || "") && !isLiveStudio && !isR2Direct;
+    const fbState = window.OL_FIREBASE && typeof window.OL_FIREBASE.getState === "function" ? window.OL_FIREBASE.getState() : null;
+    const storagePillText = isR2Direct
+      ? `Cloudflare R2 Direct · up to 2 GB${storageSt.r2Bucket ? ` (${storageSt.r2Bucket})` : ""}`
+      : storageSt && storageSt.zerodriveConnected
+        ? "ZeroDrive R2 Vault + 2 MB Chunked · up to 2 GB"
+        : storageSt && storageSt.isServerless
+          ? "Serverless Host · Configure Cloudflare R2 for >4 MB videos"
+          : "Local 2 MB Chunked Streaming · up to 2 GB";
+    const storagePillCls = isR2Direct || (storageSt && storageSt.zerodriveConnected)
+      ? "vs-pill-green"
+      : storageSt && storageSt.isServerless
+        ? "vs-pill-amber"
+        : "vs-pill-blue";
+    const fbSyncText = fbState && fbState.user
+      ? `Firebase Sync: ${fbState.user.email || fbState.user.displayName}`
+      : (storageSt && storageSt.firestoreConfigured) || (fbState && fbState.configured)
+        ? "Firebase Sync Ready"
+        : "Local Metadata";
+    const fbSyncCls = fbState && fbState.user ? "vs-pill-green" : "vs-pill-neutral";
+
     const renderUploadCard = () => `
       <section class="vs-card-box vs-stack-md">
         ${isStaticCloudHost ? `
           <div class="vs-card-box vs-tint-butter vs-row-between vs-wrap">
             <div>
-              <strong>Local Studio required for draft video uploads</strong>
-              <div class="vs-muted-sm vs-mt-4">You're viewing the cloud snapshot. Open your local Studio server to upload videos up to 2 GB and run multimodal AI analysis.</div>
+              <strong>Local Studio or Cloudflare R2 required for large video uploads</strong>
+              <div class="vs-muted-sm vs-mt-4">You're viewing the cloud snapshot. Open your local Studio server or configure Cloudflare R2 direct uploads in Settings to analyze videos up to 2 GB.</div>
             </div>
             <a href="http://127.0.0.1:4747/#/analyzer" class="vs-btn vs-btn-primary vs-btn-sm">Open Local Studio (:4747) →</a>
           </div>
         ` : ""}
+        <div class="vs-subcard vs-row-between vs-wrap" id="vs-az-storage-bar" style="gap:8px;">
+          <div class="vs-row-gap-xs vs-wrap">
+            <span class="vs-pill ${storagePillCls}">${esc(storagePillText)}</span>
+            <span class="vs-pill ${fbSyncCls}">${esc(fbSyncText)}</span>
+          </div>
+          <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" id="vs-az-open-settings">AI Engine &amp; Storage Settings →</button>
+        </div>
         <div class="vs-row-between vs-wrap">
           <div>
             <div class="vs-eyebrow">${parentDraft ? `Compare New Version · ${esc(parentDraft.title || "Draft")}` : "Pre-Post Draft Audit"}</div>
@@ -6188,6 +6224,7 @@
     };
 
     container.querySelector("#vs-az-refresh")?.addEventListener("click", () => loadAnalyzerDrafts(container));
+    container.querySelector("#vs-az-open-settings")?.addEventListener("click", () => OL.navigate("settings"));
     container.querySelector("#vs-az-new-top")?.addEventListener("click", () => startNewUpload("", ""));
     container.querySelector("#vs-az-new-rail")?.addEventListener("click", () => startNewUpload("", ""));
     container.querySelector("#vs-az-cancel-v2")?.addEventListener("click", () => {
@@ -6339,39 +6376,101 @@
         let upRes;
         if (analyzerState.selectedFile) {
           const file = analyzerState.selectedFile;
-          const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_BYTES));
-          const uploadId = `up_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-          for (let idx = 0; idx < totalChunks; idx += 1) {
-            const start = idx * UPLOAD_CHUNK_BYTES;
-            const end = Math.min(file.size, start + UPLOAD_CHUNK_BYTES);
-            const pct = Math.min(99, Math.round((end / Math.max(1, file.size)) * 100));
-            const progMsg = totalChunks > 1
-              ? `Uploading draft cut… ${pct}% (${formatBytes(end)} / ${formatBytes(file.size)})`
-              : `Uploading draft cut (${formatBytes(file.size)})…`;
-            analyzerState.progressText = progMsg;
-            const progEl = container.querySelector("#vs-az-progress-msg");
-            if (progEl) progEl.textContent = `⏳ ${progMsg}`;
-            const qs = new URLSearchParams({
-              workspace: ws.id,
+          let usedR2Direct = false;
+          if (isR2Direct) {
+            const presignRes = await apiPost("/api/storage/presign", {
               filename: file.name || "draft.mp4",
-              uploadId,
-              chunkIndex: String(idx),
-              totalChunks: String(totalChunks),
+              contentType: file.type || "video/mp4",
+              fileSize: file.size,
+              workspaceId: ws.id,
               title,
-            });
-            if (analyzerState.parentDraftId) qs.set("parentDraftId", analyzerState.parentDraftId);
-            const resp = await fetch(`/api/analyzer/upload?${qs.toString()}`, {
-              method: "POST",
-              headers: { "Content-Type": "application/octet-stream", Accept: "application/json" },
-              body: file.slice(start, end),
-            });
-            const rawText = await resp.text().catch(() => "");
-            let parsed = {};
-            try { parsed = rawText ? JSON.parse(rawText) : {}; } catch (_) { parsed = { message: rawText.slice(0, 220) }; }
-            if (!resp.ok || parsed.ok === false) {
-              throw new Error(extractHttpErr(parsed, resp.status, "/api/analyzer/upload"));
+            }).catch(() => null);
+            if (presignRes && presignRes.ok && presignRes.uploadUrl) {
+              usedR2Direct = true;
+              await new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                xhr.open(presignRes.method || "PUT", presignRes.uploadUrl, true);
+                const hdrs = presignRes.headers && typeof presignRes.headers === "object" ? presignRes.headers : {};
+                Object.keys(hdrs).forEach((k) => {
+                  try { xhr.setRequestHeader(k, hdrs[k]); } catch (_) {}
+                });
+                if (!hdrs["Content-Type"] && !hdrs["content-type"]) {
+                  xhr.setRequestHeader("Content-Type", file.type || "video/mp4");
+                }
+                xhr.upload.onprogress = (ev) => {
+                  if (!ev.lengthComputable) return;
+                  const pct = Math.min(99, Math.round((ev.loaded / Math.max(1, ev.total)) * 100));
+                  const progMsg = `Uploading directly to Cloudflare R2… ${pct}% (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})`;
+                  analyzerState.progressText = progMsg;
+                  const progEl = container.querySelector("#vs-az-progress-msg");
+                  if (progEl) progEl.textContent = `⏳ ${progMsg}`;
+                };
+                xhr.onload = () => {
+                  if (xhr.status >= 200 && xhr.status < 300) resolve();
+                  else reject(new Error(`Cloudflare R2 upload failed (HTTP ${xhr.status})`));
+                };
+                xhr.onerror = () => reject(new Error("Network error during Cloudflare R2 upload"));
+                xhr.send(file);
+              });
+              upRes = await apiPost("/api/analyzer/upload", {
+                storageProvider: "cloudflare_r2",
+                objectKey: presignRes.objectKey,
+                remoteUrl: presignRes.publicUrl || "",
+                filename: file.name || "draft.mp4",
+                fileSize: file.size,
+                workspaceId: ws.id,
+                title,
+                parentDraftId: analyzerState.parentDraftId || undefined,
+              });
+              if (!upRes || (!upRes.ok && !upRes.draftId)) {
+                throw new Error(extractHttpErr(upRes || {}, 400, "/api/analyzer/upload"));
+              }
+              if (window.OL_FIREBASE && window.OL_FIREBASE.getState && window.OL_FIREBASE.getState().user) {
+                window.OL_FIREBASE.saveAssetToCloud(ws.id, {
+                  title,
+                  assetType: "upload_ref",
+                  storageProvider: "cloudflare_r2",
+                  externalUrl: presignRes.publicUrl || presignRes.objectKey || "",
+                  content: `Reel Analyzer draft (${formatBytes(file.size)})`,
+                }).catch(() => {});
+              }
             }
-            upRes = parsed;
+          }
+          if (!usedR2Direct) {
+            const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_BYTES));
+            const uploadId = `up_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+            for (let idx = 0; idx < totalChunks; idx += 1) {
+              const start = idx * UPLOAD_CHUNK_BYTES;
+              const end = Math.min(file.size, start + UPLOAD_CHUNK_BYTES);
+              const pct = Math.min(99, Math.round((end / Math.max(1, file.size)) * 100));
+              const progMsg = totalChunks > 1
+                ? `Uploading draft cut… ${pct}% (${formatBytes(end)} / ${formatBytes(file.size)})`
+                : `Uploading draft cut (${formatBytes(file.size)})…`;
+              analyzerState.progressText = progMsg;
+              const progEl = container.querySelector("#vs-az-progress-msg");
+              if (progEl) progEl.textContent = `⏳ ${progMsg}`;
+              const qs = new URLSearchParams({
+                workspace: ws.id,
+                filename: file.name || "draft.mp4",
+                uploadId,
+                chunkIndex: String(idx),
+                totalChunks: String(totalChunks),
+                title,
+              });
+              if (analyzerState.parentDraftId) qs.set("parentDraftId", analyzerState.parentDraftId);
+              const resp = await fetch(`/api/analyzer/upload?${qs.toString()}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/octet-stream", Accept: "application/json" },
+                body: file.slice(start, end),
+              });
+              const rawText = await resp.text().catch(() => "");
+              let parsed = {};
+              try { parsed = rawText ? JSON.parse(rawText) : {}; } catch (_) { parsed = { message: rawText.slice(0, 220) }; }
+              if (!resp.ok || parsed.ok === false) {
+                throw new Error(extractHttpErr(parsed, resp.status, "/api/analyzer/upload"));
+              }
+              upRes = parsed;
+            }
           }
           if (!upRes || !upRes.draftId) {
             throw new Error(extractHttpErr(upRes || {}, 500, "/api/analyzer/upload"));
