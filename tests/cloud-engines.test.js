@@ -830,4 +830,28 @@ test('A+ output quality: distinct archetypes, concrete fixes, noise dedup, rich 
   assert.ok(peer.matchReason.includes('Cadence:'));
   assert.ok(peer.matchReason.includes('breakout ceiling'));
   assert.ok(!leakRe.test(JSON.stringify(lk)));
+
+  // 6. Regression test (#155/#156): verb-clause titles ("Why AI Agents Matter") produce natural noun-phrase rewrites
+  const whyEval = await scoreVideoPackaging({
+    title: 'Why AI Agents Matter',
+    platform: 'youtube',
+  });
+  assert.ok(whyEval.fixes.some((f) => /weak opener/i.test(f)), 'should flag "Why ... Matter" weak opener');
+  assert.ok(whyEval.rewriteCandidates.length >= 3);
+  for (const r of whyEval.rewriteCandidates) {
+    assert.ok(!/stop doing .+ matter/i.test(r.title), `awkward verb-clause rewrite: ${r.title}`);
+    assert.ok(!/\bmatter\s+(?:wrong|systems|teardown|mistake)/i.test(r.title), `unclean predicate in rewrite: ${r.title}`);
+    assert.ok(r.title.includes('AI Agents'), `rewrite should keep clean subject "AI Agents": ${r.title}`);
+    assert.ok(r.score > whyEval.titleScore, `rewrite "${r.title}" should outscore weak title`);
+  }
+
+  // Also test general verb-clause fallback ("Clients Ghost After Sales Calls")
+  const clauseEval = await scoreVideoPackaging({
+    title: 'Clients Ghost After Sales Calls',
+    platform: 'youtube',
+  });
+  assert.ok(clauseEval.rewriteCandidates.length >= 3);
+  for (const r of clauseEval.rewriteCandidates) {
+    assert.ok(!/stop doing /i.test(r.title) && !/overcomplicating clients ghost/i.test(r.title), `clause should use clause-safe template: ${r.title}`);
+  }
 });

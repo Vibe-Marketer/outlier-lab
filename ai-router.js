@@ -2258,27 +2258,53 @@ export function extractJsonFromText(text) {
 // ───────────────────────── Global White-Label, Anti-Slop & Rich Brand Brain Context ─────────────────────────
 
 export const WHITE_LABEL_RULE =
-  'WHITE-LABEL RULE: Never mention external third-party SaaS tools, analytics platforms, courses, or marketing gurus by name anywhere in your output (strictly forbid: Klint, Creedom, Sandcastles, vidIQ, Dan Kennedy, Kallaway, Chase Dimond, Attractive Character). Always use Outlier Lab native terminology: "Video Breakdown Architecture", "Short-Form Mastery System", "Founder Persona", "Magnetic Story Audit", and "7 Magnetism Elements".';
+  'WHITE-LABEL RULE: Never mention external third-party SaaS tools, analytics platforms, courses, or marketing gurus by name anywhere in your output (strictly forbid: Klint, Creedom, Sandcastles, vidIQ, Dan Kennedy, Kallaway, Chase Dimond, Luke Iha, CopyCoders, Genesis, Russell Brunson, Vincent James, MarketingSecrets.ai, Attractive Character). Always use Outlier Lab native terminology: "Video Breakdown Architecture", "Short-Form Mastery System", "Founder Persona", "Magnetic Story Audit", and "7 Magnetism Elements".';
 
 export const ANTI_SLOP_CRAFT_STANDARD = [
   'CRAFT & ANTI-SLOP STANDARD (MANDATORY):',
   '- Write like a $10,000/month direct-response strategist and the active Founder Persona — NEVER generic AI prose.',
   '- STRICTLY BANNED CLICHÉS (never output any of these): "In today\'s fast-paced world", "game-changer", "unlock", "delve", "elevate", "revolutionize", "here\'s the thing", "let\'s dive in", "tapestry", "ever-evolving landscape", "synergy", "supercharge", "unleash", "take it to the next level".',
-  '- Ground every claim in concrete numbers, named mechanisms, specific timestamps, or verbatim phrases from the input/Brain. Zero throat-clearing, zero greetings ("Hey guys"), zero placeholders like "[insert story here]".',
+  '- NATURAL VOICE INTEGRATION: Weave Brand Brain strategy, stories, offers, and principles naturally into conversational prose — NEVER quote internal Brain section headers, memory titles, or framework labels verbatim in bold (e.g. never write "**Core Philosophy: Diagnose Before Prescribing**" or "**High-Converting Offer Close Sequence**" or "**Video Breakdown Architecture**").',
+  '- NOTHING INVENTED: Ground every claim in concrete numbers, named mechanisms, specific timestamps, or verbatim phrases actually present in the input/Brain. Never fabricate fake client metrics, case studies, or placeholders like "[insert story here]".',
   '- Keep spoken lines crisp, rhythmic, and film-ready (jagged right edge: mix short 5-8 word punches with medium 10-14 word lines; 3rd-6th grade spoken clarity).',
 ].join('\n');
 
 export const SHORT_FORM_MASTERY_DOCTRINE = [
   'SHORT-FORM MASTERY SYSTEM (CANONICAL CRAFT RULES):',
   '1. SIX-COMPONENT MATRIX (KEEP 4 / CHANGE 2 — NEVER CLONE 1:1): Every video separates into (1) Topic, (2) Angle, (3) Substance (facts/proof/examples), (4) Story Format, (5) Opening Hook, (6) Visual Layout. In remixes, Angle + Substance ALWAYS change to the founder\'s own voice & proof.',
-  '2. TRIPLE-HOOK ALIGNMENT & SILENT TEST (0-3s): Spoken Hook + On-Screen Title Text + Opening Visual MUST communicate the same subject & promise (same meaning, NOT identical words) so a muted viewer instantly grasps topic & stakes. Authority priority: Text -> Spoken -> Visual.',
+  '2. PAYOFF-FIRST BACKWARD CONSTRUCTION: Pick the single replayable/sendable payoff moment FIRST and construct backward. Every beat MUST shift the situation, raise stakes, or reverse expectation. NEVER spoil the reveal in the hook. Design for sound-off visual readability, and cut words before cutting pauses.',
+  '3. TRIPLE-HOOK ALIGNMENT & SILENT TEST (0-3s): Spoken Hook + On-Screen Title Text + Opening Visual MUST communicate the same subject & promise (same meaning, NOT identical words) so a muted viewer instantly grasps topic & stakes. Authority priority: Text -> Spoken -> Visual.',
   '   - Spoken Hook 4 Ss Gate: Subject in line 1, Stakes (why care now), Simple vocabulary (3rd-6th grade), Super-clear syntax (~8-12 words/beat).',
   '   - On-Screen Title Text: Max 2 lines, top-third (never covering eyes/mouth), keep semantic phrases intact, NO trailing punctuation, hold through sentence 1.',
-  '3. MODULAR SCRIPT ARCHITECTURE (45-90s SWEET SPOT):',
+  '4. MODULAR SCRIPT ARCHITECTURE (45-90s SWEET SPOT):',
   '   - Hook (1-2 lines, zero greeting) -> Lock-In Zone (2-4 lines; pick 1-2 of 6 moves: Tease Proof, Tease Transformation, Clarify Contrast, Magic Box named mechanism, Handle Predictable Objection, Double Down)',
   '   - Body Block(s) (3-5 sentences/block; 4-Phase Value Transfer: Tease ~5s -> Sample real insight early -> Drip -> Actionable Transfer; Top-Down Order: Context -> Stakes -> Strategy -> Tactics -> Worked Example -> Principle)',
   '   - Natural Rehook (~20-25s shot clock via genuine "this, but this" contrast — NEVER corny fake dependencies) -> Crisp Close -> Aligned CTA solving the exact acute problem made salient by the video ("Comment [KEYWORD] and I\'ll send you [specific asset]").',
-  '4. STORYTELLING & VOICE CRAFT: Audience of One (you/your), Casual Proof Drops (never fabricated stats), 3-5 sentence max credibility leash, 2x Repeater Rule (name concept -> immediately translate with plain metaphor/example), Jagged Right Edge cadence (mix short + medium lines).',
+  '5. STORYTELLING & VOICE CRAFT: Audience of One (you/your), Casual Proof Drops (never fabricated stats), 3-5 sentence max credibility leash, 2x Repeater Rule (name concept -> immediately translate with plain metaphor/example), Jagged Right Edge cadence (mix short + medium lines).',
+].join('\n');
+
+export const EMAIL_CRAFT_DOCTRINE = [
+  'EMAIL COPYWRITING CRAFT SYSTEM:',
+  '- 5 COPY BLOCKS & FORMULA: Pain, Promise, Curiosity (Solution Curiosity vs. Problem Curiosity), Proof, and Constraint (Belief / Resource / Identity / Value — explicitly removed). Every email follows: IDEA = (Pain OR Promise) + Curiosity + (Proof OR Constraint Removed).',
+  '- CORE PRINCIPLE: Sell the CLICK, not the product. The email earns attention, builds curiosity tension, and hands off cleanly to the landing page/offer — never dump the entire sales page into an email.',
+  '- NOTHING INVENTED: Never fabricate client revenue numbers, testimonials, or proof points not provided in the brief or Workspace Brain.',
+  '- 7 PROVEN EMAIL SHAPES: Case Study, Hack/Shortcut, Named System, Hidden Risk, Clear Explanation, Interactive Quiz/Diagnostic, Alternate Solution (plus Long Story with a mid-email curiosity check-in).',
+  '- HIGH-OPEN SUBJECT-LINE ARCHETYPES: Named Thing, Number + Result, Confession/Drama, Odd Visual Image, Direct Reader Callout, Contrarian Claim. Preview Text builds curiosity and NEVER repeats the subject line.',
+].join('\n');
+
+export const ADS_CRAFT_DOCTRINE = [
+  'PAID & MICRO-DRAMA AD CRAFT SYSTEM:',
+  '- AD GRAMMAR: MESSAGING [Segment x Angle x Mechanism x Copy Beats x Hook x Skeleton] x CREATIVE [Conceit x Style x Actor x Terrain x Setup].',
+  '- CORE WOUND TARGETING: Go beneath surface symptoms to the market\'s Core Wound (existential identity pain — invisibility, feeling behind/fraudulent, loss of freedom or control) so the crisis beat lands with real emotional stakes.',
+  '- CONTRAST & PROOF: Contrast the painful Old Way directly against the Named Mechanism, pair proof with ease/speed framing, and close with one single frictionless CTA.',
+  '- WINNING AD ITERATION MOVES: Scale winners via (1) New Creative on Winning Messaging OR (2) New Messaging on Winning Creative — never mutate every variable blindly.',
+].join('\n');
+
+export const HOOKS_CRAFT_DOCTRINE = [
+  'HIGH-RETENTION HOOK ARCHITECTURE:',
+  '- PROVOCATION, NOT DESCRIPTION: Apply the kill-test — "Could someone read this hook and feel done? Kill it." A hook must open a high-stakes tension loop, never summarize the answer.',
+  '- 4 PROMISE TYPES: (1) Curiosity (withhold the mechanism/reveal), (2) Problem (name an acute specific bleed), (3) Validation (say the unsayable truth they already suspect), (4) Perspective (attack a specific widely held belief).',
+  '- FIRST 4-5 WORDS CARRY THE HOOK: Put the subject, stakes, or disruption inside words 1-5. At least 40% of hooks MUST contain concrete anchors ($, exact numbers, dates, named tools, or vivid physical scenes).',
 ].join('\n');
 
 export const DIRECT_RESPONSE_DOCTRINE = [
@@ -2292,23 +2318,26 @@ export const DIRECT_RESPONSE_DOCTRINE = [
 
 export const EDITING_VISUAL_RUBRIC = [
   'VISUAL LAYOUT & EDITING RUBRIC (REEL ANALYZER / WATCH FRAMES):',
-  '- Frame 1 MUST start on the first meaningful syllable (cut dead air & greetings; cut "pebbles" sentence gaps before "sand" word gaps).',
+  '- Frame 1 MUST start on the first meaningful syllable (cut dead air & greetings; cut "pebbles" sentence gaps before "sand" word gaps; cut words before cutting deliberate pauses).',
   '- Nail Hook + Lock-In (first 4 sentences) and pass the Silent Test (0-3s on-screen title max 2 lines, top-third, no trailing punctuation, aligned with spoken hook & opening visual).',
-  '- Comprehension-first visual pacing: visual change every 3-5s or layout switch every 2-3 sentences ONLY when it boosts understanding (never frantic ADHD cuts that hurt clarity).',
+  '- Comprehension-first visual pacing: visual change every 3-5s or layout switch every 2-3 sentences ONLY when it boosts understanding (never frantic cuts that hurt clarity).',
   '- Captions: 1 line, 2-3 words (~18 chars), locked to one consistent plane below neckline (never hopping). Audio loudness standard: -14 LUFS, -1 dB true peak.',
 ].join('\n');
 
 export const ZERODRIVE_LIBRARY_PATHS = Object.freeze({
-  router: ['_LIBRARY/ROUTER.md', 'ROUTER.md'],
+  router: ['_LIBRARY/ROUTER.md', '_SKILLS/ROUTER.md', 'ROUTER.md'],
   shortForm: [
     'Course/Kallaway-Short-Form-Launch/B-Knowledge/hooks.md',
     'Course/Kallaway-Short-Form-Launch/B-Knowledge/storytelling.md',
     'Course/Kallaway-Short-Form-Launch/B-Knowledge/scriptwriting-and-ctas.md',
     'Course/Kallaway-Short-Form-Launch/B-Knowledge/editing.md',
+    '_SKILLS/write-short-form-comedy/SKILL.md',
   ],
   directResponse: [
+    '_SKILLS/ROUTER.md',
     '_SKILLS/write-marketing-emails/SKILL.md',
     '_SKILLS/write-micro-drama-ads/SKILL.md',
+    '_SKILLS/write-short-form-comedy/SKILL.md',
   ],
 });
 

@@ -863,6 +863,11 @@ const THIRD_PARTY_BRAND_PATTERNS = [
   [/\bcreedom\b/gi, 'Outlier Lab'],
   [/\bdan\s+kennedy\b/gi, 'Direct-Response'],
   [/\battractive\s+character\b/gi, 'Founder Brand Persona'],
+  [/\bcopycoders\b/gi, 'Copy Architecture'],
+  [/\brussell\s+brunson\b/gi, 'Story Selling'],
+  [/\bvincent\s+james\b/gi, 'Direct-Response Copy'],
+  [/\bmarketingsecrets(?:\.ai)?\b/gi, 'Marketing Playbook'],
+  [/\bchase\s+dimond\b/gi, 'Email Strategist'],
 ];
 
 function sanitizeWhiteLabelText(raw) {
@@ -883,13 +888,24 @@ function durationBandLabel(sec) {
   return `long_form (${(d / 60).toFixed(1)}m avg)`;
 }
 
+const CLAUSE_VERB_RE = /\b(?:is|are|was|were|am|be|being|been|have|has|had|do|does|did|don't|doesn't|didn't|can't|won't|matter|matters|fail|fails|work|works|stop|stops|need|needs|want|wants|hate|hates|quit|quits|waste|wastes|cost|costs|kill|kills|burn|burns|ghost|ghosts|struggle|struggles)\b/i;
+
+function looksLikeVerbClause(phrase) {
+  const s = String(phrase || '').trim();
+  if (!s) return false;
+  const words = s.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+  return CLAUSE_VERB_RE.test(s);
+}
+
 function cleanSubjectPhrase(raw, fallback = 'short-form growth') {
   let s = String(raw || '').trim();
   if (!s) return fallback;
-  // Strip weak/generic conversational lead-ins so rewrites stay crisp and specific
+  // Strip weak/generic conversational lead-ins and question starters
   s = s
-    .replace(/^(?:quick\s+update\s+(?:on|about)\s+|my\s+thoughts\s+(?:on|about)\s+|talking\s+about\s+|video\s+(?:on|about)\s+|everything\s+(?:you\s+need\s+to\s+know\s+)?about\s+|why\s+|how\s+to\s+(?:do\s+|make\s+)?|tips\s+(?:for|on)\s+)/i, '')
-    .replace(/\s+(?:matters|explained|101|for\s+everyone)$/i, '')
+    .replace(/^(?:quick\s+update\s+(?:on|about)\s+|my\s+thoughts\s+(?:on|about)\s+|talking\s+about\s+|video\s+(?:on|about)\s+|everything\s+(?:you\s+need\s+to\s+know\s+)?about\s+|the\s+truth\s+about\s+|why\s+(?:most\s+|your\s+|you\s+need\s+)?|how\s+to\s+(?:do\s+|make\s+|use\s+|build\s+|start\s+|master\s+|learn\s+|understand\s+|get\s+)?|what\s+(?:is|are|makes)\s+|tips\s+(?:for|on)\s+)/i, '')
+    // Strip trailing predicate/verb-clause endings ("Why AI Agents Matter" -> "AI Agents")
+    .replace(/\s+(?:actually\s+)?(?:matters?|work(?:s|ing)?|fail(?:s|ing)?|win(?:s|ning)?|sucks?|breaks?|scales?|converts?|sells?|burn(?:s|ing)?\s+out|is\s+(?:dead|broken|over|changing|winning|worth\s+it)|are\s+(?:dead|broken|over|changing|winning|worth\s+it|failing|working)|explained|101|for\s+everyone|right\s+now|anymore|in\s+20\d{2})$/i, '')
     .replace(/[?!.]+$/g, '')
     .trim();
   if (!s) s = String(raw || '').trim();
@@ -1076,17 +1092,26 @@ export async function analyzeKeyword(query, { aiComplete = null, fetchImpl = fet
   };
 }
 
-const WEAK_OPENER_RE = /^(?:quick\s+update|my\s+thoughts\s+on|talking\s+about|video\s+about|check\s+out|here\s+is|everything\s+about|why\s+.+\s+matters|tips\s+for|a\s+look\s+at|welcome\s+to|today\s+i(?:'m|\s+am))\b/i;
+const WEAK_OPENER_RE = /^(?:quick\s+update|my\s+thoughts\s+on|talking\s+about|video\s+about|check\s+out|here\s+is|everything\s+about|why\s+.+\s+matters?|tips\s+for|a\s+look\s+at|welcome\s+to|today\s+i(?:'m|\s+am))\b/i;
 
 function buildDeterministicRewrites(title, keyword) {
   const subject = cleanSubjectPhrase(keyword || title, cleanSubjectPhrase(title, 'your workflow'));
-  const candidates = [
-    { title: `Stop Doing ${subject} Wrong (3-Step Fix)`, angle: 'Contrarian' },
-    { title: `I Tested 5 ${subject} Systems — Only 1 Scaled`, angle: 'Proof / Case Study' },
-    { title: `The 3-Part ${subject} Teardown (Zero Fluff)`, angle: 'System / Teardown' },
-    { title: `The Hidden ${subject} Mistake Costing You Views`, angle: 'Mistake / Warning' },
-    { title: `What Actually Works for ${subject} Without Burnout`, angle: 'Curiosity Gap' },
-  ];
+  const isClause = looksLikeVerbClause(subject);
+  const candidates = isClause
+    ? [
+        { title: `The Real Reason ${subject} (3-Step Fix)`, angle: 'Contrarian' },
+        { title: `30 Days Fixing Why ${subject} — Real Data`, angle: 'Proof / Case Study' },
+        { title: `3-Step System When ${subject} (Zero Fluff)`, angle: 'System / Teardown' },
+        { title: `Stop Ignoring Why ${subject} (Costly Trap)`, angle: 'Mistake / Warning' },
+        { title: `What Nobody Tells You When ${subject}`, angle: 'Curiosity Gap' },
+      ]
+    : [
+        { title: `Stop Overcomplicating ${subject} (3-Step Fix)`, angle: 'Contrarian' },
+        { title: `30 Days Testing ${subject} — Only 1 System Scaled`, angle: 'Proof / Case Study' },
+        { title: `The 3-Part ${subject} Teardown (Zero Fluff)`, angle: 'System / Teardown' },
+        { title: `The Hidden ${subject} Mistake Costing You Views`, angle: 'Mistake / Warning' },
+        { title: `What Actually Works With ${subject} (No Burnout)`, angle: 'Curiosity Gap' },
+      ];
   return candidates
     .map((c) => {
       const cleanT = sanitizeWhiteLabelText(c.title).trim();
@@ -1408,13 +1433,22 @@ Return ONLY valid JSON:
 
   if (!titles.length) {
     const shortTopic = cleanSubjectPhrase(cleanTopic, cleanTopic.slice(0, 32));
-    const templates = [
-      { title: `Stop Doing ${shortTopic} Wrong (3-Step Fix)`, angle: 'Contrarian', whyItClicks: 'Breaks the status-quo habit immediately and promises a fast 3-step correction.' },
-      { title: `I Tested ${shortTopic} for 30 Days — Real Numbers`, angle: 'Proof / Case Study', whyItClicks: 'Signals first-hand data and measurable stakes instead of recycled theory.' },
-      { title: `The 3-Part ${shortTopic} System (Full Teardown)`, angle: 'System / Teardown', whyItClicks: 'Attracts high-intent viewers looking for a concrete, repeatable operating blueprint.' },
-      { title: `The Silent ${shortTopic} Mistake Killing Results`, angle: 'Mistake / Warning', whyItClicks: 'Triggers loss aversion by naming a hidden bottleneck viewers suspect they have.' },
-      { title: `The ${shortTopic} Switch Nobody Talks About`, angle: 'Curiosity Gap', whyItClicks: 'Pairs a clear topic anchor with a sharp open loop that earns the click.' },
-    ];
+    const isClause = looksLikeVerbClause(shortTopic);
+    const templates = isClause
+      ? [
+          { title: `The Real Reason ${shortTopic} (3-Step Fix)`, angle: 'Contrarian', whyItClicks: 'Reframes the obvious symptom into a concrete root cause with a 3-step fix.' },
+          { title: `30 Days Fixing Why ${shortTopic} — Real Data`, angle: 'Proof / Case Study', whyItClicks: 'Signals first-hand data and measurable stakes instead of recycled theory.' },
+          { title: `3-Step System When ${shortTopic} (Full Teardown)`, angle: 'System / Teardown', whyItClicks: 'Attracts high-intent viewers looking for a concrete, repeatable operating blueprint.' },
+          { title: `Stop Ignoring Why ${shortTopic} (Costly Trap)`, angle: 'Mistake / Warning', whyItClicks: 'Triggers loss aversion by naming a hidden bottleneck viewers suspect they have.' },
+          { title: `What Nobody Tells You When ${shortTopic}`, angle: 'Curiosity Gap', whyItClicks: 'Pairs a clear tension point with a sharp open loop that earns the click.' },
+        ]
+      : [
+          { title: `Stop Overcomplicating ${shortTopic} (3-Step Fix)`, angle: 'Contrarian', whyItClicks: 'Breaks the status-quo habit immediately and promises a fast 3-step correction.' },
+          { title: `30 Days Testing ${shortTopic} — Real Numbers`, angle: 'Proof / Case Study', whyItClicks: 'Signals first-hand data and measurable stakes instead of recycled theory.' },
+          { title: `The 3-Part ${shortTopic} System (Full Teardown)`, angle: 'System / Teardown', whyItClicks: 'Attracts high-intent viewers looking for a concrete, repeatable operating blueprint.' },
+          { title: `The Silent ${shortTopic} Mistake Killing Results`, angle: 'Mistake / Warning', whyItClicks: 'Triggers loss aversion by naming a hidden bottleneck viewers suspect they have.' },
+          { title: `The ${shortTopic} Switch Nobody Talks About`, angle: 'Curiosity Gap', whyItClicks: 'Pairs a clear topic anchor with a sharp open loop that earns the click.' },
+        ];
     titles = templates.map((item) => {
       const sc = scoreTitleDeterministic({ title: item.title, keyword: kw, platform: plat });
       return { ...item, score: sc.titleScore };

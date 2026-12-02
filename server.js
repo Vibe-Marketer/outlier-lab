@@ -7,11 +7,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ALLOWED_EMAILS, CANONICAL_ORIGIN, CLERK_FRONTEND, isApprovedVideoTeamRequest } from './auth.js';
 import {
+  ADS_CRAFT_DOCTRINE,
   ANTI_SLOP_CRAFT_STANDARD,
   AiConfigError,
   BridgeJobPendingError,
   DIRECT_RESPONSE_DOCTRINE,
   EDITING_VISUAL_RUBRIC,
+  EMAIL_CRAFT_DOCTRINE,
+  HOOKS_CRAFT_DOCTRINE,
   SHORT_FORM_MASTERY_DOCTRINE,
   WHITE_LABEL_RULE,
   ZERODRIVE_LIBRARY_PATHS,
@@ -1785,6 +1788,7 @@ export function buildChiefOfStaffChatPrompt({ messages = [], brain = {}, mode = 
         : `${SHORT_FORM_MASTERY_DOCTRINE}\n\n${DIRECT_RESPONSE_DOCTRINE}`;
   const system = [
     CHAT_MODE_DIRECTIVES[activeMode],
+    'NATURAL CONVERSATIONAL PROSE RULE: Weave Brand Brain insights, stories, offers, and strategy naturally into direct executive prose — NEVER quote internal Brain section headers, memory titles, or framework names verbatim in bold (e.g. never write "**Video Breakdown Architecture**", "**Core Philosophy: Diagnose Before Prescribing**", or "**High-Converting Offer Close Sequence**").',
     WHITE_LABEL_RULE,
     ANTI_SLOP_CRAFT_STANDARD,
     doctrineBlock,
@@ -1886,6 +1890,7 @@ export function buildScriptStepPrompt(step, data = {}, brain = {}) {
     WHITE_LABEL_RULE,
     ANTI_SLOP_CRAFT_STANDARD,
     SHORT_FORM_MASTERY_DOCTRINE,
+    HOOKS_CRAFT_DOCTRINE,
     brainBlock ? `\nACTIVE WORKSPACE BRAND BRAIN (write strictly in this Founder Persona's voice & offer):\n${brainBlock}` : '',
   ]
     .filter(Boolean)
@@ -2633,11 +2638,17 @@ export function buildArsenalPrompt(toolType, params = {}, brain = {}) {
   }
 
   const isShortFormTool = ['social', 'generate_hooks', 'script_remix', 'content_calendar'].includes(tt);
-  const baseHeader = [
-    WHITE_LABEL_RULE,
-    ANTI_SLOP_CRAFT_STANDARD,
-    isShortFormTool ? SHORT_FORM_MASTERY_DOCTRINE : DIRECT_RESPONSE_DOCTRINE,
-  ].join('\n\n');
+  const specialistDoctrine =
+    tt === 'email'
+      ? `${DIRECT_RESPONSE_DOCTRINE}\n\n${EMAIL_CRAFT_DOCTRINE}`
+      : tt === 'ads'
+        ? `${DIRECT_RESPONSE_DOCTRINE}\n\n${ADS_CRAFT_DOCTRINE}`
+        : tt === 'generate_hooks' || tt === 'social'
+          ? `${SHORT_FORM_MASTERY_DOCTRINE}\n\n${HOOKS_CRAFT_DOCTRINE}`
+          : isShortFormTool
+            ? SHORT_FORM_MASTERY_DOCTRINE
+            : DIRECT_RESPONSE_DOCTRINE;
+  const baseHeader = [WHITE_LABEL_RULE, ANTI_SLOP_CRAFT_STANDARD, specialistDoctrine].join('\n\n');
 
   if (tt === 'presentation') {
     const fmt = String(p.format || p.vslStyle || (String(toolType).toLowerCase() === 'vsl' ? 'AGORA Style VSL' : 'Signature Webinar')).trim();
@@ -4234,7 +4245,7 @@ app.post('/api/analyzer/run', async (req, res) => {
     WHITE_LABEL_RULE,
     ANTI_SLOP_CRAFT_STANDARD,
     EDITING_VISUAL_RUBRIC,
-    analysisMode === 'ad' ? DIRECT_RESPONSE_DOCTRINE : SHORT_FORM_MASTERY_DOCTRINE,
+    analysisMode === 'ad' ? `${DIRECT_RESPONSE_DOCTRINE}\n\n${ADS_CRAFT_DOCTRINE}` : SHORT_FORM_MASTERY_DOCTRINE,
     [
       'SURGICAL AUDIT REQUIREMENTS:',
       '- Every item in `fixesBeforePosting` MUST name an exact timestamp (e.g. "0:00–0:03", "0:14"), quote or cite the specific spoken line or visual beat causing drop-off in `issue`, and give a word-for-word cut/rewrite/visual swap in `fix` (ZERO generic advice like "improve energy" or "tighten pacing").',

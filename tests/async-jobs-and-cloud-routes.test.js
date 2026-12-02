@@ -792,6 +792,9 @@ test('7. A+ Output Quality Overhaul: rich Brand Brain injection, anti-slop/white
     SHORT_FORM_MASTERY_DOCTRINE,
     DIRECT_RESPONSE_DOCTRINE,
     EDITING_VISUAL_RUBRIC,
+    EMAIL_CRAFT_DOCTRINE,
+    ADS_CRAFT_DOCTRINE,
+    HOOKS_CRAFT_DOCTRINE,
     ZERODRIVE_LIBRARY_PATHS,
   } = await import('../ai-router.js');
   const bdBuilt = buildDeepBreakdownPrompt(
@@ -801,16 +804,49 @@ test('7. A+ Output Quality Overhaul: rich Brand Brain injection, anti-slop/white
   assert.ok(bdBuilt.system.includes('FORENSIC RIGOR RULES'));
   assert.ok(bdBuilt.system.includes(ANTI_SLOP_CRAFT_STANDARD.slice(0, 40)));
   assert.ok(bdBuilt.system.includes('TRIPLE-HOOK ALIGNMENT & SILENT TEST'));
+  assert.ok(bdBuilt.system.includes('PAYOFF-FIRST BACKWARD CONSTRUCTION'));
   assert.ok(bdBuilt.prompt.includes('AI Simple Accelerator'));
 
-  // 6. Verify 100% white-labeling on distilled _LIBRARY doctrines & canonical vault paths
-  for (const doc of [SHORT_FORM_MASTERY_DOCTRINE, DIRECT_RESPONSE_DOCTRINE, EDITING_VISUAL_RUBRIC]) {
-    assert.ok(!/\b(kallaway|klint|creedom|sandcastles|vidiq|dan kennedy|chase dimond)\b/i.test(doc), 'Distilled doctrine must be 100% white-labeled');
+  // 6. Verify 100% white-labeling on ALL distilled _LIBRARY & _SKILLS doctrines + canonical vault paths
+  const bannedNamesRe = /\b(kallaway|klint|creedom|sandcastles|vidiq|dan kennedy|chase dimond|luke iha|copycoders|genesis|russell brunson|vincent james|marketingsecrets)\b/i;
+  for (const doc of [
+    SHORT_FORM_MASTERY_DOCTRINE,
+    DIRECT_RESPONSE_DOCTRINE,
+    EDITING_VISUAL_RUBRIC,
+    EMAIL_CRAFT_DOCTRINE,
+    ADS_CRAFT_DOCTRINE,
+    HOOKS_CRAFT_DOCTRINE,
+  ]) {
+    assert.ok(!bannedNamesRe.test(doc), 'Distilled doctrine must be 100% white-labeled');
   }
   assert.ok(Array.isArray(ZERODRIVE_LIBRARY_PATHS.router) && ZERODRIVE_LIBRARY_PATHS.router.includes('_LIBRARY/ROUTER.md'));
-  assert.ok(Array.isArray(ZERODRIVE_LIBRARY_PATHS.shortForm) && ZERODRIVE_LIBRARY_PATHS.shortForm.length >= 4);
+  assert.ok(ZERODRIVE_LIBRARY_PATHS.router.includes('_SKILLS/ROUTER.md'));
+  assert.ok(ZERODRIVE_LIBRARY_PATHS.directResponse.includes('_SKILLS/write-marketing-emails/SKILL.md'));
+  assert.ok(ZERODRIVE_LIBRARY_PATHS.directResponse.includes('_SKILLS/write-micro-drama-ads/SKILL.md'));
+  assert.ok(ZERODRIVE_LIBRARY_PATHS.directResponse.includes('_SKILLS/write-short-form-comedy/SKILL.md'));
+
+  // 7. Verify all 4 newly baked ZeroDrive MCP craft modules + Chat natural-prose Brain weaving rule
+  const chatBuilt = buildChiefOfStaffChatPrompt({
+    messages: [{ role: 'user', content: 'Review my offer.' }],
+    brain: richBrain,
+    mode: 'chief_of_staff',
+  });
+  assert.ok(chatBuilt.system.includes('NEVER quote internal Brain section headers'));
+
   const emailBuilt = buildArsenalPrompt('email', { topic: 'AI Simple Stack' }, richBrain);
   assert.ok(emailBuilt.system.includes('6-STEP STORY-TO-OFFER ARC'));
+  assert.ok(emailBuilt.system.includes('Sell the CLICK, not the product'));
+  assert.ok(emailBuilt.system.includes('NOTHING INVENTED'));
+
+  const adsBuilt = buildArsenalPrompt('ads', { topic: 'AI Simple Stack', subType: 'Video Ad Scripts' }, richBrain);
+  assert.ok(adsBuilt.system.includes('AD GRAMMAR'));
+  assert.ok(adsBuilt.system.includes('CORE WOUND TARGETING'));
+
+  const hooksBuilt = buildArsenalPrompt('generate_hooks', { topic: 'AI Simple Stack' }, richBrain);
+  assert.ok(hooksBuilt.system.includes('PROVOCATION, NOT DESCRIPTION'));
+  assert.ok(hooksBuilt.system.includes('FIRST 4-5 WORDS CARRY THE HOOK'));
+
   const socialBuilt = buildArsenalPrompt('social', { topic: 'AI Simple Stack' }, richBrain);
   assert.ok(socialBuilt.system.includes('TRIPLE-HOOK ALIGNMENT & SILENT TEST'));
+  assert.ok(socialBuilt.system.includes('PROVOCATION, NOT DESCRIPTION'));
 });
