@@ -1,0 +1,258 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ───────────────────────── Hardened Primitives ─────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'naegele412@gmail.com'
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidShortId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 80 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidRoutingMode(mode) {
+      return mode is string && mode in ['bridge_first', 'bridge_only', 'cloud_first'];
+    }
+
+    function isValidAssetType(t) {
+      return t is string && t in ['script', 'breakdown', 'framework', 'memory', 'upload_ref', 'hook'];
+    }
+
+    function isValidStorageProvider(p) {
+      return p is string && p in ['firestore', 'cloudflare_r2', 'zerodrive', 'external_url'];
+    }
+
+    function isValidAssetStatus(s) {
+      return s is string && s in ['draft', 'published', 'archived'];
+    }
+
+    // ───────────────────────── Entity Validation Blueprints ─────────────────────────
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'routingMode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoUrl', 'routingMode', 'preferredEngine', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && isValidRoutingMode(data.routingMode)
+        && (!('preferredEngine' in data) || (data.preferredEngine is string && data.preferredEngine.size() <= 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data, workspaceId) {
+      return data.keys().hasAll(['workspaceId', 'ownerId', 'name', 'routingMode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceId', 'ownerId', 'name', 'tagline', 'niche', 'voiceSummary', 'routingMode', 'fallbackOrder', 'createdAt', 'updatedAt'])
+        && isValidShortId(data.workspaceId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 300))
+        && (!('niche' in data) || (data.niche is string && data.niche.size() <= 200))
+        && (!('voiceSummary' in data) || (data.voiceSummary is string && data.voiceSummary.size() <= 4000))
+        && isValidRoutingMode(data.routingMode)
+        && (!('fallbackOrder' in data) || (
+          data.fallbackOrder is list
+          && data.fallbackOrder.size() <= 12
+          && (data.fallbackOrder.size() == 0 || (data.fallbackOrder[0] is string && data.fallbackOrder[0].size() <= 60))
+        ))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceAsset(data, workspaceId, assetId) {
+      return data.keys().hasAll(['assetId', 'workspaceId', 'ownerId', 'title', 'assetType', 'storageProvider', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['assetId', 'workspaceId', 'ownerId', 'title', 'assetType', 'storageProvider', 'content', 'externalUrl', 'tags', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.assetId)
+        && data.assetId == assetId
+        && isValidShortId(data.workspaceId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && isValidAssetType(data.assetType)
+        && isValidStorageProvider(data.storageProvider)
+        && (!('content' in data) || (data.content is string && data.content.size() <= 20000))
+        && (!('externalUrl' in data) || (data.externalUrl is string && data.externalUrl.size() <= 1000))
+        && (!('tags' in data) || (
+          data.tags is list
+          && data.tags.size() <= 10
+          && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 50))
+        ))
+        && isValidAssetStatus(data.status)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ───────────────────────── Admin Registry ─────────────────────────
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow write: if false;
+    }
+
+    // ───────────────────────── User Profiles (PII Isolated) ─────────────────────────
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'routingMode', 'preferredEngine', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // ───────────────────────── Workspaces ─────────────────────────
+
+    match /workspaces/{workspaceId} {
+      allow get: if isValidShortId(workspaceId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isValidShortId(workspaceId)
+        && isValidWorkspace(incoming(), workspaceId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidShortId(workspaceId)
+        && isValidWorkspace(incoming(), workspaceId)
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'tagline', 'niche', 'voiceSummary', 'routingMode', 'fallbackOrder', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified() && isValidShortId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // ───────── Workspace Assets Subcollection (Master Gate Enforced) ─────────
+      match /assets/{assetId} {
+        allow get: if isValidShortId(workspaceId)
+          && isValidId(assetId)
+          && isSignedIn()
+          && (
+            isAdmin() ||
+            (
+              exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+              && existing().ownerId == request.auth.uid
+            )
+          );
+
+        allow list: if isSignedIn()
+          && resource.data.ownerId == request.auth.uid
+          && resource.data.workspaceId == workspaceId;
+
+        allow create: if isVerified()
+          && isValidShortId(workspaceId)
+          && isValidId(assetId)
+          && isValidWorkspaceAsset(incoming(), workspaceId, assetId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+          && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid;
+
+        allow update: if isVerified()
+          && isValidShortId(workspaceId)
+          && isValidId(assetId)
+          && isValidWorkspaceAsset(incoming(), workspaceId, assetId)
+          && incoming().assetId == existing().assetId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (
+              existing().status != 'archived'
+              && existing().ownerId == request.auth.uid
+              && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+              && (
+                // Action 1: Edit content & metadata
+                incoming().diff(existing()).affectedKeys().hasOnly(['title', 'assetType', 'storageProvider', 'content', 'externalUrl', 'tags', 'updatedAt']) ||
+                // Action 2: Transition lifecycle status
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              )
+            )
+          );
+
+        allow delete: if isVerified()
+          && isValidShortId(workspaceId)
+          && isValidId(assetId)
+          && (
+            isAdmin() ||
+            (
+              existing().ownerId == request.auth.uid
+              && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+            )
+          );
+      }
+    }
+  }
+}

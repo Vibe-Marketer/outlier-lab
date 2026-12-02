@@ -1,0 +1,8 @@
+{
+  "name": "AI Simple — Outlier Lab",
+  "description": "Short-form outlier research, video breakdown studio, script builder, and multi-provider AI engine with Local CLI Subscription Bridge.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

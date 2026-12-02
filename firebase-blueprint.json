@@ -1,0 +1,226 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile and personal AI routing preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "User display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200,
+          "description": "Verified primary email address (PII, owner-only)."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional avatar URL."
+        },
+        "routingMode": {
+          "type": "string",
+          "enum": ["bridge_first", "bridge_only", "cloud_first"],
+          "description": "Preferred AI routing policy."
+        },
+        "preferredEngine": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Preferred engine ID or auto."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "email", "routingMode", "createdAt", "updatedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Owner-scoped Outlier Lab workspace metadata, voice summary, and synced AI routing configuration.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique workspace slug."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Workspace display title."
+        },
+        "tagline": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Short brand positioning tagline."
+        },
+        "niche": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Target content niche."
+        },
+        "voiceSummary": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Condensed brand voice guidelines."
+        },
+        "routingMode": {
+          "type": "string",
+          "enum": ["bridge_first", "bridge_only", "cloud_first"],
+          "description": "AI routing mode synced for this workspace."
+        },
+        "fallbackOrder": {
+          "type": "array",
+          "description": "Bounded ordered list (max 12) of AI provider IDs."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["workspaceId", "ownerId", "name", "routingMode", "createdAt", "updatedAt"]
+    },
+    "WorkspaceAsset": {
+      "title": "WorkspaceAsset",
+      "description": "Saved script, video breakdown, framework, memory, or Cloudflare/ZeroDrive upload pointer belonging to a workspace.",
+      "type": "object",
+      "properties": {
+        "assetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Asset document ID."
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent workspace ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Human-readable title."
+        },
+        "assetType": {
+          "type": "string",
+          "enum": ["script", "breakdown", "framework", "memory", "upload_ref", "hook"],
+          "description": "Category of workspace asset."
+        },
+        "storageProvider": {
+          "type": "string",
+          "enum": ["firestore", "cloudflare_r2", "zerodrive", "external_url"],
+          "description": "Where the underlying file or text lives."
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "Markdown text, notes, or breakdown summary (max 20KB)."
+        },
+        "externalUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional Cloudflare R2 / ZeroDrive / video URL pointer."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 10 short string tags."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "published", "archived"],
+          "description": "Asset lifecycle state (archived is terminal for non-admins)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["assetId", "workspaceId", "ownerId", "title", "assetType", "storageProvider", "status", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server-managed admin registry document (read-only from clients).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only private user profile and routing settings."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "User-owned Outlier Lab workspaces synced to Firestore."
+    },
+    "/workspaces/{workspaceId}/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/WorkspaceAsset" },
+      "description": "Saved scripts, breakdowns, frameworks, memories, and Cloudflare/ZeroDrive upload metadata pointers."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin role lookup collection (client writes strictly denied)."
+    }
+  }
+}

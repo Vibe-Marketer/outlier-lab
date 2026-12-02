@@ -450,15 +450,15 @@ class AdminHandler(BaseHTTPRequestHandler):
                     return
                 except Exception:
                     pass
+            data = safe_path.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", ct)
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(file_size))
+            self.send_header("Content-Length", str(len(data)))
             if ct.startswith("text/html"):
                 self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            with open(safe_path, "rb") as fh:
-                shutil.copyfileobj(fh, self.wfile, length=262144)
+            self.wfile.write(data)
             return
 
         self._json(404, {"error": "not_found"})
@@ -1267,64 +1267,26 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "message": "Empty upload body."})
                 return
             if length > reel_analyzer.MAX_UPLOAD_BYTES:
-                self._json(413, {"ok": False, "message": f"Video exceeds {reel_analyzer.MAX_UPLOAD_BYTES // (1024 * 1024)} MB (2 GB) limit."})
+                self._json(413, {"ok": False, "message": "Video exceeds 2 GB limit."})
                 return
+            raw_bytes = self.rfile.read(length)
             ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
             filename = (query.get("filename") or ["draft.mp4"])[0]
             parent_id = (query.get("parentDraftId") or [""])[0]
             title = (query.get("title") or [""])[0]
-            if "chunkIndex" in query and "totalChunks" in query:
-                try:
-                    upload_id = (query.get("uploadId") or [""])[0]
-                    chunk_index = int((query.get("chunkIndex") or ["0"])[0])
-                    total_chunks = int((query.get("totalChunks") or ["1"])[0])
-                    res = reel_analyzer.append_upload_chunk(
-                        upload_id=upload_id,
-                        chunk_index=chunk_index,
-                        total_chunks=total_chunks,
-                        stream_reader=self.rfile,
-                        content_length=length,
-                        filename=filename,
-                        workspace_id=ws_id,
-                        parent_draft_id=parent_id,
-                        title=title,
-                    )
-                    self._json(200, res)
-                except OverflowError as exc:
-                    self._json(413, {"ok": False, "message": str(exc)[:260]})
-                except ValueError as exc:
-                    self._json(400, {"ok": False, "message": str(exc)[:260]})
-                except Exception as exc:
-                    self._json(500, {"ok": False, "message": str(exc)[:260]})
-                return
-
-            # Stream single-shot upload directly to disk in 256 KB blocks (no RAM spike)
-            reel_analyzer.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_path = reel_analyzer.UPLOADS_DIR / f"stream_{int(time.time()*1000)}_{os.getpid()}.part"
             try:
-                remaining = length
-                with open(tmp_path, "wb") as fh:
-                    while remaining > 0:
-                        block = self.rfile.read(min(262144, remaining))
-                        if not block:
-                            break
-                        fh.write(block)
-                        remaining -= len(block)
-                res = reel_analyzer.save_uploaded_draft_from_file(
-                    src_path=tmp_path,
+                res = reel_analyzer.save_uploaded_draft(
                     filename=filename,
+                    raw_bytes=raw_bytes,
                     workspace_id=ws_id,
                     parent_draft_id=parent_id,
                     title=title,
-                    move_source=True,
                 )
                 self._json(200, res)
             except ValueError as exc:
                 self._json(400, {"ok": False, "message": str(exc)[:260]})
             except Exception as exc:
                 self._json(500, {"ok": False, "message": str(exc)[:260]})
-            finally:
-                tmp_path.unlink(missing_ok=True)
             return
 
         if path == "/api/analyzer/run":

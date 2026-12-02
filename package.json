@@ -3,10 +3,21 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build:firebase": "esbuild src/firebase-client.js --bundle --format=iife --outfile=dist/firebase-client.bundle.js",
+    "dev": "npm run build:firebase && node server.js",
+    "start": "node server.js",
+    "build": "npm run build:firebase && node --check server.js && node --check ai-router.js && node --check bridge-script.js && node --check ai-bridge-ui.js",
+    "lint": "eslint firestore.rules && node --check server.js && node --check ai-router.js && node --check bridge-script.js && node --check ai-bridge-ui.js",
     "test:auth": "node --test tests/auth.test.js"
   },
   "dependencies": {
     "@clerk/backend": "3.26.3",
-    "@vercel/functions": "3.10.3"
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@google/genai": "^3.6.1",
+    "@vercel/functions": "3.10.3",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.16.0",
+    "express": "^5.3.0",
+    "firebase": "^13.4.0"
   }
 }
