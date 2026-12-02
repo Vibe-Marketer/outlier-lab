@@ -1063,7 +1063,7 @@ export async function dispatchToBridge(
     throw new Error(`No connected Local Bridge reporting "${canon || providerId}" online.`);
   }
 
-  const effectiveTimeout = Math.max(15_000, Number(timeoutMs || JOB_TIMEOUT_MS));
+  const effectiveTimeout = Number(timeoutMs) > 0 ? Math.max(1_000, Number(timeoutMs)) : JOB_TIMEOUT_MS;
   const waitBudgetMs = asyncCapable
     ? Math.max(50, Number(inlineWaitMs || BRIDGE_INLINE_WAIT_MS))
     : effectiveTimeout;
@@ -2016,6 +2016,7 @@ export async function runTextCompletion({
   asyncCapable = false,
   inlineWaitMs = 0,
   deadlineMs = 0,
+  skipBridge = false,
 }) {
   const safeModality = modality === 'vision' ? 'vision' : 'text';
   const wsId = safeScopeId(workspaceId || 'aisimple', 'aisimple');
@@ -2062,6 +2063,10 @@ export async function runTextCompletion({
     const chosenModel = resolveModelForRun(routing, id, safeModality);
 
     if (isBridge) {
+      if (skipBridge) {
+        attempts.push({ provider: id, status: 'skipped', reason: 'Skipped local bridge for fast synchronous enrichment' });
+        continue;
+      }
       // Instant 0ms skip for offline / stale (>65s lastSeenAt) bridges
       const bridge = await findBridgeForProvider(id, devices, accessCtx);
       if (!bridge) {
@@ -2093,6 +2098,7 @@ export async function runTextCompletion({
     try {
       let result;
       if (isBridge) {
+        const bridgeTimeoutMs = Number(deadlineMs) > 0 ? Math.max(1_000, totalDeadline - Date.now()) : 0;
         result = await dispatchToBridge(id, {
           prompt,
           system,
@@ -2100,6 +2106,7 @@ export async function runTextCompletion({
           accessCtx,
           asyncCapable,
           inlineWaitMs,
+          timeoutMs: bridgeTimeoutMs,
         });
       } else {
         const remainingMs = Math.max(500, totalDeadline - Date.now());

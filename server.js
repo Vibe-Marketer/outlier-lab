@@ -4411,16 +4411,23 @@ app.post('/api/composio/execute', async (req, res) => {
 
 // ───────────────────────── Cloud SEO, Research, Discovery, Socials, Media & Brain Extract Routes ─────────────────────────
 
-function buildStudioAiComplete(routingConfig, ctx, { provider = 'auto', deadlineMs = IS_VERCEL ? 20_000 : 45_000 } = {}) {
+function buildStudioAiComplete(
+  routingConfig,
+  ctx,
+  { provider = 'auto', deadlineMs = 7_000, skipBridge = true } = {}
+) {
+  const requested = String(provider || 'auto').trim();
+  const explicitBridge = requested.toLowerCase().startsWith('bridge:');
   return async ({ system = '', prompt = '', jsonMode = false } = {}) => {
     const out = await runTextCompletion({
-      provider: String(provider || 'auto'),
+      provider: requested,
       routingConfig,
       system,
       prompt,
       jsonMode,
       ...ctx,
       deadlineMs,
+      skipBridge: skipBridge && !explicitBridge,
     });
     return { text: out.text, provider: out.engine };
   };
@@ -4531,7 +4538,11 @@ app.post('/api/research/lookalikes', async (req, res) => {
       loadKnownWorkspaceCatalog(wsId),
       resolveAiRequestContext(req, wsId),
     ]);
-    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, { provider: body.provider || 'auto', deadlineMs: 14_000 });
+    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, {
+      provider: body.provider || 'auto',
+      deadlineMs: 6_000,
+      skipBridge: true,
+    });
     const result = await findLookalikeCreators({
       seed,
       platform: String(body.platform || 'all'),
@@ -4570,7 +4581,11 @@ app.post('/api/research/conversations', async (req, res) => {
     if (!topic) return res.status(400).json({ ok: false, message: 'Provide a research topic or query.' });
     const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
     const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
-    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, { provider: body.provider || 'auto', deadlineMs: 15_000 });
+    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, {
+      provider: body.provider || 'auto',
+      deadlineMs: 6_000,
+      skipBridge: true,
+    });
     const result = await mineBuyerConversations({
       topic,
       productA: String(body.productA || body.brandA || body.compareA || '').trim(),
@@ -4846,7 +4861,11 @@ app.post('/api/brain/extract-file', async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
     const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
-    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, { provider: body.provider || 'auto', deadlineMs: 18_000 });
+    const aiComplete = buildStudioAiComplete(config.aiRouting, ctx, {
+      provider: body.provider || 'auto',
+      deadlineMs: 8_000,
+      skipBridge: true,
+    });
     const result = await extractBrainDocument({
       filename: String(body.filename || 'document.txt'),
       contentBase64: body.contentBase64 ? String(body.contentBase64) : '',

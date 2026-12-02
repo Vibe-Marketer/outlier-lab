@@ -988,6 +988,18 @@ export class ZeroDriveStorageAdapter {
         drives: drives.length ? drives : defaultDrives,
       };
     } catch (err) {
+      if (
+        err instanceof ZeroDriveStorageError &&
+        (err.status === 403 || err.payload?.code === 'scope_denied')
+      ) {
+        return {
+          ok: true,
+          connected: true,
+          accessMode: 'app_folder',
+          scopeLimited: true,
+          drives: [{ id: 'primary', name: `Primary Drive (${scopeInfo.appFolder || DEFAULT_ROOT_FOLDER})`, isPrimary: true }],
+        };
+      }
       if (err instanceof ZeroDriveStorageError && (err.status === 404 || err.status === 501)) {
         return {
           ok: true,

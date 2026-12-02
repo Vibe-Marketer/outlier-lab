@@ -506,3 +506,90 @@ test('5. All 24 newly wired cloud studio routes respond with valid non-404/non-5
     await srv.close();
   }
 });
+
+test('6. Regression: ZeroDrive listDrives handles 403 scope_denied gracefully & skipBridge skips live bridges in 0ms', async () => {
+  await runIsolated(`
+    import assert from 'node:assert/strict';
+    import { ZeroDriveStorageAdapter } from './zerodrive-adapter.js';
+    import { putZeroDriveConnection, encryptSecret } from './bridge-store.js';
+    import { createPairingCode, registerBridge, runTextCompletion } from './ai-router.js';
+
+    // 1. Mock ZeroDrive /v1/drives returning 403 scope_denied (legacy app_folder OAuth token)
+    await putZeroDriveConnection('aisimple', {
+      workspaceId: 'aisimple',
+      status: 'connected',
+      accessMode: 'app_folder',
+      rootFolder: '_APPS/OutlierLab',
+      encryptedTokens: {
+        accessToken: encryptSecret('zd_test_legacy_token'),
+      },
+      expiresAt: Date.now() + 3600_000,
+    });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/v1/drives')) {
+        return new Response(JSON.stringify({ code: 'scope_denied', message: 'scope_denied' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return origFetch(url, init);
+    };
+    try {
+      const adapter = new ZeroDriveStorageAdapter({
+        workspaceId: 'aisimple',
+        caller: { userId: 'local_owner', provider: 'local', email: 'local@outlier.lab', emailVerified: true },
+      });
+      const res = await adapter.listDrives();
+      assert.equal(res.ok, true);
+      assert.equal(res.connected, true);
+      assert.equal(res.accessMode, 'app_folder');
+      assert.equal(res.scopeLimited, true);
+      assert.equal(res.drives.length, 1);
+      assert.equal(res.drives[0].id, 'primary');
+      assert.match(res.drives[0].name, /_APPS\\/OutlierLab/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 2. Register an ONLINE bridge and verify skipBridge:true skips it in 0ms (never blocks synchronous research)
+    const pair = await createPairingCode('Slow Mac', 'http://127.0.0.1:3000');
+    const reg = await registerBridge({
+      pairCode: pair.code,
+      deviceName: 'Slow Mac',
+      capabilities: { codex: true, claude: true },
+    });
+    assert.equal(reg.ok, true);
+
+    const t0 = Date.now();
+    await assert.rejects(
+      () =>
+        runTextCompletion({
+          prompt: 'Optional enrichment',
+          provider: 'auto',
+          skipBridge: true,
+          deadlineMs: 4000,
+          routingConfig: {
+            mode: 'bridge_first',
+            fallbackOrder: ['bridge:codex', 'bridge:claude'],
+            providers: {
+              'bridge:codex': { enabled: true, model: 'default' },
+              'bridge:claude': { enabled: true, model: 'default' },
+              'bridge:gemini': { enabled: false, model: 'default' },
+              'bridge:ollama': { enabled: false, model: 'default' },
+              'bridge:aside_gemini': { enabled: false, model: 'default' },
+              openai: { enabled: false, model: 'gpt-4.1-mini' },
+              anthropic: { enabled: false, model: 'claude-sonnet-4-20250514' },
+              gemini: { enabled: false, model: 'gemini-2.5-flash' },
+              openrouter: { enabled: false, model: 'anthropic/claude-sonnet-4' },
+            },
+          },
+        }),
+      (err) => {
+        assert.ok((err.attempts || []).every((a) => a.status === 'skipped'));
+        return true;
+      }
+    );
+    assert.ok(Date.now() - t0 < 500, 'skipBridge must skip live bridges immediately without waiting');
+  `);
+});
