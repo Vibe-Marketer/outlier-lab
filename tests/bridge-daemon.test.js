@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { generateBridgeScript, MENU_BAR_SWIFT_SOURCE } from '../bridge-script.js';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { generateBridgeScript, getBridgeScriptInfo, MENU_BAR_SWIFT_SOURCE } from '../bridge-script.js';
 
 function runIsolated(code, env = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'outlier-daemon-test-'));
@@ -33,7 +35,7 @@ test('1. Generated outlier-bridge.mjs passes node --check, supports --status, an
     fs.writeFileSync(mjs, script, 'utf8');
 
     execFileSync(process.execPath, ['--check', mjs], { stdio: 'pipe' });
-    for (const flag of ['--install', '--daemon', '--status', '--restart', '--uninstall', 'co.aisimple.outlier-bridge', 'LSUIElement', 'OutlierLabBridge.vbs']) {
+    for (const flag of ['--install', '--daemon', '--status', '--update', '--sync-menu', '--restart', '--uninstall', 'co.aisimple.outlier-bridge', 'LSUIElement', 'OutlierLabBridge.vbs']) {
       assert.ok(script.includes(flag), `Missing ${flag} in generated bridge script`);
     }
 
@@ -43,6 +45,7 @@ test('1. Generated outlier-bridge.mjs passes node --check, supports --status, an
     });
     assert.match(statusOut, /Outlier Lab Bridge Status/);
     assert.match(statusOut, /State\s*:\s*offline/);
+    assert.match(statusOut, /Version\s*:\s*v[a-f0-9]{12}/);
 
     if (process.platform === 'darwin') {
       const swiftcCheck = spawnSync('which', ['swiftc'], { encoding: 'utf8' });
@@ -206,4 +209,111 @@ test('3. Live CLI & Cloud /models discovery caches 10m, refreshes on refresh=1, 
       globalThis.fetch = origFetch;
     }
   `);
+});
+
+test('4. Zero-touch --update verifies SHA-256 + node --check, preserves bridge.json pairing, rejects tampered scripts, and server emits version headers', async () => {
+  const info = getBridgeScriptInfo();
+  assert.match(info.bridgeVersion, /^[a-f0-9]{12}$/);
+  assert.match(info.menuBarVersion, /^[a-f0-9]{12}$/);
+  assert.match(info.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(crypto.createHash('sha256').update(info.script, 'utf8').digest('hex'), info.sha256);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ol-bridge-update-'));
+  const cfgDir = path.join(dir, '.outlier-lab');
+  fs.mkdirSync(cfgDir, { recursive: true });
+
+  // Build an "older" v1 script with a fake version hash and a newer v2 candidate script
+  const v1Script = info.script.replace(`const BRIDGE_VERSION = '${info.bridgeVersion}';`, `const BRIDGE_VERSION = '000000000001';`);
+  const v2Script = info.script;
+  const v2Sha = info.sha256;
+
+  let serveTampered = false;
+  const mockServer = http.createServer((req, res) => {
+    if (req.url === '/api/bridge/script') {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'X-Bridge-Version': info.bridgeVersion,
+        'X-Bridge-Menu-Version': info.menuBarVersion,
+        'X-Bridge-Sha256': serveTampered ? 'deadbeef'.repeat(8) : v2Sha,
+      });
+      res.end(v2Script);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const { port } = mockServer.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const installedPath = path.join(cfgDir, 'outlier-bridge.mjs');
+    const credsPath = path.join(cfgDir, 'bridge.json');
+    const savedCreds = {
+      server: baseUrl,
+      bridgeId: 'br_keepme123456',
+      bridgeToken: 'f'.repeat(64),
+      deviceName: 'naegele-pro',
+    };
+    fs.writeFileSync(installedPath, v1Script, 'utf8');
+    fs.writeFileSync(credsPath, JSON.stringify(savedCreds, null, 2), 'utf8');
+
+    const runChild = (cmdArgs) =>
+      new Promise((resolve) => {
+        execFile(process.execPath, cmdArgs, { env: { ...process.env, HOME: dir }, encoding: 'utf8', timeout: 20000 }, (err, stdout, stderr) => {
+          resolve({ status: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout: String(stdout || ''), stderr: String(stderr || '') });
+        });
+      });
+
+    // A) Tampered SHA-256 header MUST be rejected without overwriting outlier-bridge.mjs
+    serveTampered = true;
+    const tamperedRun = await runChild([installedPath, '--update']);
+    assert.notEqual(tamperedRun.status, 0, 'Tampered SHA-256 update must fail');
+    assert.ok(fs.readFileSync(installedPath, 'utf8').includes("'000000000001'"), 'Original script must remain intact after tampered download');
+
+    // B) Valid signed update swaps script atomically AND preserves ~/.outlier-lab/bridge.json untouched!
+    serveTampered = false;
+    const okRun = await runChild([installedPath, '--update']);
+    assert.equal(okRun.status, 0, `Expected clean update exit 0:\n${okRun.stdout}\n${okRun.stderr}`);
+    assert.match(okRun.stdout, new RegExp(`Updated Bridge CLI to v${info.bridgeVersion}`));
+
+    const swapped = fs.readFileSync(installedPath, 'utf8');
+    assert.equal(crypto.createHash('sha256').update(swapped, 'utf8').digest('hex'), v2Sha);
+
+    const credsAfter = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+    assert.deepEqual(credsAfter, savedCreds, 'Pairing credentials must remain 100% intact across self-update');
+
+    const updateState = JSON.parse(fs.readFileSync(path.join(cfgDir, 'update-state.json'), 'utf8'));
+    assert.equal(updateState.fromVersion, '000000000001');
+    assert.equal(updateState.toVersion, info.bridgeVersion);
+
+    // C) Second --update reports already up to date cleanly
+    const noopRun = await runChild([installedPath, '--update']);
+    assert.equal(noopRun.status, 0, noopRun.stderr);
+    assert.match(noopRun.stdout, /Already up to date/);
+
+    // D) Real server.js /api/bridge/script & /api/bridge/devices emit exact version headers/metadata
+    const { default: app } = await import('../server.js');
+    const apiServer = http.createServer(app);
+    await new Promise((resolve) => apiServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const apiBase = `http://127.0.0.1:${apiServer.address().port}`;
+      const scriptRes = await fetch(`${apiBase}/api/bridge/script`);
+      assert.equal(scriptRes.status, 200);
+      assert.equal(scriptRes.headers.get('x-bridge-version'), info.bridgeVersion);
+      assert.equal(scriptRes.headers.get('x-bridge-menu-version'), info.menuBarVersion);
+      assert.equal(scriptRes.headers.get('x-bridge-sha256'), info.sha256);
+
+      const devRes = await fetch(`${apiBase}/api/bridge/devices`);
+      const devJson = await devRes.json();
+      assert.equal(devJson.latestBridgeVersion, info.bridgeVersion);
+      assert.equal(devJson.latestMenuBarVersion, info.menuBarVersion);
+    } finally {
+      await new Promise((resolve) => apiServer.close(resolve));
+    }
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

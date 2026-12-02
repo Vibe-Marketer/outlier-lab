@@ -45,7 +45,7 @@ import {
   saveAppDoc,
   saveDurableDoc,
 } from './bridge-store.js';
-import { generateBridgeScript } from './bridge-script.js';
+import { generateBridgeScript, getBridgeScriptInfo } from './bridge-script.js';
 import { buildGroundingPacket } from './niche-engine.js';
 import {
   autoMatchSyncedOutcomes,
@@ -349,10 +349,14 @@ function normalizeHandle(raw) {
 // ───────────────────────── Local Subscription Bridge Routes ─────────────────────────
 
 app.get('/api/bridge/script', (_req, res) => {
+  const info = getBridgeScriptInfo();
   res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="outlier-bridge.mjs"');
   res.setHeader('Cache-Control', 'no-store');
-  res.send(generateBridgeScript());
+  res.setHeader('X-Bridge-Version', info.bridgeVersion);
+  res.setHeader('X-Bridge-Menu-Version', info.menuBarVersion);
+  res.setHeader('X-Bridge-Sha256', info.sha256);
+  res.send(info.script);
 });
 
 app.post('/api/bridge/pair', async (req, res) => {
@@ -410,7 +414,13 @@ app.post('/api/bridge/poll', async (req, res) => {
     if (payload.disconnected) {
       return res.status(401).json({ ok: false, disconnected: true, message: 'Bridge disconnected.' });
     }
-    res.json(payload);
+    const scriptInfo = getBridgeScriptInfo();
+    res.json({
+      ...payload,
+      latestBridgeVersion: scriptInfo.bridgeVersion,
+      latestMenuBarVersion: scriptInfo.menuBarVersion,
+      scriptSha256: scriptInfo.sha256,
+    });
   } catch (err) {
     if (!res.headersSent) {
       res.status(500).json({ ok: false, message: String(err?.message || 'Bridge poll failed') });
@@ -495,8 +505,14 @@ app.get('/api/bridge/devices', async (req, res) => {
   try {
     const ctx = await resolveAiRequestContext(req);
     const bridges = await listConnectedBridges(ctx);
+    const scriptInfo = getBridgeScriptInfo();
     res.set('Cache-Control', 'no-store');
-    res.json({ ok: true, bridges });
+    res.json({
+      ok: true,
+      bridges,
+      latestBridgeVersion: scriptInfo.bridgeVersion,
+      latestMenuBarVersion: scriptInfo.menuBarVersion,
+    });
   } catch (err) {
     res.status(500).json({ ok: false, bridges: [], message: String(err?.message || 'Failed listing bridges') });
   }
@@ -977,8 +993,13 @@ app.get('/api/ai/status', async (req, res) => {
   try {
     const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req)]);
     const status = await buildAiStatus(config.aiRouting, ctx);
+    const scriptInfo = getBridgeScriptInfo();
     res.set('Cache-Control', 'no-store');
-    res.json(status);
+    res.json({
+      ...status,
+      latestBridgeVersion: scriptInfo.bridgeVersion,
+      latestMenuBarVersion: scriptInfo.menuBarVersion,
+    });
   } catch (err) {
     sendAiError(res, err, 'Failed loading AI status');
   }

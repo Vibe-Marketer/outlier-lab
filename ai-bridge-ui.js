@@ -2193,6 +2193,13 @@
                 { key: 'ollama', label: 'Ollama', providerId: 'bridge:ollama' },
               ];
               const firstReadyCap = capBadges.find((cb) => caps[cb.key]);
+              const curBridgeVer = String(caps.bridgeVersion || '').trim();
+              const latestBridgeVer = String(st?.latestBridgeVersion || '').trim();
+              const verPillHtml = curBridgeVer
+                ? latestBridgeVer && curBridgeVer !== latestBridgeVer
+                  ? `<span class="olb-pill olb-pill--warn" title="Daemon auto-updates itself &amp; Menu Bar app on next idle poll">v${esc(curBridgeVer)} → updating to v${esc(latestBridgeVer)}…</span>`
+                  : `<span class="olb-pill olb-pill--ok" title="CLI daemon &amp; macOS Menu Bar app auto-update automatically on deploy">v${esc(curBridgeVer)} · Auto-update ON</span>`
+                : '';
               return `
                 <div class="olb-card olb-card--soft" style="padding:12px 14px;margin-bottom:8px;">
                   <div class="olb-row">
@@ -2200,6 +2207,7 @@
                       <div class="olb-row-start">
                         <span class="olb-pill olb-pill--ok">● Online</span>
                         <strong style="font-size:14px;">${esc(b.deviceName || 'Local Machine')}</strong>
+                        ${verPillHtml}
                         <span class="cos-mono olb-muted">${esc(b.bridgeId)}${caps.platform ? ` · ${esc(caps.platform)}` : ''}${caps.nodeVersion ? ` · Node ${esc(caps.nodeVersion)}` : ''}</span>
                       </div>
                       <div class="olb-row-start" style="margin-top:8px;">

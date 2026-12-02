@@ -1,6 +1,9 @@
 // Generates the self-contained, zero-dependency local bridge daemon (outlier-bridge.mjs)
 // with 24/7 background service installation (macOS LaunchAgent + native Cocoa Menu Bar app,
-// Windows Startup VBS launcher, Linux systemd/detached daemon) so users can close Terminal forever.
+// Windows Startup VBS launcher, Linux systemd/detached daemon) and zero-touch content-hash
+// auto-updates so users install once and never uninstall, reinstall, or re-pair.
+
+import crypto from 'node:crypto';
 
 export const MENU_BAR_SWIFT_SOURCE = `import Cocoa
 import Foundation
@@ -156,6 +159,20 @@ final class OutlierBridgeMenuApp: NSObject, NSApplicationDelegate {
         statsItem.isEnabled = false
         menu.addItem(statsItem)
 
+        let curVer = (status["bridgeVersion"] as? String) ?? ""
+        let latestVer = (status["latestBridgeVersion"] as? String) ?? ""
+        let verLabel: String
+        if !curVer.isEmpty && !latestVer.isEmpty && curVer != latestVer {
+            verLabel = "Version: v\\(curVer) (updating to v\\(latestVer)…)"
+        } else if !curVer.isEmpty {
+            verLabel = "Version: v\\(curVer) · Auto-update ON"
+        } else {
+            verLabel = "Auto-update: ON"
+        }
+        let verItem = NSMenuItem(title: verLabel, action: nil, keyEquivalent: "")
+        verItem.isEnabled = false
+        menu.addItem(verItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let openItem = NSMenuItem(title: "Open Outlier Lab", action: #selector(openOutlierLab), keyEquivalent: "o")
@@ -165,6 +182,10 @@ final class OutlierBridgeMenuApp: NSObject, NSApplicationDelegate {
         let verifyItem = NSMenuItem(title: "Verify Connection Now", action: #selector(verifyConnection), keyEquivalent: "v")
         verifyItem.target = self
         menu.addItem(verifyItem)
+
+        let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "u")
+        updateItem.target = self
+        menu.addItem(updateItem)
 
         let restartItem = NSMenuItem(title: "Restart Bridge Daemon", action: #selector(restartDaemon), keyEquivalent: "r")
         restartItem.target = self
@@ -210,6 +231,16 @@ final class OutlierBridgeMenuApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func checkForUpdates() {
+        let nodeBin = FileManager.default.isExecutableFile(atPath: nodeExecPath)
+            ? nodeExecPath
+            : (FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/node") ? "/opt/homebrew/bin/node" : "/usr/local/bin/node")
+        spawnDetached(nodeBin, [scriptFilePath, "--update"])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.refreshStatus()
+        }
+    }
+
     @objc private func restartDaemon() {
         let uid = getuid()
         spawnDetached("/bin/launchctl", ["kickstart", "-k", "gui/\\(uid)/co.aisimple.outlier-bridge"])
@@ -250,20 +281,27 @@ MainActor.assumeIsolated {
 }
 `;
 
-export function generateBridgeScript() {
+export const MENU_BAR_VERSION = crypto.createHash('sha256').update(MENU_BAR_SWIFT_SOURCE, 'utf8').digest('hex').slice(0, 12);
+
+let _cachedBridgeScriptInfo = null;
+
+function buildRawBridgeScriptTemplate() {
   return `#!/usr/bin/env node
 /**
  * Outlier Lab — Local Subscription Bridge (outlier-bridge.mjs)
  *
- * Connects your local CLI subscriptions (Codex CLI, Claude Code CLI, Gemini CLI, Ollama)
- * and optional ZeroDrive / ffmpeg video tools outbound over HTTPS to Outlier Lab.
+ * Connects your local CLI subscriptions (Aside Browser, Codex CLI, Claude Code CLI,
+ * Gemini CLI, Ollama) and optional ZeroDrive / ffmpeg video tools outbound over HTTPS
+ * to Outlier Lab. Auto-updates itself and the macOS Menu Bar app safely in place
+ * without ever losing pairing credentials (~/.outlier-lab/bridge.json).
  * Zero npm packages required (Node 18+).
  *
  * Usage:
  *   1-time 24/7 background + Menu Bar install:
  *     node outlier-bridge.mjs --server "https://outlier.aisimple.co" --pair "OL-XXXX-XXXX" --install
- *   Status / Restart / Uninstall:
+ *   Status / Update / Restart / Uninstall:
  *     node ~/.outlier-lab/outlier-bridge.mjs --status
+ *     node ~/.outlier-lab/outlier-bridge.mjs --update
  *     node ~/.outlier-lab/outlier-bridge.mjs --restart
  *     node ~/.outlier-lab/outlier-bridge.mjs --uninstall
  *   Foreground debug mode:
@@ -283,6 +321,10 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 
+const BRIDGE_VERSION = '__BRIDGE_VERSION__';
+const MENU_BAR_VERSION = ${JSON.stringify(MENU_BAR_VERSION)};
+const AUTO_UPDATE_COOLDOWN_MS = 10 * 60 * 1000;
+
 const IS_MAC = process.platform === 'darwin';
 const IS_WIN = process.platform === 'win32';
 const WHICH_BIN = IS_WIN ? 'where' : 'which';
@@ -292,6 +334,8 @@ const CONFIG_DIR = path.join(HOME_DIR, '.outlier-lab');
 const INSTALLED_SCRIPT_PATH = path.join(CONFIG_DIR, 'outlier-bridge.mjs');
 const CREDS_FILE = path.join(CONFIG_DIR, 'bridge.json');
 const STATUS_FILE = path.join(CONFIG_DIR, 'bridge-status.json');
+const UPDATE_STATE_FILE = path.join(CONFIG_DIR, 'update-state.json');
+const MENU_VERSION_FILE = path.join(CONFIG_DIR, 'menu-bar-version.txt');
 const LOG_DIR = IS_MAC ? path.join(HOME_DIR, 'Library', 'Logs', 'OutlierLab') : CONFIG_DIR;
 const LOG_FILE = path.join(LOG_DIR, 'bridge.log');
 
@@ -320,6 +364,9 @@ function parseArgs(argv) {
     else if (arg === '--install') out.install = true;
     else if (arg === '--daemon') out.daemon = true;
     else if (arg === '--status') out.status = true;
+    else if (arg === '--update') out.update = true;
+    else if (arg === '--sync-menu') out.syncMenu = true;
+    else if (arg === '--no-auto-update') out.noAutoUpdate = true;
     else if (arg === '--restart') out.restart = true;
     else if (arg === '--uninstall') out.uninstall = true;
   }
@@ -705,6 +752,8 @@ async function scanCapabilities(ollamaUrl) {
     platform: process.platform,
     arch: process.arch,
     nodeVersion: process.version,
+    bridgeVersion: BRIDGE_VERSION,
+    menuBarVersion: MENU_BAR_VERSION,
   };
 }
 
@@ -1351,12 +1400,156 @@ async function installMacMenuBarApp() {
       await launchctlRun(['unload', MENU_PLIST_PATH]);
       await launchctlRun(['load', '-w', MENU_PLIST_PATH]);
     }
+    await ensureConfigDir();
+    await fs.writeFile(MENU_VERSION_FILE, \`\${MENU_BAR_VERSION}\\n\`, 'utf8').catch(() => {});
     return true;
   } catch (err) {
     console.warn(\`   ⚠️  Menu Bar app build skipped (\${err.message.slice(0, 140)}); 24/7 daemon is still active.\`);
     return false;
   } finally {
     await fs.unlink(tmpSwift).catch(() => {});
+  }
+}
+
+async function ensureMenuBarUpToDate({ force = false } = {}) {
+  if (!IS_MAC) return false;
+  if (!force && !existsSync(MENU_PLIST_PATH) && !existsSync(MENU_APP_BIN)) {
+    return false;
+  }
+  let installedVer = '';
+  try {
+    installedVer = String(await fs.readFile(MENU_VERSION_FILE, 'utf8')).trim();
+  } catch {}
+  if (!force && installedVer === MENU_BAR_VERSION && existsSync(MENU_APP_BIN)) {
+    return false;
+  }
+  console.log(\`[\${new Date().toISOString()}] ↻ Updating macOS Menu Bar app to v\${MENU_BAR_VERSION}...\`);
+  return installMacMenuBarApp();
+}
+
+async function performSelfUpdate({ server, expectedVersion = '', expectedSha256 = '', force = false, bypassCooldown = false, daemonMode = false }) {
+  const cleanServer = String(server || '').replace(/\\/+$/, '');
+  if (!cleanServer || !/^https?:\\/\\//i.test(cleanServer)) {
+    return { updated: false, reason: 'invalid_server' };
+  }
+  if (!force && expectedVersion && expectedVersion === BRIDGE_VERSION) {
+    return { updated: false, reason: 'already_current' };
+  }
+
+  // Cooldown guard so a broken proxy or bad script can never trigger a crash-loop
+  if (!force && !bypassCooldown) {
+    const state = await readJsonSafe(UPDATE_STATE_FILE);
+    if (
+      state &&
+      state.lastFailedVersion &&
+      (!expectedVersion || state.lastFailedVersion === expectedVersion) &&
+      state.lastFailedAt &&
+      Date.now() - Number(state.lastFailedAt) < AUTO_UPDATE_COOLDOWN_MS
+    ) {
+      return { updated: false, reason: 'cooldown_active' };
+    }
+  }
+
+  const tmpPath = path.join(CONFIG_DIR, \`outlier-bridge.next.\${process.pid}.\${Date.now()}.mjs\`);
+  const recordFailure = async (ver, errMsg) => {
+    await ensureConfigDir().catch(() => {});
+    await atomicWriteJson(
+      UPDATE_STATE_FILE,
+      {
+        lastFailedVersion: ver || expectedVersion || 'unknown',
+        lastFailedAt: Date.now(),
+        lastError: String(errMsg || '').slice(0, 200),
+      },
+      0o644
+    ).catch(() => {});
+  };
+
+  try {
+    await ensureConfigDir();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    const res = await fetch(\`\${cleanServer}/api/bridge/script\`, {
+      headers: { 'Cache-Control': 'no-store' },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) {
+      throw new Error(\`HTTP \${res.status} fetching updated bridge script\`);
+    }
+    const headerVersion = String(res.headers.get('x-bridge-version') || '').trim();
+    const headerSha256 = String(res.headers.get('x-bridge-sha256') || '').trim().toLowerCase();
+    const body = await res.text();
+    if (!body || body.length < 1000) {
+      throw new Error('Downloaded bridge script was unexpectedly empty.');
+    }
+
+    const actualSha = crypto.createHash('sha256').update(body, 'utf8').digest('hex');
+    if (headerSha256 && actualSha !== headerSha256) {
+      throw new Error(\`SHA-256 mismatch (got \${actualSha.slice(0, 12)}, expected \${headerSha256.slice(0, 12)})\`);
+    }
+    if (expectedSha256 && actualSha !== String(expectedSha256).toLowerCase()) {
+      throw new Error(\`Expected SHA-256 mismatch (\${actualSha.slice(0, 12)})\`);
+    }
+
+    const verMatch = body.match(/const\\s+BRIDGE_VERSION\\s*=\\s*['"]([a-f0-9]{6,32})['"]/);
+    const downloadedVersion = (verMatch && verMatch[1]) || headerVersion || actualSha.slice(0, 12);
+    if (!force && downloadedVersion === BRIDGE_VERSION) {
+      return { updated: false, reason: 'already_current', version: downloadedVersion };
+    }
+
+    await fs.writeFile(tmpPath, body, { encoding: 'utf8', mode: 0o755 });
+    if (!IS_WIN) await fs.chmod(tmpPath, 0o755).catch(() => {});
+
+    // Syntax-validate the candidate script with Node before atomically swapping it live
+    await execFileAsync(process.execPath, ['--check', tmpPath], {
+      timeout: 10000,
+      env: { ...process.env, PATH: ENHANCED_PATH },
+    });
+
+    // Atomic replacement (leaves ~/.outlier-lab/bridge.json pairing credentials completely intact!)
+    await fs.rename(tmpPath, INSTALLED_SCRIPT_PATH);
+    await atomicWriteJson(
+      UPDATE_STATE_FILE,
+      {
+        lastUpdatedAt: Date.now(),
+        fromVersion: BRIDGE_VERSION,
+        toVersion: downloadedVersion,
+        sha256: actualSha,
+      },
+      0o644
+    ).catch(() => {});
+
+    // Let the newly installed script refresh the macOS Menu Bar app if its Swift source changed
+    if (IS_MAC && (existsSync(MENU_PLIST_PATH) || existsSync(MENU_APP_BIN))) {
+      await execFileAsync(process.execPath, [INSTALLED_SCRIPT_PATH, '--sync-menu'], {
+        timeout: 70000,
+        env: { ...process.env, PATH: ENHANCED_PATH },
+      }).catch((err) => {
+        console.warn(\`[\${new Date().toISOString()}] ⚠️ Menu Bar sync warning: \${String(err?.message || err).slice(0, 140)}\`);
+      });
+    }
+
+    console.log(
+      \`[\${new Date().toISOString()}] ✅ Auto-updated Outlier Bridge v\${BRIDGE_VERSION} → v\${downloadedVersion} (pairing preserved)\`
+    );
+
+    if (daemonMode) {
+      // On macOS LaunchAgent (KeepAlive=true), exiting 0 causes launchd to respawn the new script within ~1-2s.
+      // On Linux/Windows without launchd KeepAlive, spawn the updated daemon directly before exiting.
+      if (!IS_MAC) {
+        if (IS_WIN) await installWindowsBackground().catch(() => {});
+        else await installLinuxBackground().catch(() => {});
+      }
+      setTimeout(() => process.exit(0), 250);
+    }
+
+    return { updated: true, fromVersion: BRIDGE_VERSION, toVersion: downloadedVersion, sha256: actualSha };
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    await recordFailure(expectedVersion, err?.message || err);
+    console.warn(\`[\${new Date().toISOString()}] ⚠️ Bridge update skipped: \${String(err?.message || err).slice(0, 180)}\`);
+    return { updated: false, reason: 'error', error: String(err?.message || err) };
   }
 }
 
@@ -1499,8 +1692,55 @@ async function runInstall() {
   }
   console.log('   Useful commands:');
   console.log('     Status    : node ~/.outlier-lab/outlier-bridge.mjs --status');
+  console.log('     Update    : node ~/.outlier-lab/outlier-bridge.mjs --update');
   console.log('     Restart   : node ~/.outlier-lab/outlier-bridge.mjs --restart');
   console.log('     Uninstall : node ~/.outlier-lab/outlier-bridge.mjs --uninstall\\n');
+  process.exit(0);
+}
+
+async function runUpdate() {
+  const creds = await readJsonSafe(CREDS_FILE);
+  const server = (args.server || process.env.OUTLIER_BRIDGE_SERVER || creds?.server || '').replace(/\\/+$/, '');
+  if (!server || !/^https?:\\/\\//i.test(server)) {
+    console.error('❌ No paired server found in ~/.outlier-lab/bridge.json. Pass --server "https://outlier.aisimple.co"');
+    process.exit(1);
+  }
+  console.log(\`\\n⚡ Checking Outlier Lab Bridge updates from \${server} (current: v\${BRIDGE_VERSION})...\`);
+  const res = await performSelfUpdate({ server, force: false, bypassCooldown: true, daemonMode: false });
+  if (res.updated) {
+    console.log(\`✅ Updated Bridge CLI to v\${res.toVersion} (pairing preserved). Restarting background daemon...\`);
+    if (IS_MAC && existsSync(DAEMON_PLIST_PATH)) {
+      const uid = getMacUid();
+      await launchctlRun(['kickstart', '-k', \`gui/\${uid}/\${DAEMON_LABEL}\`]);
+      const live = await waitForDaemonOnline(5000);
+      console.log(\`   Daemon status: \${live?.state || 'starting'} (v\${live?.bridgeVersion || res.toVersion})\\n\`);
+    } else if (!IS_MAC && creds?.bridgeToken) {
+      const st = await readJsonSafe(STATUS_FILE);
+      if (st?.pid && isPidAlive(st.pid)) {
+        try { process.kill(Number(st.pid), 'SIGTERM'); } catch {}
+      }
+      if (IS_WIN) await installWindowsBackground().catch(() => {});
+      else await installLinuxBackground().catch(() => {});
+    }
+    process.exit(0);
+  }
+  if (res.reason === 'already_current') {
+    const menuUpdated = await ensureMenuBarUpToDate({ force: false });
+    console.log(
+      menuUpdated
+        ? \`✅ Bridge CLI is up to date (v\${BRIDGE_VERSION}); refreshed macOS Menu Bar app (v\${MENU_BAR_VERSION}).\\n\`
+        : \`✅ Already up to date (Bridge v\${BRIDGE_VERSION} · Menu Bar v\${MENU_BAR_VERSION}).\\n\`
+    );
+    process.exit(0);
+  }
+  console.error(\`❌ Update failed: \${res.error || res.reason}\\n\`);
+  process.exit(1);
+}
+
+async function runSyncMenu() {
+  if (IS_MAC) {
+    await ensureMenuBarUpToDate({ force: false });
+  }
   process.exit(0);
 }
 
@@ -1519,6 +1759,7 @@ async function runStatus() {
 
   console.log('\\n⚡ Outlier Lab Bridge Status');
   console.log(\`   State          : \${effectiveState}\`);
+  console.log(\`   Version        : v\${st?.bridgeVersion || BRIDGE_VERSION} (Menu Bar v\${MENU_BAR_VERSION} · auto-update ON)\`);
   console.log(\`   Device         : \${st?.deviceName || creds?.deviceName || '(not installed)'}\`);
   console.log(\`   Bridge ID      : \${st?.bridgeId || creds?.bridgeId || '(none)'}\`);
   console.log(\`   Server         : \${st?.server || creds?.server || '(none)'}\`);
@@ -1600,6 +1841,7 @@ async function runPollLoop({ server, bridgeId, token, deviceName, ollamaUrl, dae
   let jobsCompleted = 0;
   let lastJobAt = null;
   let lastHeartbeatAt = null;
+  let latestBridgeVersion = BRIDGE_VERSION;
   let stopped = false;
 
   const publish = (state, error = '') =>
@@ -1609,6 +1851,9 @@ async function runPollLoop({ server, bridgeId, token, deviceName, ollamaUrl, dae
       bridgeId,
       deviceName,
       capabilities,
+      bridgeVersion: BRIDGE_VERSION,
+      menuBarVersion: MENU_BAR_VERSION,
+      latestBridgeVersion,
       lastHeartbeatAt,
       jobsCompleted,
       lastJobAt,
@@ -1679,6 +1924,9 @@ async function runPollLoop({ server, bridgeId, token, deviceName, ollamaUrl, dae
 
       errorStreak = 0;
       lastHeartbeatAt = Date.now();
+      if (pollData?.latestBridgeVersion && typeof pollData.latestBridgeVersion === 'string') {
+        latestBridgeVersion = pollData.latestBridgeVersion;
+      }
       await publish('connected');
 
       const job = pollData?.job;
@@ -1701,6 +1949,25 @@ async function runPollLoop({ server, bridgeId, token, deviceName, ollamaUrl, dae
           headers: authHeaders(token, { 'Content-Type': 'application/json' }),
           body: JSON.stringify(payload),
         });
+      }
+
+      // Zero-touch silent auto-update when idle (preserves ~/.outlier-lab/bridge.json pairing!)
+      if (
+        daemonMode &&
+        !args.noAutoUpdate &&
+        pollData?.latestBridgeVersion &&
+        pollData.latestBridgeVersion !== BRIDGE_VERSION
+      ) {
+        const upd = await performSelfUpdate({
+          server,
+          expectedVersion: pollData.latestBridgeVersion,
+          expectedSha256: pollData.scriptSha256 || '',
+          daemonMode: true,
+        });
+        if (upd.updated) {
+          stopped = true;
+          break;
+        }
       }
     } catch (err) {
       if (!stopped) {
@@ -1726,7 +1993,9 @@ async function runDaemon() {
   const server = String(creds.server).replace(/\\/+$/, '');
   const deviceName = String(creds.deviceName || os.hostname() || 'Local Machine').slice(0, 80);
   const ollamaUrl = String(creds.ollamaUrl || process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\\/+$/, '');
-  console.log(\`[\${new Date().toISOString()}] ⚡ Outlier Lab Bridge Daemon started (ID: \${creds.bridgeId}, Server: \${server})\`);
+  console.log(\`[\${new Date().toISOString()}] ⚡ Outlier Lab Bridge Daemon v\${BRIDGE_VERSION} started (ID: \${creds.bridgeId}, Server: \${server})\`);
+  // Keep macOS Menu Bar app automatically in sync whenever a daemon update ships a newer Swift UI
+  await ensureMenuBarUpToDate({ force: false }).catch(() => {});
   await runPollLoop({
     server,
     bridgeId: creds.bridgeId,
@@ -1775,6 +2044,8 @@ async function runForeground() {
 
 async function main() {
   if (args.status) return runStatus();
+  if (args.update) return runUpdate();
+  if (args.syncMenu) return runSyncMenu();
   if (args.restart) return runRestart();
   if (args.uninstall) return runUninstall();
   if (args.install) return runInstall();
@@ -1787,4 +2058,23 @@ main().catch((err) => {
   process.exit(1);
 });
 `;
+}
+
+export function getBridgeScriptInfo() {
+  if (_cachedBridgeScriptInfo) return _cachedBridgeScriptInfo;
+  const rawTemplate = buildRawBridgeScriptTemplate();
+  const bridgeVersion = crypto.createHash('sha256').update(rawTemplate, 'utf8').digest('hex').slice(0, 12);
+  const script = rawTemplate.replaceAll('__BRIDGE_VERSION__', bridgeVersion);
+  const sha256 = crypto.createHash('sha256').update(script, 'utf8').digest('hex');
+  _cachedBridgeScriptInfo = {
+    script,
+    bridgeVersion,
+    menuBarVersion: MENU_BAR_VERSION,
+    sha256,
+  };
+  return _cachedBridgeScriptInfo;
+}
+
+export function generateBridgeScript() {
+  return getBridgeScriptInfo().script;
 }
