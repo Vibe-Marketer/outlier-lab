@@ -1,56 +1,49 @@
 ---
 gsd_state_version: '1.0'
-status: planning
+status: complete
 progress:
   total_phases: 5
-  completed_phases: 0
+  completed_phases: 5
   total_plans: 16
-  completed_plans: 0
-  percent: 0
+  completed_plans: 16
+  percent: 100
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-01)
+See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** Deliver accurate, watch+listen multimodal, niche-grounded, self-calibrating video coaching that measurably improves organic conversion (views, retention, likes, comments, shares, saves, follows) — completely separated from paid ad creative analysis.
-**Current focus:** Phase 1 — Media Integrity, Audio Recovery & Honest UI/Backend Parity (pending user alignment & greenlight)
+**Current focus:** All 5 phases implemented, verified, and committed on `gsd/reel-intelligence-v2`.
 
 ## Current Position
 
-Phase: 1 of 5 (Media Integrity, Audio Recovery & Honest UI/Backend Parity)
-Plan: 0 of 3 in current phase
-Status: Ready to plan (full `/gsd-debug` dossier completed with 14 verified root causes `RC-1`..`RC-14`)
-Last activity: 2026-12-01 — Created branch `gsd/reel-intelligence-v2`, completed `/gsd-debug` root-cause dossier, authored 5-phase GSD roadmap & Phase 1 context.
+Phase: 5 of 5 (Closed-Loop Self-Calibrating Predictive Coach)
+Plan: 4 of 4 in current phase
+Status: Complete (all 14 root causes `RC-1`..`RC-14` resolved; Phases 1–5 shipped end-to-end)
+Last activity: 2026-12-02 — Completed Phase 5 (`coach_engine.py`, `/api/coach/*`, closed-loop prompt injection, Day-1 Cold-Start Blind Backtest UI & full test verification).
 
-Progress: [░░░░░░░░░░] 0%
+Progress: [██████████] 100%
 
 ## Debug & Evidence Anchors
 
 - Root-cause dossier: `.planning/debug/reel-analyzer-pipeline.md` (`RC-1`..`RC-14`, 100% empirically verified)
-- Branch: `gsd/reel-intelligence-v2` (from `main` `ab8cf71`)
+- Branch: `gsd/reel-intelligence-v2` (isolated worktree `/Users/admin/dev/outlier-lab/.worktrees/reel-intelligence-v2`, rebased on `main` `f2ea8ce`)
 
-## Open Architectural Decisions (Confirm Before Executing Phase 3 / Phase 5)
+## Architectural Decisions Executed
 
-1. **Primary Watch+Listen Native Video+Audio Provider (Phase 3)**: Confirm whether to add `GEMINI_API_KEY` (Google GenAI Files API for native full-MP4 video+audio with Gemini 2.5 Pro/Flash — SDK already in `package.json`) alongside $0 local fallbacks (`codex exec -i` + Ollama `gemma4:26b` / `Qwen3.6:27b`), and whether to re-auth Claude CLI (`claude auth login`).
-2. **Instagram Full-Clip Re-Capture Strategy (Phase 1)**: Confirm preferred auth method for re-capturing full-audio Instagram MP4s (e.g., Chrome/Brave `--cookies-from-browser` via `OUTLIER_COOKIES_BROWSER`, a Netscape `YTDLP_COOKIES_FILE`, or Apify refresh on demand).
-3. **Peer Cohort Anchor & Ads Analyzer Scope (Phases 2 & 4)**: Confirm which owned account(s) anchor the peer follower tier per workspace (`aisimple` organic vs `clickable-impact` paid ads), and whether `Ads-Only Creative Analyzer` should also pull benchmark ad creatives via the already-connected Foreplay Ads MCP.
+1. **Primary Watch+Listen Provider**: Routed through **CLI Bridge → Aside Browser (`aistudio.google.com`, $0 API key)** on any paired computer & Aside host/profile of the user's choosing, with UI-saved Gemini Files API fallback and local vision waterfall (`Claude Vision` → `Codex -i` → `Ollama gemma4/qwen3.6/llava`) + Two-Pass Perceptual Ledger → Strategist Synthesis.
+2. **Zero-`.env` Credential & Capture UX**: Browser cookies (`auto/chrome/brave/arc/safari/firefox/edge/none`), Apify fresh-URL fallback, Aside Bridge Computer/Host/Profile, and OAuth/cloud keys are all configurable directly inside **Settings → AI Engine & Bridge**.
+3. **Organic vs Ads Quarantine & Grounding**: `content_classifier.py` quarantines sponsored/paid-boosted posts and 0-ER swipes; `niche_benchmarks.py` applies exponential recency decay + log-distance peer-cohort weighting; `coach_engine.py` closes the Blind Prediction → Outcome → Causal Post-Mortem → Bayesian/EWMA Policy Memory loop with Day-1 Cold-Start Blind Backtesting.
 
 ## Performance Metrics
 
-**Velocity:**
-- Total plans completed: 0
-- Average duration: -
-- Total execution time: 0.0 hours
-
-**By Phase:**
-
-| Phase | Plans | Total | Avg/Plan |
-|-------|-------|-------|----------|
-| 1 | 0/3 | - | - |
-| 2 | 0/3 | - | - |
-| 3 | 0/3 | - | - |
-| 4 | 0/3 | - | - |
-| 5 | 0/4 | - | - |
+| Phase | Plans | Status |
+|-------|-------|--------|
+| 1. Media Integrity, Audio Recovery & Parity | 3/3 | Complete |
+| 2. Organic vs. Paid Quarantine & Ads Analyzer | 3/3 | Complete |
+| 3. True Watch + Listen Multimodal Engine & Aside Bridge | 3/3 | Complete |
+| 4. Recency + Peer-Cohort Niche Intelligence | 3/3 | Complete |
+| 5. Closed-Loop Self-Calibrating Coach | 4/4 | Complete |

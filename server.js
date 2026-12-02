@@ -748,6 +748,146 @@ app.post('/api/media/settings', async (req, res) => {
   res.json({ ok: true, settings: next });
 });
 
+// ───────────────────────── Self-Calibrating Predictive Coach Routes (Parity with coach_engine.py) ─────────────────────────
+
+function safeCoachWs(raw) {
+  return String(raw || 'aisimple').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'aisimple';
+}
+
+function coachDirFor(wsId) {
+  return path.join(__dirname, 'data', 'coach', safeCoachWs(wsId));
+}
+
+async function readCoachJson(wsId, name, fallback) {
+  try {
+    const raw = await fs.readFile(path.join(coachDirFor(wsId), name), 'utf8');
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeCoachJson(wsId, name, data) {
+  const target = path.join(coachDirFor(wsId), name);
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  return data;
+}
+
+function computeCoachCalMetrics(predictions) {
+  const list = Array.isArray(predictions) ? predictions : [];
+  const evals = list.filter((p) => p && p.calibration && typeof p.calibration === 'object');
+  if (!evals.length) {
+    return {
+      totalLocked: list.length,
+      totalEvaluated: 0,
+      calibrationScore: null,
+      intervalHitRatePct: null,
+      medianAbsLogError: null,
+      mapePct: null,
+      signedBiasPct: 0,
+      signedBiasLabel: 'No evaluated outcomes yet — run Day-1 Blind Backtest or log outcomes',
+    };
+  }
+  const absLogs = evals.map((p) => Number(p.calibration.absLogError || 0)).sort((a, b) => a - b);
+  const signedLogs = evals.map((p) => Number(p.calibration.logRatioError || 0));
+  const mapes = evals.map((p) => Number(p.calibration.absPctError || 0));
+  const hits = evals.filter((p) => p.calibration.inIntervalP25P75).length;
+  const medAbsLog = absLogs[Math.floor(absLogs.length / 2)];
+  const meanSigned = signedLogs.reduce((a, b) => a + b, 0) / evals.length;
+  const hitRate = (hits / evals.length) * 100;
+  const logAcc = Math.max(0, Math.min(100, (1 - Math.min(1, medAbsLog / 0.85)) * 100));
+  const signedPct = Math.round((Math.pow(10, meanSigned) - 1) * 1000) / 10;
+  return {
+    totalLocked: list.length,
+    totalEvaluated: evals.length,
+    calibrationScore: Math.round(0.65 * logAcc + 0.35 * hitRate),
+    intervalHitRatePct: Math.round(hitRate * 10) / 10,
+    medianAbsLogError: Math.round(medAbsLog * 1000) / 1000,
+    mapePct: Math.round((mapes.reduce((a, b) => a + b, 0) / evals.length) * 10) / 10,
+    signedBiasPct: signedPct,
+    signedBiasLabel: Math.abs(signedPct) < 12 ? 'Well-calibrated' : signedPct < 0 ? `Over-predicting by ${Math.abs(signedPct).toFixed(0)}%` : `Under-predicting by ${signedPct.toFixed(0)}%`,
+  };
+}
+
+app.get('/api/coach/state', async (req, res) => {
+  const wsId = safeCoachWs(req.query.workspace || req.query.workspaceId || 'aisimple');
+  const [predictions, postMortems, coachMemory] = await Promise.all([
+    readCoachJson(wsId, 'predictions.json', []),
+    readCoachJson(wsId, 'post_mortems.json', []),
+    readCoachJson(wsId, 'coach_memory.json', {
+      workspaceId: wsId,
+      policyVersion: 0,
+      evaluatedCount: 0,
+      viewsBiasMultiplier: 1.0,
+      rubricWeights: { hook: 0.28, pacing: 0.22, audio: 0.16, visuals: 0.18, cta: 0.16 },
+      componentLifts: {},
+      learnedRules: [],
+      policyHistory: [],
+    }),
+  ]);
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    workspaceId: wsId,
+    calibrationMetrics: computeCoachCalMetrics(predictions),
+    coachMemory,
+    predictions: predictions.slice(0, 60),
+    postMortems: postMortems.slice(0, 40),
+  });
+});
+
+app.post('/api/coach/predictions/lock', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const wsId = safeCoachWs(body.workspaceId || body.workspace || 'aisimple');
+  const predId = String(body.predictionId || `pred_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
+  const now = new Date().toISOString();
+  const pr = body.predictedViewsRange || body.analysis?.predictedViewsRange || {};
+  const p25 = Math.max(100, Math.round(Number(body.predictedMetrics?.viewsP25 || pr.low || 2000)));
+  const p75 = Math.max(p25, Math.round(Number(body.predictedMetrics?.viewsP75 || pr.high || p25 * 3)));
+  const p50 = Math.max(p25, Math.round(Number(body.predictedMetrics?.viewsP50 || Math.sqrt(p25 * p75))));
+  const rec = {
+    predictionId: predId,
+    workspaceId: wsId,
+    status: 'locked_blind',
+    blindLockedAt: now,
+    blindSnapshot: {
+      predictionId: predId,
+      blindLockedAt: now,
+      draftId: String(body.draftId || ''),
+      shortCode: String(body.shortCode || ''),
+      platform: String(body.platform || 'instagram'),
+      title: String(body.title || 'Untitled Reel').slice(0, 160),
+      version: Number(body.version || 1),
+      analysisMode: String(body.analysisMode || 'organic'),
+      conversionGoal: String(body.conversionGoal || 'balanced'),
+      overallScore: Math.round(Number(body.overallScore || body.analysis?.overallScore || 70)),
+      rubricScores: body.scores || body.analysis?.scores || {},
+      contentComponents: body.contentComponents || {},
+      predictedMetrics: { viewsP25: p25, viewsP50: p50, viewsP75: p75, engRatePct: Number(body.predictedMetrics?.engRatePct || 4.5) },
+      keyHypotheses: Array.isArray(body.keyHypotheses) ? body.keyHypotheses : [],
+      policyVersion: 0,
+    },
+    outcomes: [],
+    latestOutcome: null,
+    calibration: null,
+    postMortemId: null,
+    updatedAt: now,
+  };
+  const preds = await readCoachJson(wsId, 'predictions.json', []);
+  const next = [rec, ...preds.filter((p) => p.predictionId !== predId)].slice(0, 250);
+  await writeCoachJson(wsId, 'predictions.json', next);
+  res.json({ ok: true, prediction: rec, calibrationMetrics: computeCoachCalMetrics(next) });
+});
+
+app.delete('/api/coach/predictions/:id', async (req, res) => {
+  const wsId = safeCoachWs(req.query.workspace || req.query.workspaceId || 'aisimple');
+  const preds = await readCoachJson(wsId, 'predictions.json', []);
+  const next = preds.filter((p) => p.predictionId !== req.params.id);
+  await writeCoachJson(wsId, 'predictions.json', next);
+  res.json({ ok: next.length !== preds.length, predictionId: req.params.id });
+});
+
 // ───────────────────────── AI Router & Configuration Routes ─────────────────────────
 
 app.get('/api/ai/status', async (req, res) => {

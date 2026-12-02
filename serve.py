@@ -40,6 +40,7 @@ from storage import write_json, file_lock, update_env
 from tokscript import load_key as load_tokscript_key
 import ai_engine
 import aside_bridge
+import coach_engine
 import social_sync
 import vidiq_engine
 import zerodrive_bridge
@@ -1698,6 +1699,14 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._json(500, {"ok": False, "message": str(exc)[:260]})
             return
 
+        if path == "/api/coach/state":
+            ws_id = _safe_workspace_id((query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0])
+            try:
+                self._json(200, coach_engine.get_coach_state(ws_id))
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
+            return
+
         if path == "/api/analyzer/drafts":
             raw_ws = (query.get("workspace") or query.get("workspaceId") or ["aisimple"])[0]
             ws_id = "all" if str(raw_ws).strip().lower() == "all" else _safe_workspace_id(raw_ws)
@@ -2799,9 +2808,16 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._json(400, {"message": "Provide a messages list or message string."})
                 return
             brain_payload = data.get("brain") if isinstance(data.get("brain"), dict) and data.get("brain") else None
+            ws_id_chat = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
             if not brain_payload:
-                ws_id = _safe_workspace_id(data.get("workspaceId"))
-                brain_payload = _load_workspace_brain(ws_id) or {}
+                brain_payload = _load_workspace_brain(ws_id_chat) or {}
+            try:
+                cm_chat = coach_engine.format_coach_memory_for_prompt(ws_id_chat)
+                if cm_chat.get("promptText"):
+                    brain_payload = dict(brain_payload)
+                    brain_payload["selfCalibratingCoachPolicy"] = cm_chat["promptText"]
+            except Exception:
+                pass
             bot_cfg = data.get("bot") if isinstance(data.get("bot"), dict) else (
                 data.get("coachingBot") if isinstance(data.get("coachingBot"), dict) else None
             )
@@ -2825,9 +2841,16 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self._json(400, {"message": "Provide a toolType."})
                 return
             brain_payload = data.get("brain") if isinstance(data.get("brain"), dict) and data.get("brain") else None
+            ws_id_chat = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
             if not brain_payload:
-                ws_id = _safe_workspace_id(data.get("workspaceId"))
-                brain_payload = _load_workspace_brain(ws_id) or {}
+                brain_payload = _load_workspace_brain(ws_id_chat) or {}
+            try:
+                cm_chat = coach_engine.format_coach_memory_for_prompt(ws_id_chat)
+                if cm_chat.get("promptText"):
+                    brain_payload = dict(brain_payload)
+                    brain_payload["selfCalibratingCoachPolicy"] = cm_chat["promptText"]
+            except Exception:
+                pass
             try:
                 res = ai_engine.generate_arsenal_asset(
                     tool_type=tool_type,
@@ -3426,6 +3449,12 @@ class AdminHandler(BaseHTTPRequestHandler):
             except Exception:
                 niche_ctx = None
             try:
+                coach_ctx = coach_engine.format_coach_memory_for_prompt(
+                    ws_id, analysis_mode=analysis_mode, conversion_goal=conversion_goal
+                )
+            except Exception:
+                coach_ctx = None
+            try:
                 res = reel_analyzer.analyze_reel_draft(
                     draft_id=draft_id,
                     video_path=video_path,
@@ -3436,12 +3465,99 @@ class AdminHandler(BaseHTTPRequestHandler):
                     analysis_mode=analysis_mode,
                     conversion_goal=conversion_goal,
                     niche_context=niche_ctx,
+                    coach_memory=coach_ctx,
                     provider=provider,
                     two_pass=two_pass,
                 )
                 self._json(200, res)
             except Exception as exc:
                 self._json(500, {"ok": False, "message": str(exc)[:300]})
+            return
+
+        if path == "/api/coach/predictions/lock":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            try:
+                rec = coach_engine.lock_blind_prediction(ws_id, data if isinstance(data, dict) else {})
+                self._json(200, {
+                    "ok": True,
+                    "prediction": rec,
+                    "calibrationMetrics": coach_engine.compute_calibration_metrics(coach_engine.load_predictions(ws_id)),
+                })
+            except Exception as exc:
+                self._json(400, {"ok": False, "message": str(exc)[:260]})
+            return
+
+        if path == "/api/coach/predictions/outcome":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            pred_id = str(data.get("predictionId") or "").strip()
+            if not pred_id:
+                self._json(400, {"ok": False, "message": "Provide a predictionId."})
+                return
+            try:
+                res = coach_engine.record_actual_outcome(
+                    ws_id,
+                    pred_id,
+                    data.get("actuals") if isinstance(data.get("actuals"), dict) else data,
+                    horizon=str(data.get("horizon") or "7d"),
+                    auto_post_mortem=bool(data.get("autoPostMortem", True)),
+                    use_llm=bool(data.get("useLlm", True)),
+                )
+                self._json(200, res)
+            except ValueError as exc:
+                self._json(404, {"ok": False, "message": str(exc)[:260]})
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
+            return
+
+        if path == "/api/coach/predictions/auto-match":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            try:
+                res = coach_engine.auto_match_synced_outcomes(ws_id, use_llm=bool(data.get("useLlm", False)))
+                self._json(200, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
+            return
+
+        if path == "/api/coach/post-mortem":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            pred_id = str(data.get("predictionId") or "").strip()
+            if not pred_id:
+                self._json(400, {"ok": False, "message": "Provide a predictionId."})
+                return
+            try:
+                pm = coach_engine.run_post_mortem(ws_id, pred_id, use_llm=bool(data.get("useLlm", True)))
+                self._json(200, {
+                    "ok": True,
+                    "postMortem": pm,
+                    "coachMemory": coach_engine.load_coach_memory(ws_id),
+                    "calibrationMetrics": coach_engine.compute_calibration_metrics(coach_engine.load_predictions(ws_id)),
+                })
+            except ValueError as exc:
+                self._json(404, {"ok": False, "message": str(exc)[:260]})
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
+            return
+
+        if path == "/api/coach/backtest":
+            data = self._body()
+            ws_id = _safe_workspace_id(data.get("workspaceId") or data.get("workspace") or "aisimple")
+            try:
+                max_v = int(data.get("maxVideos") or 12)
+            except (TypeError, ValueError):
+                max_v = 12
+            try:
+                res = coach_engine.run_blind_backtest(
+                    ws_id,
+                    max_videos=max_v,
+                    use_llm=bool(data.get("useLlm", False)),
+                )
+                self._json(200 if res.get("ok") else 400, res)
+            except Exception as exc:
+                self._json(500, {"ok": False, "message": str(exc)[:260]})
             return
 
         if path == "/api/research/conversations":
@@ -3723,6 +3839,14 @@ class AdminHandler(BaseHTTPRequestHandler):
                     return
             removed = _bridge_disconnect(bid)
             self._json(200, {"ok": removed, "bridgeId": bid})
+            return
+
+        m = re.match(r"^/api/coach/predictions/(?P<pid>[a-zA-Z0-9_-]+)$", path)
+        if m:
+            q = urllib.parse.parse_qs(parsed.query)
+            ws_id = _safe_workspace_id((q.get("workspace") or q.get("workspaceId") or ["aisimple"])[0])
+            removed = coach_engine.delete_prediction(ws_id, m.group("pid"))
+            self._json(200, {"ok": removed, "predictionId": m.group("pid")})
             return
 
         m = re.match(r"^/api/creators/(?P<handle>[^/]+)$", path)

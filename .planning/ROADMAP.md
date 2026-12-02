@@ -10,7 +10,7 @@ Transform Outlier Lab from a broken stub-reading, ungrounded video scorer into a
 - [x] **Phase 2: Organic vs. Paid/Sponsored Quarantine & Ads-Only Creative Analyzer** — Classify & quarantine sponsored/paid-boosted posts across all feeds and split Organic Reel Analyzer from a dedicated Ads-Only Creative Analyzer.
 - [x] **Phase 3: True Watch + Listen Multimodal Engine** — Add Aside Browser (`aistudio.google.com`, $0 API key) via CLI Bridge + Local Aside CLI, UI-configured Gemini Files API, deep local visual-cut & audio-LUFS/prosody telemetry, Two-Pass Perceptual Ledger → Strategist Synthesis, and working local vision fallbacks (Codex `-i`, Ollama `gemma4:26b`/`Qwen3.6:27b`, Claude).
 - [x] **Phase 4: Recency-Weighted, Peer-Cohort Niche Outlier Intelligence** — Add exponential recency decay, follower-tier cohort weighting, 0-ER swipe quarantine, conversion-intent component tagging, and grounded benchmark injection into analyzer prompts.
-- [ ] **Phase 5: Closed-Loop Self-Calibrating Predictive Coach** — Build locked blind multi-metric predictions, time-normalized actual outcome ingestion, unbiased error-attribution post-mortems, Bayesian/EWMA learned creator policy memory, and Day-1 Cold-Start Blind Backtesting.
+- [x] **Phase 5: Closed-Loop Self-Calibrating Predictive Coach** — Build locked blind multi-metric predictions, time-normalized actual outcome ingestion, unbiased error-attribution post-mortems, Bayesian/EWMA learned creator policy memory, and Day-1 Cold-Start Blind Backtesting.
 
 ## Phase Details
 
@@ -104,4 +104,4 @@ Plans:
 | 2. Organic vs. Paid Quarantine & Ads Analyzer | 3/3 | Complete | 2026-12-02 |
 | 3. True Watch + Listen Multimodal Engine | 3/3 | Complete | 2026-12-02 |
 | 4. Recency + Peer-Cohort Niche Intelligence | 3/3 | Complete | 2026-12-02 |
-| 5. Closed-Loop Self-Calibrating Coach | 0/4 | Pending | - |
+| 5. Closed-Loop Self-Calibrating Coach | 4/4 | Complete | 2026-12-02 |

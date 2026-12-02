@@ -2899,8 +2899,35 @@
     });
   }
 
+  const coachUiState = {
+    loadedWs: null,
+    loading: false,
+    backtesting: false,
+    autoMatching: false,
+    runningPmId: null,
+    data: null,
+  };
+
+  async function refreshCoachState(wsId, container) {
+    if (coachUiState.loading) return;
+    coachUiState.loading = true;
+    coachUiState.loadedWs = wsId;
+    try {
+      const res = await fetch(`/api/coach/state?workspace=${encodeURIComponent(wsId)}`, { cache: "no-store" });
+      if (res.ok) {
+        const json = await res.json();
+        if (json && json.ok) coachUiState.data = json;
+      }
+    } catch {
+      /* offline static fallback */
+    } finally {
+      coachUiState.loading = false;
+      if (container && reportState.tab === "account") renderReports(container);
+    }
+  }
+
   function renderReports(container) {
-    setBreadcrumb([{ label: reportState.tab === "account" ? "Account Audit & Predictions" : "Content Strategy Audit", route: "reports" }]);
+    setBreadcrumb([{ label: reportState.tab === "account" ? "Account Audit & Self-Calibrating Coach" : "Content Strategy Audit", route: "reports" }]);
     const allRows = getWorkspaceRows();
     const creators = getWorkspaceCreators();
     const socials = getWorkspaceSocials();
@@ -2909,10 +2936,14 @@
     const tabBarHtml = `
       <div class="vs-tabs vs-mb-12" role="tablist" aria-label="Reports Views">
         <button type="button" role="tab" class="vs-tab ${reportState.tab === "strategy" ? "active" : ""}" data-rep-main-tab="strategy" aria-selected="${reportState.tab === "strategy"}">Content Strategy Audit</button>
-        <button type="button" role="tab" class="vs-tab ${reportState.tab === "account" ? "active" : ""}" data-rep-main-tab="account" aria-selected="${reportState.tab === "account"}">Account Audit (0–100) &amp; Predictions</button>
+        <button type="button" role="tab" class="vs-tab ${reportState.tab === "account" ? "active" : ""}" data-rep-main-tab="account" aria-selected="${reportState.tab === "account"}">🧠 Account Audit &amp; Self-Calibrating Coach</button>
       </div>`;
 
     if (reportState.tab === "account") {
+      const activeWsId = activeWorkspace().id;
+      if (coachUiState.loadedWs !== activeWsId && !coachUiState.loading) {
+        refreshCoachState(activeWsId, container);
+      }
       const ownedVideos = getOwnedVideosList();
       const targetOptions = [];
       if (socials.length) {
@@ -3117,15 +3148,182 @@
             `}
           </section>
 
+          <!-- Self-Calibrating Predictive Coach & Day-1 Blind Backtest Console -->
+          ${(() => {
+            const cData = coachUiState.data || {};
+            const calM = cData.calibrationMetrics || {};
+            const cMem = cData.coachMemory || {};
+            const cPreds = Array.isArray(cData.predictions) ? cData.predictions : [];
+            const cPms = Array.isArray(cData.postMortems) ? cData.postMortems : [];
+            const pmByPred = new Map(cPms.map((pm) => [pm.predictionId, pm]));
+            const lifts = Object.entries(cMem.componentLifts || {})
+              .filter(([, v]) => v && v.count >= 1)
+              .sort((a, b) => Math.abs((b[1].shrunkLift || 1) - 1) - Math.abs((a[1].shrunkLift || 1) - 1))
+              .slice(0, 8);
+            const rules = Array.isArray(cMem.learnedRules) ? cMem.learnedRules : [];
+            return `
+          <section class="vs-card-box vs-stack-md" id="vs-coach-console">
+            <div class="vs-row-between vs-wrap">
+              <div>
+                <div class="vs-row-gap-xs vs-wrap">
+                  <span class="vs-eyebrow">Closed-Loop Learning Coach</span>
+                  <span class="vs-pill ${Number(cMem.policyVersion || 0) > 0 ? "vs-pill-green" : "vs-pill-neutral"}">Policy v${esc(String(cMem.policyVersion || 0))}</span>
+                  <span class="vs-pill vs-pill-blue">Bias Multiplier: ${esc(String(cMem.viewsBiasMultiplier || 1.0))}×</span>
+                </div>
+                <h2 class="vs-h2 vs-mt-4">Self-Calibrating Predictive Coach &amp; Blind Backtest</h2>
+                <p class="vs-muted-sm vs-mt-4">Locks blind multi-metric predictions before outcomes are known, compares them against real post-publish metrics, runs unbiased causal post-mortems, and updates your personal coaching rules automatically.</p>
+              </div>
+              <div class="vs-row-gap-xs vs-wrap">
+                <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-coach-backtest-btn" ${coachUiState.backtesting ? "disabled" : ""}>
+                  ${coachUiState.backtesting ? "⏳ Running Day-1 Blind Backtest…" : "⚡ Run Day-1 Blind Backtest (12 Videos)"}
+                </button>
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-coach-automatch-btn" ${coachUiState.autoMatching ? "disabled" : ""}>
+                  ${coachUiState.autoMatching ? "Matching…" : "↻ Auto-Match Synced Socials"}
+                </button>
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-pred-go-analyzer">Open Reel Analyzer →</button>
+              </div>
+            </div>
+
+            <div class="vs-kpi-grid">
+              <div class="vs-kpi-card">
+                <div class="vs-kpi-label">Calibration Score</div>
+                <div class="vs-kpi-val">${calM.calibrationScore != null ? `${esc(String(calM.calibrationScore))}/100` : "—"}</div>
+                <div class="vs-kpi-sub">${esc(String(calM.totalEvaluated || 0))} of ${esc(String(calM.totalLocked || 0))} locked evaluated</div>
+              </div>
+              <div class="vs-kpi-card">
+                <div class="vs-kpi-label">P25–P75 Hit Rate</div>
+                <div class="vs-kpi-val">${calM.intervalHitRatePct != null ? `${esc(String(calM.intervalHitRatePct))}%` : "—"}</div>
+                <div class="vs-kpi-sub">Actual views inside blind range</div>
+              </div>
+              <div class="vs-kpi-card">
+                <div class="vs-kpi-label">Directional Bias</div>
+                <div class="vs-kpi-val">${calM.totalEvaluated ? `${calM.signedBiasPct >= 0 ? "+" : ""}${esc(String(calM.signedBiasPct))}%` : "—"}</div>
+                <div class="vs-kpi-sub">${esc(calM.signedBiasLabel || "Run backtest to calibrate")}</div>
+              </div>
+              <div class="vs-kpi-card">
+                <div class="vs-kpi-label">Learned Playbook Rules</div>
+                <div class="vs-kpi-val">${esc(String(rules.length))}</div>
+                <div class="vs-kpi-sub">Active in Reel Analyzer &amp; Coach</div>
+              </div>
+            </div>
+
+            ${(lifts.length || rules.length) ? `
+              <div class="vs-split-2">
+                <div class="vs-subcard vs-stack-xs">
+                  <div class="vs-eyebrow">Bayesian Component Lifts (Prior-Shrunk · Anti-Overfit)</div>
+                  ${lifts.length ? `
+                    <div class="vs-chip-row vs-mt-4">
+                      ${lifts.map(([k, v]) => {
+                        const liftVal = Number(v.shrunkLift || 1.0);
+                        const cls = liftVal >= 1.12 ? "vs-pill-green" : liftVal <= 0.88 ? "vs-pill-amber" : "vs-pill-neutral";
+                        return `<span class="vs-pill ${cls}">${esc(k)}: <strong>${liftVal.toFixed(2)}×</strong> (n=${esc(String(v.count))})</span>`;
+                      }).join("")}
+                    </div>
+                  ` : `<div class="vs-muted-xs">Evaluate outcomes to populate component lift multipliers.</div>`}
+                </div>
+                <div class="vs-subcard vs-stack-xs">
+                  <div class="vs-eyebrow">Active Learned Creator Coaching Rules (Policy v${esc(String(cMem.policyVersion || 0))})</div>
+                  ${rules.length ? `
+                    <div class="vs-stack-xs vs-mt-4">
+                      ${rules.slice(0, 5).map((r) => `
+                        <div class="vs-muted-xs">
+                          <span class="vs-pill ${r.confidence === "high" ? "vs-pill-green" : "vs-pill-blue"}">${esc(r.confidence || "med")} · n=${esc(String(r.count || 1))}</span>
+                          <strong>${esc(r.condition)}</strong> → ${esc(r.adjustment)}
+                        </div>
+                      `).join("")}
+                    </div>
+                  ` : `<div class="vs-muted-xs">No learned rules yet. Run Day-1 Blind Backtest to bootstrap Policy v1 immediately.</div>`}
+                </div>
+              </div>
+            ` : ""}
+
+            ${cPreds.length ? `
+              <div class="vs-table-wrap">
+                <table class="vs-table">
+                  <thead>
+                    <tr>
+                      <th>Locked Blind Snapshot</th>
+                      <th>Blind Forecast (P25–P50–P75)</th>
+                      <th>Actual Multi-Metric Outcome</th>
+                      <th>Calibration &amp; Causal Post-Mortem</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${cPreds.slice(0, 20).map((cp) => {
+                      const bs = cp.blindSnapshot || {};
+                      const pmMetrics = bs.predictedMetrics || {};
+                      const lo = cp.latestOutcome || null;
+                      const cal = cp.calibration || null;
+                      const pmDoc = pmByPred.get(cp.predictionId) || null;
+                      const dirCls = cal ? (cal.outcomeDirection === "calibrated_hit" ? "vs-pill-green" : cal.outcomeDirection === "underpredicted" ? "vs-pill-blue" : "vs-pill-amber") : "vs-pill-neutral";
+                      return `
+                        <tr>
+                          <td>
+                            <strong>${esc(bs.title || "Untitled Reel")}</strong>
+                            <div class="vs-muted-xs">
+                              ${bs.isBacktest ? "⚡ Backtest · " : "🔒 Blind · "}Score ${esc(String(bs.overallScore ?? "—"))}/100 · ${esc(bs.analysisMode || "organic")} · goal: ${esc(bs.conversionGoal || "balanced")}
+                            </div>
+                            <div class="vs-muted-xs">${esc(bs.contentComponents?.hookType || "")} · ${esc(bs.contentComponents?.durationBand || "")} · Policy v${esc(String(bs.policyVersion || 0))}</div>
+                          </td>
+                          <td>
+                            <strong>${esc(fmtNum(pmMetrics.viewsP25 || 0))} – ${esc(fmtNum(pmMetrics.viewsP75 || 0))}</strong>
+                            <div class="vs-muted-xs">P50: ${esc(fmtNum(pmMetrics.viewsP50 || 0))} · ER ${esc(String(pmMetrics.engRatePct || 0))}% · Follows: ${esc(pmMetrics.followConversionTier || "—")}</div>
+                          </td>
+                          <td>
+                            ${lo ? `
+                              <strong>${esc(fmtNum(lo.views || 0))} views</strong> <span class="vs-pill vs-pill-neutral">${esc(lo.horizon || "7d")}</span>
+                              <div class="vs-muted-xs">❤️ ${esc(fmtNum(lo.likes || 0))} · 💬 ${esc(fmtNum(lo.comments || 0))} · ↗ ${esc(fmtNum(lo.shares || 0))} · 🔖 ${esc(fmtNum(lo.saves || 0))} · +${esc(fmtNum(lo.follows || 0))} flw (${esc(String(lo.engRatePct || 0))}% ER)</div>
+                            ` : `
+                              <div class="vs-row-gap-xs">
+                                <input type="number" min="0" class="vs-input vs-input-sm" style="width:92px;" data-coach-views="${esc(cp.predictionId)}" placeholder="Views…" />
+                                <input type="number" min="0" class="vs-input vs-input-sm" style="width:72px;" data-coach-likes="${esc(cp.predictionId)}" placeholder="Likes" />
+                                <select class="vs-select vs-select-sm" data-coach-horizon="${esc(cp.predictionId)}" style="width:68px;">
+                                  <option value="24h">24h</option>
+                                  <option value="72h">72h</option>
+                                  <option value="7d" selected>7d</option>
+                                  <option value="28d">28d</option>
+                                </select>
+                                <button type="button" class="vs-btn vs-btn-primary vs-btn-xs" data-coach-log-outcome="${esc(cp.predictionId)}">Save</button>
+                              </div>
+                            `}
+                          </td>
+                          <td>
+                            ${cal ? `
+                              <span class="vs-pill ${dirCls}">${esc(cal.outcomeDirection || "evaluated")} (${esc(String(cal.liftVsForecast || 1))}×)</span>
+                              ${pmDoc ? `
+                                <div class="vs-muted-xs vs-mt-4"><strong>Cause:</strong> ${esc(String(pmDoc.primaryCause || "").replace(/_/g, " "))}</div>
+                                <div class="vs-muted-xs">${esc(String(pmDoc.diagnosis || "").slice(0, 140))}</div>
+                              ` : ""}
+                            ` : `<span class="vs-pill vs-pill-neutral">Awaiting Actuals</span>`}
+                          </td>
+                          <td>
+                            <div class="vs-row-gap-xs">
+                              ${lo ? `<button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-coach-run-pm="${esc(cp.predictionId)}" ${coachUiState.runningPmId === cp.predictionId ? "disabled" : ""}>${coachUiState.runningPmId === cp.predictionId ? "…" : "↻ Post-Mortem"}</button>` : ""}
+                              <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-danger-text" data-coach-del="${esc(cp.predictionId)}" title="Delete blind prediction">✕</button>
+                            </div>
+                          </td>
+                        </tr>`;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>
+            ` : `
+              <div class="vs-empty-inline">
+                No locked blind predictions yet. Click <strong>⚡ Run Day-1 Blind Backtest (12 Videos)</strong> above to calibrate your personal Coach Policy v1 immediately, or lock a blind prediction from <strong>Reel Analyzer</strong>.
+              </div>
+            `}
+          </section>`;
+          })()}
+
           <section class="vs-card-box vs-stack-md">
             <div class="vs-row-between vs-wrap">
               <div>
-                <div class="vs-eyebrow">Feedback Loop</div>
-                <h2 class="vs-h2 vs-mt-4">Predicted vs. Actual Performance Tracker</h2>
-                <p class="vs-muted-sm vs-mt-4">Compare pre-post Reel Analyzer forecasts against real synced views to calibrate your creative judgment.</p>
+                <div class="vs-eyebrow">Quick Local Log</div>
+                <h2 class="vs-h2 vs-mt-4">Manual Prediction Notes</h2>
+                <p class="vs-muted-sm vs-mt-4">Quick browser-side scratchpad for manual pre-post forecasts.</p>
               </div>
               <div class="vs-row-gap-xs">
-                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-pred-go-analyzer">Open Reel Analyzer →</button>
                 <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-pred-add-btn">+ Log Prediction</button>
               </div>
             </div>
@@ -3259,6 +3457,97 @@
         updateStudioState({ predictions: cur.predictions.filter((p) => p.id !== id) });
         toast("Prediction removed");
         renderReports(container);
+      }));
+
+      // Self-Calibrating Coach event handlers
+      container.querySelector("#vs-coach-backtest-btn")?.addEventListener("click", async () => {
+        coachUiState.backtesting = true;
+        renderReports(container);
+        try {
+          const res = await apiPost("/api/coach/backtest", { workspaceId: activeWorkspace().id, maxVideos: 12, useLlm: false });
+          toast(res.message || `Backtest complete (Policy v${res.policyVersion || 1})`, "success");
+          coachUiState.loadedWs = null;
+          await refreshCoachState(activeWorkspace().id, container);
+        } catch (err) {
+          toast(err.message || "Blind backtest failed", "error");
+        } finally {
+          coachUiState.backtesting = false;
+          renderReports(container);
+        }
+      });
+
+      container.querySelector("#vs-coach-automatch-btn")?.addEventListener("click", async () => {
+        coachUiState.autoMatching = true;
+        renderReports(container);
+        try {
+          const res = await apiPost("/api/coach/predictions/auto-match", { workspaceId: activeWorkspace().id, useLlm: false });
+          toast(res.matchedCount ? `Matched ${res.matchedCount} prediction(s) against synced socials & ran post-mortems!` : `Scanned ${res.ownedVideosScanned || 0} synced videos — no new matches found.`, res.matchedCount ? "success" : "info");
+          coachUiState.loadedWs = null;
+          await refreshCoachState(activeWorkspace().id, container);
+        } catch (err) {
+          toast(err.message || "Auto-match failed", "error");
+        } finally {
+          coachUiState.autoMatching = false;
+          renderReports(container);
+        }
+      });
+
+      container.querySelectorAll("[data-coach-log-outcome]").forEach((btn) => btn.addEventListener("click", async () => {
+        const pid = btn.getAttribute("data-coach-log-outcome");
+        const vInp = container.querySelector(`[data-coach-views="${CSS.escape(pid)}"]`);
+        const lInp = container.querySelector(`[data-coach-likes="${CSS.escape(pid)}"]`);
+        const hSel = container.querySelector(`[data-coach-horizon="${CSS.escape(pid)}"]`);
+        const views = Number(vInp?.value || 0);
+        if (!views || views < 0) {
+          toast("Enter actual views first.", "error");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await apiPost("/api/coach/predictions/outcome", {
+            workspaceId: activeWorkspace().id,
+            predictionId: pid,
+            horizon: hSel?.value || "7d",
+            actuals: { views, likes: Number(lInp?.value || 0) },
+            autoPostMortem: true,
+            useLlm: false,
+          });
+          toast("Recorded actual outcome & updated Self-Calibrating Coach Policy!", "success");
+          coachUiState.loadedWs = null;
+          await refreshCoachState(activeWorkspace().id, container);
+        } catch (err) {
+          toast(err.message || "Failed saving outcome", "error");
+          btn.disabled = false;
+        }
+      }));
+
+      container.querySelectorAll("[data-coach-run-pm]").forEach((btn) => btn.addEventListener("click", async () => {
+        const pid = btn.getAttribute("data-coach-run-pm");
+        coachUiState.runningPmId = pid;
+        renderReports(container);
+        try {
+          await apiPost("/api/coach/post-mortem", { workspaceId: activeWorkspace().id, predictionId: pid, useLlm: true });
+          toast("Causal error-attribution post-mortem updated & coach memory calibrated!", "success");
+          coachUiState.loadedWs = null;
+          await refreshCoachState(activeWorkspace().id, container);
+        } catch (err) {
+          toast(err.message || "Post-mortem failed", "error");
+        } finally {
+          coachUiState.runningPmId = null;
+          renderReports(container);
+        }
+      }));
+
+      container.querySelectorAll("[data-coach-del]").forEach((btn) => btn.addEventListener("click", async () => {
+        const pid = btn.getAttribute("data-coach-del");
+        try {
+          await fetch(`/api/coach/predictions/${encodeURIComponent(pid)}?workspace=${encodeURIComponent(activeWorkspace().id)}`, { method: "DELETE" });
+          toast("Blind prediction removed");
+          coachUiState.loadedWs = null;
+          await refreshCoachState(activeWorkspace().id, container);
+        } catch (err) {
+          toast(err.message || "Delete failed", "error");
+        }
       }));
       return;
     }
@@ -6335,9 +6624,22 @@
               </div>
               <div class="vs-row-gap-xs vs-wrap">
                 <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm" id="vs-az-upload-v2">↑ Upload Draft v${versions.length + 1} to Compare</button>
-                <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-az-save-pred" ${predRange ? "" : "title='Saves score and forecast to Reports tracker'"}>★ Save Prediction to Tracker</button>
+                <button type="button" class="vs-btn vs-btn-primary vs-btn-sm" id="vs-az-save-pred" ${predRange ? "" : "title='Locks immutable blind multi-metric prediction into Self-Calibrating Coach'"}>🔒 Lock Blind Prediction to Coach</button>
               </div>
             </div>
+
+            ${(() => {
+              const cm = activeDraft.coachMemoryMeta || null;
+              if (!cm || Number(cm.policyVersion || 0) <= 0) return "";
+              return `
+                <div class="vs-subcard vs-row-between vs-wrap" style="border-color:var(--green,#15803d);">
+                  <div class="vs-row-gap-xs vs-wrap">
+                    <span class="vs-pill vs-pill-green">🧠 Self-Calibrating Coach Policy v${esc(String(cm.policyVersion))} Active</span>
+                    <span class="vs-muted-xs">Calibrated from <strong>${esc(String(cm.evaluatedCount || 0))}</strong> outcome post-mortems · <strong>${esc(String(cm.ruleCount || 0))}</strong> learned rules · Bias multiplier <strong>${esc(String(cm.viewsBiasMultiplier || 1.0))}×</strong></span>
+                  </div>
+                  ${cm.calibrationScore != null ? `<span class="vs-pill vs-pill-blue">Coach Accuracy: ${esc(String(cm.calibrationScore))}/100</span>` : ""}
+                </div>`;
+            })()}
 
             ${versions.length > 1 ? `
               <div class="vs-row-gap-xs vs-wrap">
@@ -7325,9 +7627,37 @@
       startNewUpload(activeDraft.draftId, activeDraft.title || "");
     });
 
-    container.querySelector("#vs-az-save-pred")?.addEventListener("click", () => {
+    container.querySelector("#vs-az-save-pred")?.addEventListener("click", async () => {
       if (!activeDraft || !analysis) return;
       const pr = analysis.predictedViewsRange || {};
+      const wsId = activeWorkspace().id;
+      try {
+        const res = await apiPost("/api/coach/predictions/lock", {
+          workspaceId: wsId,
+          draftId: activeDraft.draftId,
+          shortCode: activeDraft.sourceShortCode || "",
+          version: activeVersionObj.version || 1,
+          title: `${activeDraft.title || "Untitled Draft"} (v${activeVersionObj.version || 1})`,
+          analysisMode: activeDraft.analysisMode || analysis.analysisMode || "organic",
+          conversionGoal: activeDraft.conversionGoal || analysis.conversionGoal || "balanced",
+          overallScore: Number(analysis.overallScore ?? 0),
+          scores: analysis.scores || {},
+          conversionSignals: analysis.conversionSignals || null,
+          predictedViewsRange: pr,
+          transcript: activeDraft.transcript || "",
+          scriptHint: activeDraft.scriptHint || "",
+          duration: activeDraft.meta?.duration || activeVersionObj.duration || 0,
+          analysis,
+          nicheBenchmarks: activeDraft.nicheBenchmarks || null,
+        });
+        if (res && res.ok) {
+          coachUiState.loadedWs = null;
+          toast("🔒 Locked immutable blind prediction to Self-Calibrating Coach (Reports → Account Audit & Coach)!", "success");
+          return;
+        }
+      } catch {
+        /* fallback to local studio state when offline */
+      }
       const cur = getStudioState();
       const entry = {
         id: "pred_" + Date.now(),
@@ -7345,7 +7675,7 @@
         actualViews: null,
       };
       updateStudioState({ predictions: [entry, ...cur.predictions] });
-      toast("Saved prediction to Reports → Account Audit & Predictions", "success");
+      toast("Saved prediction locally to Reports → Account Audit & Coach", "success");
     });
 
     container.querySelectorAll("[data-az-copy-hook]").forEach((btn) => btn.addEventListener("click", () => {
