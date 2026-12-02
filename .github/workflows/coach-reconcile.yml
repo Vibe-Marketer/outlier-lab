@@ -1,0 +1,57 @@
+name: Coach Autopilot Reconcile
+
+on:
+  schedule:
+    # Backup trigger every 6 hours at :15 UTC (offset from Vercel Cron at :00 UTC).
+    - cron: "15 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      workspace:
+        description: Optional single workspaceId to reconcile (leave empty for all configured workspaces)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coach-reconcile
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger Cloud Coach Autopilot Reconciliation
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          WORKSPACE_ID: ${{ inputs.workspace }}
+        run: |
+          if [ -z "${CRON_SECRET}" ]; then
+            echo "::notice::CRON_SECRET repository secret is not configured; relying on Vercel Cron."
+            exit 0
+          fi
+
+          URL="https://outlier.aisimple.co/api/cron/coach-reconcile"
+          if [ -n "${WORKSPACE_ID}" ]; then
+            if ! [[ "${WORKSPACE_ID}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]; then
+              echo "::error::Invalid workspace ID: ${WORKSPACE_ID}"
+              exit 1
+            fi
+            URL="${URL}?workspace=${WORKSPACE_ID}"
+          fi
+
+          HTTP_CODE=$(curl -sS -o response.json -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d '{}' \
+            "${URL}")
+
+          cat response.json
+          echo ""
+          if [ "${HTTP_CODE}" -ne 200 ]; then
+            echo "::error::Coach reconcile returned HTTP ${HTTP_CODE}"
+            exit 1
+          fi

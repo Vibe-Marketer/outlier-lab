@@ -5,7 +5,7 @@ import { createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ALLOWED_EMAILS, CANONICAL_ORIGIN, CLERK_FRONTEND, isApprovedVideoTeamRequest } from './auth.js';
+import { ALLOWED_EMAILS, CANONICAL_ORIGIN, CLERK_FRONTEND, isApprovedVideoTeamRequest, verifyCronSecret } from './auth.js';
 import {
   ANTI_SLOP_CRAFT_STANDARD,
   AiConfigError,
@@ -61,13 +61,14 @@ import {
   saveDurableDoc,
 } from './bridge-store.js';
 import { generateBridgeScript, getBridgeScriptInfo } from './bridge-script.js';
-import { buildGroundingPacket } from './niche-engine.js';
+import { buildGroundingPacket, normalizeWorkspaceId } from './niche-engine.js';
 import {
   autoMatchSyncedOutcomes,
   deletePrediction as deleteCoachPrediction,
   formatCoachMemoryForPrompt,
   getCoachState,
   lockBlindPrediction,
+  reconcileAllWorkspaces,
   recordActualOutcome,
   runBlindBacktest,
   runPostMortem,
@@ -939,21 +940,53 @@ app.post('/api/media/settings', async (req, res) => {
 
 // ───────────────────────── Grounded Niche & Peer-Cohort Benchmarks (Cloud-Native JS) ─────────────────────────
 
+function parseStrictCoachWorkspaceId(raw) {
+  return normalizeWorkspaceId(raw, { strict: true, fallback: 'aisimple' });
+}
+
+function parseCoachRequestBody(req) {
+  if (req.body === undefined || req.body === null) return {};
+  if (typeof req.body !== 'object' || Array.isArray(req.body)) {
+    const err = new Error('Invalid request body: expected a JSON object.');
+    err.statusCode = 400;
+    err.code = 'invalid_payload';
+    throw err;
+  }
+  return req.body;
+}
+
+function sendCoachError(res, err, fallbackMessage, fallbackStatus = 500) {
+  const status = Number.isInteger(err?.statusCode) ? err.statusCode : fallbackStatus;
+  res.set('Cache-Control', 'no-store');
+  return res.status(status).json({
+    ok: false,
+    ...(err?.code ? { code: err.code } : {}),
+    message: String(err?.message || fallbackMessage),
+  });
+}
+
 app.get('/api/niche/benchmarks', async (req, res) => {
   try {
-    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const rawWs = req.query.workspace !== undefined ? req.query.workspace : req.query.workspaceId;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
+    const rawFollowers = Number(req.query.myFollowers);
+    const rawHalfLife = Number(req.query.halfLifeDays);
     const pkt = await buildGroundingPacket({
       workspaceId: wsId,
-      topicHint: String(req.query.topic || ''),
-      analysisMode: String(req.query.mode || req.query.analysisMode || 'organic'),
-      conversionGoal: String(req.query.goal || req.query.conversionGoal || 'balanced'),
-      myFollowers: Number(req.query.myFollowers || 0) || 0,
-      halfLifeDays: Number(req.query.halfLifeDays || 30) || 30,
+      topicHint: typeof req.query.topic === 'string' ? req.query.topic : '',
+      analysisMode: typeof (req.query.mode ?? req.query.analysisMode) === 'string'
+        ? String(req.query.mode ?? req.query.analysisMode)
+        : 'organic',
+      conversionGoal: typeof (req.query.goal ?? req.query.conversionGoal) === 'string'
+        ? String(req.query.goal ?? req.query.conversionGoal)
+        : 'balanced',
+      myFollowers: Number.isFinite(rawFollowers) && rawFollowers >= 0 ? rawFollowers : 0,
+      halfLifeDays: Number.isFinite(rawHalfLife) && rawHalfLife > 0 ? rawHalfLife : 30,
     });
     res.set('Cache-Control', 'no-store');
     res.json(pkt);
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Failed computing niche benchmarks') });
+    return sendCoachError(res, err, 'Failed computing niche benchmarks', 500);
   }
 });
 
@@ -961,18 +994,20 @@ app.get('/api/niche/benchmarks', async (req, res) => {
 
 app.get('/api/coach/state', async (req, res) => {
   try {
-    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const rawWs = req.query.workspace !== undefined ? req.query.workspace : req.query.workspaceId;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
     const state = await getCoachState(wsId);
     res.set('Cache-Control', 'no-store');
     res.json(state);
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading coach state') });
+    return sendCoachError(res, err, 'Failed loading coach state', 500);
   }
 });
 
 app.get('/api/coach/predictions', async (req, res) => {
   try {
-    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
+    const rawWs = req.query.workspace !== undefined ? req.query.workspace : req.query.workspaceId;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
     const state = await getCoachState(wsId);
     const predictions = Array.isArray(state?.predictions) ? state.predictions : [];
     res.set('Cache-Control', 'no-store');
@@ -981,30 +1016,39 @@ app.get('/api/coach/predictions', async (req, res) => {
       workspaceId: wsId,
       predictions,
       count: predictions.length,
-      stats: state?.stats || null,
+      calibrationMetrics: state?.calibrationMetrics || null,
+      stats: state?.calibrationMetrics || null,
     });
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Failed loading coach predictions') });
+    return sendCoachError(res, err, 'Failed loading coach predictions', 500);
   }
 });
 
 app.post('/api/coach/predictions/lock', async (req, res) => {
   try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const body = parseCoachRequestBody(req);
+    const rawWs = body.workspaceId !== undefined ? body.workspaceId : body.workspace;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
     const result = await lockBlindPrediction(wsId, body);
+    res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
-    res.status(400).json({ ok: false, message: String(err?.message || 'Failed locking blind prediction') });
+    return sendCoachError(res, err, 'Failed locking blind prediction', 400);
   }
 });
 
 app.post('/api/coach/predictions/outcome', async (req, res) => {
   try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
-    const predId = String(body.predictionId || '').trim();
-    if (!predId) return res.status(400).json({ ok: false, message: 'Provide a predictionId.' });
+    const body = parseCoachRequestBody(req);
+    const rawWs = body.workspaceId !== undefined ? body.workspaceId : body.workspace;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
+    const predId = typeof body.predictionId === 'string' ? body.predictionId.trim() : '';
+    if (!predId) {
+      return res.status(400).json({ ok: false, code: 'missing_prediction_id', message: 'Provide a predictionId.' });
+    }
+    if (body.actuals !== undefined && (!body.actuals || typeof body.actuals !== 'object' || Array.isArray(body.actuals))) {
+      return res.status(400).json({ ok: false, code: 'invalid_actuals', message: 'actuals must be a JSON object.' });
+    }
     let callLlmJsonFn = null;
     if (body.useLlm) {
       const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
@@ -1018,29 +1062,46 @@ app.post('/api/coach/predictions/outcome', async (req, res) => {
       autoPostMortem: body.autoPostMortem !== false,
       callLlmJsonFn,
     });
+    res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
-    res.status(400).json({ ok: false, message: String(err?.message || 'Failed recording actual outcome') });
+    return sendCoachError(res, err, 'Failed recording actual outcome', 400);
   }
 });
 
 app.post('/api/coach/predictions/auto-match', async (req, res) => {
   try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
-    const result = await autoMatchSyncedOutcomes(wsId, Array.isArray(body.ownedVideos) ? body.ownedVideos : null);
+    const body = parseCoachRequestBody(req);
+    const rawWs = body.workspaceId !== undefined ? body.workspaceId : body.workspace;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
+    if (body.ownedVideos !== undefined && body.ownedVideos !== null && !Array.isArray(body.ownedVideos)) {
+      return res.status(400).json({ ok: false, code: 'invalid_owned_videos', message: 'ownedVideos must be an array.' });
+    }
+    const rawNowSec = Number(body.nowSec);
+    const result = await autoMatchSyncedOutcomes(
+      wsId,
+      Array.isArray(body.ownedVideos) ? body.ownedVideos : null,
+      {
+        ...(Number.isFinite(rawNowSec) && rawNowSec > 0 ? { nowSec: rawNowSec } : {}),
+        multiHorizon: body.multiHorizon !== false,
+      }
+    );
+    res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Failed auto-matching outcomes') });
+    return sendCoachError(res, err, 'Failed auto-matching outcomes', 500);
   }
 });
 
 app.post('/api/coach/post-mortem', async (req, res) => {
   try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
-    const predId = String(body.predictionId || '').trim();
-    if (!predId) return res.status(400).json({ ok: false, message: 'Provide a predictionId.' });
+    const body = parseCoachRequestBody(req);
+    const rawWs = body.workspaceId !== undefined ? body.workspaceId : body.workspace;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
+    const predId = typeof body.predictionId === 'string' ? body.predictionId.trim() : '';
+    if (!predId) {
+      return res.status(400).json({ ok: false, code: 'missing_prediction_id', message: 'Provide a predictionId.' });
+    }
     let callLlmJsonFn = null;
     if (body.useLlm !== false) {
       const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
@@ -1050,34 +1111,125 @@ app.post('/api/coach/post-mortem', async (req, res) => {
       };
     }
     const result = await runPostMortem(wsId, predId, { callLlmJsonFn });
+    res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
-    res.status(400).json({ ok: false, message: String(err?.message || 'Failed running causal post-mortem') });
+    return sendCoachError(res, err, 'Failed running causal post-mortem', 400);
   }
 });
 
 app.post('/api/coach/backtest', async (req, res) => {
   try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
+    const body = parseCoachRequestBody(req);
+    const rawWs = body.workspaceId !== undefined ? body.workspaceId : body.workspace;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
+    if (body.rows !== undefined && body.rows !== null && !Array.isArray(body.rows)) {
+      return res.status(400).json({ ok: false, code: 'invalid_rows', message: 'rows must be an array.' });
+    }
     const result = await runBlindBacktest(wsId, {
       rows: Array.isArray(body.rows) ? body.rows : null,
-      maxVideos: Number(body.maxVideos || 12) || 12,
+      maxVideos: body.maxVideos,
     });
+    res.set('Cache-Control', 'no-store');
     res.status(result.ok ? 200 : 400).json(result);
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Blind backtest failed') });
+    return sendCoachError(res, err, 'Blind backtest failed', 500);
   }
 });
 
 app.delete('/api/coach/predictions/:id', async (req, res) => {
   try {
-    const wsId = safeWorkspaceId(req.query.workspace || req.query.workspaceId || 'aisimple');
-    const removed = await deleteCoachPrediction(wsId, req.params.id);
-    res.json({ ok: removed, predictionId: req.params.id });
+    const rawWs =
+      req.query.workspace !== undefined
+        ? req.query.workspace
+        : req.query.workspaceId !== undefined
+          ? req.query.workspaceId
+          : req.body?.workspaceId !== undefined
+            ? req.body.workspaceId
+            : req.body?.workspace;
+    const wsId = parseStrictCoachWorkspaceId(rawWs);
+    const predId = String(req.params.id || '').trim();
+    if (!predId) {
+      return res.status(400).json({ ok: false, code: 'missing_prediction_id', message: 'Provide a predictionId.' });
+    }
+    const removed = await deleteCoachPrediction(wsId, predId);
+    res.set('Cache-Control', 'no-store');
+    if (!removed) {
+      return res.status(404).json({ ok: false, code: 'prediction_not_found', predictionId: predId, message: 'Prediction not found.' });
+    }
+    return res.json({ ok: true, predictionId: predId, workspaceId: wsId });
   } catch (err) {
-    res.status(500).json({ ok: false, message: String(err?.message || 'Failed deleting prediction') });
+    return sendCoachError(res, err, 'Failed deleting prediction', 500);
   }
+});
+
+// ───────────────────────── Scheduled Coach Autopilot Cron (Fail-Closed CRON_SECRET) ─────────────────────────
+
+app.all('/api/cron/coach-reconcile', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    res.set('Allow', 'GET, POST');
+    return res.status(405).json({ ok: false, code: 'method_not_allowed', message: 'Only GET and POST are allowed.' });
+  }
+  const configuredCronSecret =
+    process.env.CRON_SECRET !== undefined ? process.env.CRON_SECRET : getEnvValue('CRON_SECRET');
+  const cronAuth = verifyCronSecret(req, { CRON_SECRET: configuredCronSecret });
+  if (!cronAuth.ok) {
+    return res.status(cronAuth.status).json({
+      ok: false,
+      code: cronAuth.code,
+      message: cronAuth.message,
+    });
+  }
+
+  try {
+    const body = req.method === 'POST' ? parseCoachRequestBody(req) : {};
+    let workspaces = null;
+    const rawQueryWs = req.query.workspace !== undefined ? req.query.workspace : req.query.workspaceId;
+    if (rawQueryWs !== undefined && rawQueryWs !== '') {
+      workspaces = [parseStrictCoachWorkspaceId(rawQueryWs)];
+    } else if (body.workspaces !== undefined && body.workspaces !== null) {
+      if (!Array.isArray(body.workspaces)) {
+        return res.status(400).json({ ok: false, code: 'invalid_workspaces', message: 'workspaces must be an array of workspace IDs.' });
+      }
+      workspaces = body.workspaces.map((w) => parseStrictCoachWorkspaceId(w));
+    }
+
+    let ownedItemsByWorkspace = null;
+    if (body.ownedVideosByWorkspace !== undefined && body.ownedVideosByWorkspace !== null) {
+      if (typeof body.ownedVideosByWorkspace !== 'object' || Array.isArray(body.ownedVideosByWorkspace)) {
+        return res.status(400).json({ ok: false, code: 'invalid_owned_videos', message: 'ownedVideosByWorkspace must be an object map.' });
+      }
+      ownedItemsByWorkspace = {};
+      for (const [k, v] of Object.entries(body.ownedVideosByWorkspace)) {
+        const safeKey = parseStrictCoachWorkspaceId(k);
+        if (!Array.isArray(v)) {
+          return res.status(400).json({ ok: false, code: 'invalid_owned_videos', message: `ownedVideosByWorkspace["${safeKey}"] must be an array.` });
+        }
+        ownedItemsByWorkspace[safeKey] = v;
+      }
+    }
+
+    const rawNowSec = Number(body.nowSec ?? req.query.nowSec);
+    const config = await loadConfig();
+    const summary = await reconcileAllWorkspaces({
+      workspaces,
+      config,
+      ownedItemsByWorkspace,
+      ...(Number.isFinite(rawNowSec) && rawNowSec > 0 ? { nowSec: rawNowSec } : {}),
+    });
+    return res.json(summary);
+  } catch (err) {
+    return sendCoachError(res, err, 'Coach autopilot reconciliation failed', 500);
+  }
+});
+
+app.use(['/api/coach', '/api/niche', '/api/cron'], (err, _req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
+    res.set('Cache-Control', 'no-store');
+    return res.status(400).json({ ok: false, code: 'malformed_json', message: 'Malformed JSON request body.' });
+  }
+  return next(err);
 });
 
 // ───────────────────────── AI Router & Configuration Routes ─────────────────────────
