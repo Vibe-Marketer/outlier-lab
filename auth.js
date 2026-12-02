@@ -56,7 +56,7 @@ export function returnPath(value) {
 export function loginPage(publishableKey, destination = '/', denied = false) {
   const target = JSON.stringify(returnPath(destination)).replaceAll('<', '\\u003c');
   const key = publishableKey.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
-  const faviconHref = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect width='64' height='64' rx='16' fill='%23ffc71d'/%3E%3Cpath d='M15 49L28.8 19.6C30.1 16.8 33.9 16.8 35.2 19.6L49 49' stroke='%23141414' stroke-width='9.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='44' r='6' fill='%23141414'/%3E%3Ccircle cx='32' cy='9.5' r='3.2' fill='%23141414'/%3E%3C/svg%3E";
+  const faviconHref = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect width='64' height='64' rx='16' fill='%23141414'/%3E%3Ccircle cx='28.5' cy='35.5' r='15' stroke='%23ffc71d' stroke-width='8'/%3E%3Ccircle cx='48.5' cy='15.5' r='7.5' fill='%23ffc71d'/%3E%3C/svg%3E";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · Outlier Lab · AI Simple</title><link rel="icon" type="image/svg+xml" href="${faviconHref}"><meta name="theme-color" content="#ffc71d">
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=Sora:wght@400;500&display=swap" rel="stylesheet">
