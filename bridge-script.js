@@ -126,6 +126,7 @@ final class OutlierBridgeMenuApp: NSObject, NSApplicationDelegate {
         if (caps["ollama"] as? Bool) == true { cliNames.append("Ollama") }
         if (caps["zerodrive"] as? Bool) == true { cliNames.append("ZeroDrive") }
         if (caps["ffmpeg"] as? Bool) == true { cliNames.append("ffmpeg") }
+        if (caps["ytdlp"] as? Bool) == true { cliNames.append("yt-dlp") }
         let cliLine = cliNames.isEmpty ? "None detected yet" : cliNames.joined(separator: " · ")
 
         let headerTitle: String
@@ -370,6 +371,7 @@ function parseArgs(argv) {
     else if (arg === '--restart') out.restart = true;
     else if (arg === '--uninstall') out.uninstall = true;
     else if (arg === '--probe-media' && argv[i + 1]) out.probeMedia = argv[++i];
+    else if (arg === '--scan-capabilities') out.scanCapabilities = true;
   }
   return out;
 }
@@ -711,7 +713,7 @@ async function discoverGeminiCliModels(geminiBin) {
 }
 
 async function scanCapabilities(ollamaUrl) {
-  const [codexBin, claudeBin, geminiBin, ollama, aside, zerodrive, ffmpegBin, ffprobeBin] = await Promise.all([
+  const [codexBin, claudeBin, geminiBin, ollama, aside, zerodrive, ffmpegBin, ffprobeBin, ytdlpBin] = await Promise.all([
     findCommand('codex'),
     findCommand('claude'),
     findCommand('gemini'),
@@ -720,6 +722,7 @@ async function scanCapabilities(ollamaUrl) {
     detectZeroDrive(),
     findCommand('ffmpeg'),
     findCommand('ffprobe'),
+    findCommand('yt-dlp'),
   ]);
   const [codexModels, claudeModels, geminiModels] = await Promise.all([
     discoverCodexModels(codexBin),
@@ -752,6 +755,7 @@ async function scanCapabilities(ollamaUrl) {
     zerodrive,
     ffmpeg: Boolean(ffmpegBin),
     ffprobe: Boolean(ffprobeBin),
+    ytdlp: Boolean(ytdlpBin),
     platform: process.platform,
     arch: process.arch,
     nodeVersion: process.version,
@@ -771,6 +775,7 @@ function detectedLabels(capabilities) {
     'ZeroDrive CLI': capabilities.zerodrive,
     'ffmpeg': capabilities.ffmpeg,
     'ffprobe': capabilities.ffprobe,
+    'yt-dlp': capabilities.ytdlp,
   })
     .filter(([, ok]) => ok)
     .map(([name]) => name);
@@ -1350,6 +1355,120 @@ async function collectBridgeMediaTelemetry(videoPath, capabilities = null) {
   };
 }
 
+const extractBridgeMediaTelemetry = collectBridgeMediaTelemetry;
+
+function sanitizeCookiesBrowser(raw) {
+  const b = String(raw || '').trim().toLowerCase();
+  return /^(chrome|chromium|brave|safari|firefox|edge|opera|vivaldi|arc)$/.test(b) ? b : '';
+}
+
+function isLikelyHtmlOrInvalidMediaBuffer(buf, contentType = '') {
+  const ct = String(contentType || '').toLowerCase();
+  if (
+    ct.includes('text/html') ||
+    ct.includes('application/xhtml') ||
+    ct.includes('application/json') ||
+    ct.startsWith('text/')
+  ) {
+    return true;
+  }
+  if (!buf || buf.length < 1024) return true;
+  const head = buf.subarray(0, Math.min(256, buf.length)).toString('utf8').trim().toLowerCase();
+  if (
+    head.startsWith('<!doctype') ||
+    head.startsWith('<html') ||
+    head.startsWith('<head') ||
+    head.startsWith('<body') ||
+    head.startsWith('<?xml') ||
+    head.startsWith('{"') ||
+    head.includes('<html')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function verifyDownloadedMp4File(filePath) {
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile() || st.size < 1024) return false;
+    const fh = await fs.open(filePath, 'r');
+    try {
+      const sample = Buffer.alloc(Math.min(256, st.size));
+      await fh.read(sample, 0, sample.length, 0);
+      return !isLikelyHtmlOrInvalidMediaBuffer(Buffer.concat([sample, Buffer.alloc(Math.max(0, 1024 - sample.length))]), '');
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function cleanupTempVideoFiles(filePath) {
+  if (!filePath) return;
+  await Promise.all([
+    fs.unlink(filePath).catch(() => {}),
+    fs.unlink(\`\${filePath}.part\`).catch(() => {}),
+    fs.unlink(\`\${filePath}.ytdl\`).catch(() => {}),
+  ]);
+}
+
+async function downloadVideoWithYtDlp(sourceUrl, { cookiesBrowser = '', timeoutMs = 45000 } = {}) {
+  const cleanUrl = String(sourceUrl || '').trim();
+  if (!cleanUrl || !/^https?:\\/\\//i.test(cleanUrl)) {
+    throw new Error('Invalid sourceUrl for yt-dlp download.');
+  }
+  const ytdlpBin = await findCommand('yt-dlp');
+  if (!ytdlpBin) {
+    throw new Error('yt-dlp CLI not found on this machine (install via: brew install yt-dlp).');
+  }
+  const tmpOut = path.join(
+    os.tmpdir(),
+    \`outlier-aside-ytdlp-\${Date.now()}-\${crypto.randomBytes(3).toString('hex')}.mp4\`
+  );
+  const baseArgs = [
+    '-f', 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
+    '--merge-output-format', 'mp4',
+    '--no-playlist',
+    '--no-warnings',
+    '-o', tmpOut,
+    cleanUrl,
+  ];
+  const runOnce = async (extraArgs = []) => {
+    await execFileAsync(ytdlpBin, [...extraArgs, ...baseArgs], {
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+      env: { ...process.env, PATH: ENHANCED_PATH },
+    });
+    const ok = await verifyDownloadedMp4File(tmpOut);
+    if (!ok) {
+      throw new Error('yt-dlp did not produce a valid MP4 file.');
+    }
+  };
+
+  try {
+    await runOnce([]);
+    return { filePath: tmpOut, usedCookiesBrowser: '' };
+  } catch (firstErr) {
+    const safeBrowser = sanitizeCookiesBrowser(cookiesBrowser);
+    await cleanupTempVideoFiles(tmpOut);
+    if (safeBrowser) {
+      try {
+        await runOnce(['--cookies-from-browser', safeBrowser]);
+        return { filePath: tmpOut, usedCookiesBrowser: safeBrowser };
+      } catch (retryErr) {
+        await cleanupTempVideoFiles(tmpOut);
+        const detail = String(retryErr?.stderr || retryErr?.message || firstErr?.stderr || firstErr?.message || 'yt-dlp download failed').trim();
+        throw new Error(\`yt-dlp download failed (including --cookies-from-browser \${safeBrowser}): \${detail.slice(0, 220)}\`);
+      }
+    }
+    const detail = String(firstErr?.stderr || firstErr?.message || 'yt-dlp download failed').trim();
+    throw new Error(\`yt-dlp download failed: \${detail.slice(0, 220)}\`);
+  }
+}
+
 async function executeAsideJob(job, capabilities, conn = {}) {
   const started = Date.now();
   const asideInfo = await detectAside();
@@ -1359,20 +1478,26 @@ async function executeAsideJob(job, capabilities, conn = {}) {
   const p = job?.payload && typeof job.payload === 'object' ? job.payload : {};
   let videoPath = String(p.videoPath || '').trim();
   let videoFetchUrl = String(p.videoDownloadUrl || '').trim();
+  const sourceUrl = String(p.sourceUrl || '').trim();
+  const cookiesBrowser = sanitizeCookiesBrowser(p.cookiesBrowser || '');
+  const requireVideo = Boolean(p.requireVideo);
   let tempVideo = '';
   let loopbackSrv = null;
+  let mediaSource = '';
+  let downloadFailureReason = '';
   const deviceLabel = os.hostname() || 'Local Machine';
 
   try {
     if (videoPath) {
       try {
         await fs.access(videoPath);
+        mediaSource = 'local_path';
       } catch {
         videoPath = '';
       }
     }
-    // Download remote video URL (Outlier Lab cloud media OR ZeroDrive presigned URL) once onto
-    // the local bridge host so BOTH fast <3s ffprobe/ffmpeg telemetry and Aside REPL share it.
+    // 1) Download remote video URL (Outlier Lab cloud media, ZeroDrive presigned URL, or direct CDN MP4)
+    //    Validate content-type & payload so expired CDN HTML/JSON pages cleanly fall through to yt-dlp.
     if (!videoPath && videoFetchUrl && /^https?:\\/\\//i.test(videoFetchUrl) && !videoFetchUrl.startsWith('http://127.0.0.1:')) {
       const isOwnServer = Boolean(conn?.server && conn?.token && videoFetchUrl.startsWith(conn.server));
       try {
@@ -1382,20 +1507,60 @@ async function executeAsideJob(job, capabilities, conn = {}) {
           signal: AbortSignal.timeout(30000),
         });
         if (!dlRes.ok) {
+          downloadFailureReason = \`HTTP \${dlRes.status} from video URL\`;
           if (isOwnServer) throw new Error(\`Failed downloading cloud video media (HTTP \${dlRes.status})\`);
+          videoFetchUrl = '';
         } else {
           const contentLen = Number(dlRes.headers.get('content-length') || 0);
-          if (!contentLen || contentLen <= 250 * 1024 * 1024) {
-            tempVideo = path.join(os.tmpdir(), \`outlier-aside-media-\${Date.now()}-\${crypto.randomBytes(3).toString('hex')}.mp4\`);
-            await fs.writeFile(tempVideo, Buffer.from(await dlRes.arrayBuffer()));
-            videoPath = tempVideo;
+          const contentType = String(dlRes.headers.get('content-type') || '');
+          if (contentLen > 250 * 1024 * 1024) {
+            downloadFailureReason = 'Remote video exceeded 250MB limit';
             videoFetchUrl = '';
+          } else {
+            const buf = Buffer.from(await dlRes.arrayBuffer());
+            if (isLikelyHtmlOrInvalidMediaBuffer(buf, contentType)) {
+              downloadFailureReason = \`Direct video URL returned non-video payload (\${contentType || 'HTML/empty'})\`;
+              if (isOwnServer) throw new Error(downloadFailureReason);
+              videoFetchUrl = '';
+            } else {
+              tempVideo = path.join(os.tmpdir(), \`outlier-aside-media-\${Date.now()}-\${crypto.randomBytes(3).toString('hex')}.mp4\`);
+              await fs.writeFile(tempVideo, buf);
+              videoPath = tempVideo;
+              videoFetchUrl = '';
+              mediaSource = 'direct_url';
+            }
           }
         }
       } catch (dlErr) {
         if (isOwnServer) throw dlErr;
+        downloadFailureReason = String(dlErr?.message || 'Direct video URL download failed').slice(0, 220);
+        videoFetchUrl = '';
       }
     }
+
+    // 2) Fallback: Download full-audio MP4 directly from public Instagram Reel / TikTok / YouTube Short URL via yt-dlp
+    if (!videoPath && sourceUrl && /^https?:\\/\\//i.test(sourceUrl)) {
+      try {
+        const ytRes = await downloadVideoWithYtDlp(sourceUrl, {
+          cookiesBrowser,
+          timeoutMs: 45000,
+        });
+        tempVideo = ytRes.filePath;
+        videoPath = ytRes.filePath;
+        videoFetchUrl = '';
+        mediaSource = ytRes.usedCookiesBrowser ? \`yt-dlp:\${ytRes.usedCookiesBrowser}\` : 'yt-dlp';
+      } catch (ytErr) {
+        const ytMsg = String(ytErr?.message || 'yt-dlp download failed').slice(0, 240);
+        downloadFailureReason = downloadFailureReason ? \`\${downloadFailureReason}; \${ytMsg}\` : ytMsg;
+      }
+    }
+
+    if (requireVideo && !videoPath && !videoFetchUrl) {
+      throw new Error(
+        \`Watch+Listen could not download a playable MP4\${downloadFailureReason ? ': ' + downloadFailureReason : ''}.\`
+      );
+    }
+
     if (!videoFetchUrl && videoPath) {
       loopbackSrv = await serveOneShotLoopbackFile(videoPath);
       videoFetchUrl = loopbackSrv.url;
@@ -1416,7 +1581,7 @@ async function executeAsideJob(job, capabilities, conn = {}) {
     // Run fast (<3s) objective ffprobe/ffmpeg telemetry concurrently with Aside Watch+Listen (zero added wall time!)
     const telemetryPromise =
       hasVideo && videoPath
-        ? collectBridgeMediaTelemetry(videoPath, capabilities).catch(() => null)
+        ? extractBridgeMediaTelemetry(videoPath, capabilities).catch(() => null)
         : Promise.resolve(null);
 
     // Path A (Primary): Deterministic battle-tested Aside REPL script (Gemini 4 Neon + Agentic video understanding)
@@ -1445,14 +1610,16 @@ async function executeAsideJob(job, capabilities, conn = {}) {
         const parsed = JSON.parse(m[1]);
         if (parsed && parsed.ok && parsed.text) {
           const mediaTelemetry = await telemetryPromise;
+          const listenedAudio = hasVideo && (mediaTelemetry ? Boolean(mediaTelemetry.hasAudio) : true);
           return {
             text: String(parsed.text).trim(),
             engine: \`bridge:aside_gemini (\${aiModel} · deterministic-repl on \${deviceLabel})\`,
             latencyMs: Date.now() - started,
             data: {
               watchedVideo: hasVideo,
-              listenedAudio: hasVideo,
-              agenticVideo: enableAgentic,
+              listenedAudio,
+              agenticVideo: hasVideo && enableAgentic,
+              mediaSource,
               transport: 'aside_repl_deterministic',
               deviceName: deviceLabel,
               asideHost: asideHost || 'local',
@@ -1473,9 +1640,12 @@ async function executeAsideJob(job, capabilities, conn = {}) {
       if (!videoPath && videoFetchUrl && /^https?:\\/\\//i.test(videoFetchUrl) && !videoFetchUrl.startsWith('http://127.0.0.1:')) {
         const res = await fetch(videoFetchUrl);
         if (res.ok) {
-          tempVideo = path.join(os.tmpdir(), \`outlier-aside-\${Date.now()}.mp4\`);
-          await fs.writeFile(tempVideo, Buffer.from(await res.arrayBuffer()));
-          videoPath = tempVideo;
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (!isLikelyHtmlOrInvalidMediaBuffer(buf, res.headers.get('content-type') || '')) {
+            tempVideo = path.join(os.tmpdir(), \`outlier-aside-\${Date.now()}.mp4\`);
+            await fs.writeFile(tempVideo, buf);
+            videoPath = tempVideo;
+          }
         }
       }
       const instruction =
@@ -1494,15 +1664,17 @@ async function executeAsideJob(job, capabilities, conn = {}) {
         windowsHide: true,
         env: { ...process.env, PATH: ENHANCED_PATH },
       });
-      const mediaTelemetry = (await telemetryPromise) || (hasVideo && videoPath ? await collectBridgeMediaTelemetry(videoPath, capabilities).catch(() => null) : null);
+      const mediaTelemetry = (await telemetryPromise) || (hasVideo && videoPath ? await extractBridgeMediaTelemetry(videoPath, capabilities).catch(() => null) : null);
+      const listenedAudio = hasVideo && (mediaTelemetry ? Boolean(mediaTelemetry.hasAudio) : true);
       return {
         text: String(stdout || stderr || '').trim(),
         engine: \`bridge:aside_gemini (\${aiModel} · exec-fallback on \${deviceLabel})\`,
         latencyMs: Date.now() - started,
         data: {
           watchedVideo: hasVideo,
-          listenedAudio: hasVideo,
-          agenticVideo: enableAgentic,
+          listenedAudio,
+          agenticVideo: hasVideo && enableAgentic,
+          mediaSource,
           transport: 'aside_exec_fallback',
           replFallbackReason: msg.slice(0, 180),
           deviceName: deviceLabel,
@@ -1515,7 +1687,7 @@ async function executeAsideJob(job, capabilities, conn = {}) {
     }
   } finally {
     if (loopbackSrv) await loopbackSrv.close().catch(() => {});
-    if (tempVideo) await fs.unlink(tempVideo).catch(() => {});
+    if (tempVideo) await cleanupTempVideoFiles(tempVideo);
   }
 }
 
@@ -2454,6 +2626,11 @@ async function main() {
   if (args.probeMedia) {
     const telemetry = await collectBridgeMediaTelemetry(args.probeMedia);
     console.log(JSON.stringify(telemetry || { available: false }));
+    return;
+  }
+  if (args.scanCapabilities) {
+    const capabilities = await scanCapabilities(args.ollamaUrl || process.env.OLLAMA_HOST || 'http://127.0.0.1:11434');
+    console.log(JSON.stringify({ capabilities, detectedLabels: detectedLabels(capabilities) }));
     return;
   }
   if (args.status) return runStatus();

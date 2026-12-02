@@ -2041,13 +2041,51 @@ async function finalizeAsyncAiJob(asyncJob, bridgeJob) {
   const meta = asyncJob.meta && typeof asyncJob.meta === 'object' ? asyncJob.meta : {};
 
   switch (asyncJob.routeKind) {
+    case 'ai_breakdown':
     case 'breakdown': {
       const reel = meta.reel && typeof meta.reel === 'object' ? meta.reel : {};
       const parsed = extractJsonFromText(text) || { summary: text };
-      const breakdown = normalizeBreakdownPayload(parsed, reel, engine);
+      const isAside = Boolean(meta.isAside || bridgeJob?.resultData?.watchedVideo);
+      const mediaTelemetry = normalizeBridgeMediaTelemetry(
+        bridgeJob?.resultData?.mediaTelemetry || meta.mediaTelemetry || null
+      );
+      const watchedVideo = isAside ? bridgeJob?.resultData?.watchedVideo !== false : false;
+      const listenedAudio = watchedVideo
+        ? (mediaTelemetry ? Boolean(mediaTelemetry.hasAudio) : bridgeJob?.resultData?.listenedAudio !== false)
+        : false;
+      const agenticVideo = Boolean(watchedVideo && (bridgeJob?.resultData?.agenticVideo ?? meta.agenticVideo));
+      const effectiveMode = isAside ? 'watch_listen' : 'text_only';
+      const requestedMode = String(meta.requestedMode || (isAside ? 'auto' : 'text_only'));
+      const model = String(meta.model || bridgeJob?.resultData?.aiStudioModel || (isAside ? 'gemini-4-neon' : '')).trim();
+      const watchListenFallbackReason = isAside ? '' : String(meta.watchListenFallbackReason || '').trim();
+      const breakdown = normalizeBreakdownPayload(parsed, reel, engine, {
+        watchedVideo,
+        listenedAudio,
+        visionInspected: watchedVideo,
+        agenticVideo,
+        mediaTelemetry,
+        mode: effectiveMode,
+        requestedMode,
+        model,
+        watchListenFallbackReason,
+      });
       const sc = String(meta.shortCode || reel.shortCode || '').trim();
       if (sc) await persistBreakdownForShortcode(sc, breakdown, engine);
-      return { ok: true, engine, breakdown, latencyMs };
+      return {
+        ok: true,
+        engine,
+        breakdown,
+        latencyMs,
+        mode: effectiveMode,
+        requestedMode,
+        watchedVideo: Boolean(breakdown.watchedVideo),
+        listenedAudio: Boolean(breakdown.listenedAudio),
+        visionInspected: Boolean(breakdown.visionInspected),
+        agenticVideo: Boolean(breakdown.agenticVideo),
+        mediaTelemetry: breakdown.mediaTelemetry || null,
+        modalityCoverage: breakdown.modalityCoverage || null,
+        watchListenFallbackReason: breakdown.watchListenFallbackReason || '',
+      };
     }
     case 'chat':
       return normalizeChatResponse(text, {
@@ -2357,6 +2395,10 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
           error: errMsg,
         });
       }
+      const isWatchListenBreakdown = asyncJob.routeKind === 'ai_breakdown' && Boolean(asyncJob.meta?.isAside);
+      const runningMsg = isWatchListenBreakdown
+        ? `Watching video + listening to audio (${asyncJob.meta?.model || 'gemini-4-neon'}${asyncJob.meta?.agenticVideo ? ' · Agentic' : ''}) on ${asyncJob.deviceName || 'Local Bridge'}… (${Math.round(elapsedMs / 1000)}s)`
+        : `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})… (${Math.round(elapsedMs / 1000)}s)`;
       return res.json({
         ok: true,
         pending: true,
@@ -2365,13 +2407,73 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
         provider: asyncJob.provider || 'bridge',
         deviceName: asyncJob.deviceName || 'Local Bridge',
         elapsedMs,
-        message: `Running on ${asyncJob.deviceName || 'Local Bridge'} (${asyncJob.provider || 'bridge'})… (${Math.round(elapsedMs / 1000)}s)`,
+        message: runningMsg,
       });
     }
 
     if (bridgeJob.status === 'error') {
       const errMsg = String(bridgeJob.error || 'Local bridge execution failed.');
       await removeBridgeJob(bridgeJob.jobId).catch(() => {});
+      // Seamless auto fallback: if an async mode:'auto' Watch+Listen breakdown failed on the Bridge,
+      // fall back cleanly to fast text-only breakdown instead of hard-failing the user.
+      if (
+        asyncJob.routeKind === 'ai_breakdown' &&
+        asyncJob.meta?.isAside &&
+        asyncJob.meta?.requestedMode === 'auto'
+      ) {
+        try {
+          const cfg = await loadConfig().catch(() => ({}));
+          const reel = asyncJob.meta?.reel && typeof asyncJob.meta.reel === 'object' ? asyncJob.meta.reel : {};
+          const fallbackReason = `Watch+Listen unavailable (${errMsg.slice(0, 180)}) — fell back to fast text-only breakdown.`;
+          const fb = await generateDeepBreakdown(reel, {
+            provider: String(asyncJob.meta?.provider || 'auto'),
+            routingConfig: cfg.aiRouting,
+            workspaceProfile: null,
+            mode: 'text_only',
+            requestedMode: 'auto',
+            watchListenFallbackReason: fallbackReason,
+            aiCtx: {
+              caller: asyncJob.ownerUid && asyncJob.ownerUid !== 'local_owner' ? { userId: asyncJob.ownerUid } : null,
+              workspaceId: asyncJob.workspaceId || 'aisimple',
+              isWorkspaceMember: asyncJob.meta?.isWorkspaceMember !== undefined ? Boolean(asyncJob.meta.isWorkspaceMember) : !IS_VERCEL,
+              asyncCapable: false,
+              deadlineMs: IS_VERCEL ? 38_000 : 90_000,
+            },
+          });
+          const sc = String(asyncJob.meta?.shortCode || reel.shortCode || '').trim();
+          if (sc) await persistBreakdownForShortcode(sc, fb.breakdown, fb.engine).catch(() => {});
+          const result = {
+            ok: true,
+            engine: fb.engine,
+            breakdown: fb.breakdown,
+            latencyMs: fb.latencyMs,
+            mode: 'text_only',
+            requestedMode: 'auto',
+            watchedVideo: false,
+            listenedAudio: false,
+            visionInspected: false,
+            agenticVideo: false,
+            mediaTelemetry: null,
+            modalityCoverage: fb.breakdown.modalityCoverage || null,
+            watchListenFallbackReason: fallbackReason,
+          };
+          const doneDoc = { ...asyncJob, status: 'completed', elapsedMs, result };
+          cacheAsyncJobMem(doneDoc);
+          await putAiAsyncJob(doneDoc).catch(() => {});
+          return res.json({
+            ok: true,
+            pending: false,
+            jobId,
+            status: 'completed',
+            provider: fb.engine || asyncJob.provider || 'bridge',
+            deviceName: asyncJob.deviceName || 'Local Bridge',
+            elapsedMs,
+            result,
+          });
+        } catch {
+          // Fall through to mark job failed cleanly if text fallback also fails
+        }
+      }
       const failedDoc = { ...asyncJob, status: 'failed', elapsedMs, error: errMsg };
       cacheAsyncJobMem(failedDoc);
       await putAiAsyncJob(failedDoc).catch(() => {});
@@ -3046,7 +3148,9 @@ function buildFallbackBeatsFromText(fullText, durationSec = 45) {
   return beats;
 }
 
-export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null) {
+export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null, opts = {}) {
+  const watchListen = Boolean(opts && opts.watchListen);
+  const mediaTelemetry = opts && opts.mediaTelemetry ? normalizeBridgeMediaTelemetry(opts.mediaTelemetry) : null;
   const creator = String(reel.creator_username || reel.creator || 'creator').replace(/^@+/, '');
   const platform = String(reel.platform || 'instagram');
   const rawRatio = Number(reel.ratio || 0);
@@ -3066,6 +3170,7 @@ export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null) {
     : `Spoken Transcript:\n"""${rawTranscript}"""`;
   const empCal = computeEmpiricalCalibration(reel, { analysisMode: 'organic', blindMode: false });
   const empiricalGuidance = buildEmpiricalPromptGuidance(empCal);
+  const telemetryBlock = watchListen && mediaTelemetry ? formatBridgeTelemetryForPrompt(mediaTelemetry) : '';
   const brainText = formatBrainContext(workspaceProfile, { maxChars: 4200 }) || 'No custom workspace profile provided — write versatile high-converting B2B creator remixes.';
 
   const system = [
@@ -3075,20 +3180,46 @@ export function buildDeepBreakdownPrompt(reel = {}, workspaceProfile = null) {
     WHITE_LABEL_RULE,
     ANTI_SLOP_CRAFT_STANDARD,
     SHORT_FORM_MASTERY_DOCTRINE,
+    ...(watchListen ? [EDITING_VISUAL_RUBRIC] : []),
     VIRAL_SCORING_CALIBRATION_RUBRIC,
     'FORENSIC RIGOR RULES:',
-    '- EVERY beat `text`, `evidence` item, and `storyAudit.elements` entry marked "Present" MUST quote or cite exact verbatim phrases from the actual transcript/caption. NEVER fabricate quotes or claim an element is Present if it is not actually in the text!',
-    '- NEVER output weak hedging filler like "measures reach and cannot establish what caused it" or "unable to determine causality". Diagnose the concrete psychological triggers, curiosity/payoff architecture, and audience resonance mechanics directly from the text and performance context!',
+    '- EVERY beat `text`, `evidence` item, and `storyAudit.elements` entry marked "Present" MUST quote or cite exact verbatim phrases from the actual video/transcript/caption. NEVER fabricate quotes or claim an element is Present if it is not actually in the video!',
+    '- NEVER output weak hedging filler like "measures reach and cannot establish what caused it" or "unable to determine causality". Diagnose the concrete psychological triggers, curiosity/payoff architecture, and audience resonance mechanics directly from the content and performance context!',
     '- NEVER dump raw multi-decimal floating point ratios (always write clean 1-decimal multiples like "' + ratioStr + 'x").',
-    '- Because this is a text-only breakdown (video frames & audio waveform were NOT directly watched/listened to), set `"audio": null` and `"visuals": null` inside `"scores"` and compute `"overallScore"` STRICTLY from `"hook"`, `"pacing"`, `"cta"`, and empirical calibration!',
+    watchListen
+      ? '- WATCH + LISTEN FULL MULTIMODAL MODE: The full video + audio file is attached. WATCH EVERY FRAME and LISTEN TO THE ENTIRE AUDIO TRACK! Score ALL FIVE dimensions ("hook", "pacing", "audio", "visuals", "cta") as real 0-100 integers (NEVER set "audio" or "visuals" to null when video & audio are present!). Populate "visualHooks", "vocalDelivery", "musicAndSfx", "onScreenTextDetected", and concrete visual + audio notes on every beat from what you directly see and hear!'
+      : '- Because this is a text-only breakdown (video frames & audio waveform were NOT directly watched/listened to), set `"audio": null` and `"visuals": null` inside `"scores"` and compute `"overallScore"` STRICTLY from `"hook"`, `"pacing"`, `"cta"`, and empirical calibration!',
     '- `hook.formula` MUST be a true reusable Mad-Lib template with `[Bracketed Slots]` parameterized directly from the video\'s real opening line.',
     '- `idea.remixes` MUST contain 3 specific, film-ready premises + opening hooks naming the active Workspace Brain\'s real Offer, Avatar, Enemy, Insider Language, and Founder Persona voice.',
     'Return ONLY ONE valid JSON object (no markdown fences, no prose outside JSON) matching the exact requested schema.',
   ].join('\n');
 
-  const prompt = `Analyze THIS specific video deeply. Be concrete, sharp, forensic, and cite exact verbatim phrases from the transcript/caption. Never output filler.
+  const anchor = empCal.empiricalAnchorScore || 78;
+  const scoresSchemaLine = watchListen
+    ? `  "scores": { "hook": ${empCal.empiricalAnchorScore || 80}, "pacing": ${anchor}, "audio": ${empCal.empiricalAnchorScore || 80}, "visuals": ${empCal.empiricalAnchorScore || 80}, "cta": ${empCal.empiricalAnchorScore ? Math.max(72, empCal.empiricalAnchorScore - 4) : 75} },`
+    : `  "scores": { "hook": ${empCal.empiricalAnchorScore || 80}, "pacing": ${anchor}, "audio": null, "visuals": null, "cta": ${empCal.empiricalAnchorScore ? Math.max(72, empCal.empiricalAnchorScore - 4) : 75} },`;
 
-${empiricalGuidance}
+  const watchListenFieldsBlock = watchListen
+    ? `  "visualHooks": ["2 to 4 concrete visual hook / pattern-interrupt moments actually observed in seconds 0-3 and key scene turns (framing, movement, props, cuts, text overlays)."],
+  "vocalDelivery": "1-2 concrete sentences diagnosing vocal cadence, tone, energy, emphasis, and pauses heard in the audio track.",
+  "musicAndSfx": "1-2 concrete sentences diagnosing background music, SFX transitions, and voice-to-music mix balance.",
+  "onScreenTextDetected": ["Exact on-screen headlines, captions, or callouts visibly read inside the video frames."],
+`
+    : '';
+
+  const beatVisualAudioLines = watchListen
+    ? `,
+      "visual": "Concrete visual framing, camera motion, cut, or on-screen text observed during this beat.",
+      "audio": "Concrete vocal delivery, pacing, music, SFX, or silence cue heard during this beat."`
+    : '';
+
+  const openingDirective = watchListen
+    ? 'Watch the entire uploaded video and listen closely to its full audio track (vocal cadence, tone, pauses, music/SFX, pacing, camera cuts, on-screen captions, visual proof). Be concrete, sharp, forensic, and ground every observation in what you directly see, hear, and read. Never output filler.'
+    : 'Analyze THIS specific video deeply. Be concrete, sharp, forensic, and cite exact verbatim phrases from the transcript/caption. Never output filler.';
+
+  const prompt = `${openingDirective}
+
+${empiricalGuidance}${telemetryBlock ? `\n\n${telemetryBlock}` : ''}
 
 VIDEO DATA:
 - Creator: @${creator} (${platform})
@@ -3102,10 +3233,10 @@ ${brainText}
 
 Return ONLY ONE valid JSON object with this EXACT schema:
 {
-  "overallScore": ${empCal.empiricalAnchorScore || 78},
-  "scores": { "hook": ${empCal.empiricalAnchorScore || 80}, "pacing": ${empCal.empiricalAnchorScore || 78}, "audio": null, "visuals": null, "cta": ${empCal.empiricalAnchorScore ? Math.max(72, empCal.empiricalAnchorScore - 4) : 75} },
+  "overallScore": ${anchor},
+${scoresSchemaLine}
   "summary": "2-3 razor-sharp sentences explaining the video's thesis, retention engine, psychological mechanism, and why it hit ${ratioStr}x median.",
-  "viralMechanics": {
+${watchListenFieldsBlock}  "viralMechanics": {
     "whyItWorked": "Crisp 2-sentence psychological + algorithmic diagnosis of WHY this video broke out (or stalled) — concrete triggers, zero hedging.",
     "viralTriggers": ["3 to 4 specific organic viral triggers actually present (e.g. 0-3s curiosity gap, concrete dollar/tool anchor, shareable/saveable framework, debate/identity tension)"],
     "stealableFormula": "Exact 1-line replicable beat/hook structure any creator can apply to their own niche.",
@@ -3118,7 +3249,7 @@ Return ONLY ONE valid JSON object with this EXACT schema:
       "label": "Specific named beat (e.g. 'Pattern-Interrupt Hook', 'Context Anchor', 'Mechanism Proof', 'Contrarian Snapback', 'Payoff & CTA')",
       "timeRange": "0:00 – 0:04",
       "text": "Exact verbatim portion of the transcript belonging to this beat.",
-      "why": "1 concise sentence explaining the retention/psychological job this beat performs."
+      "why": "1 concise sentence explaining the retention/psychological job this beat performs."${beatVisualAudioLines}
     }
   ],
   "idea": {
@@ -3176,8 +3307,20 @@ Return ONLY ONE valid JSON object with this EXACT schema:
   return { system, prompt };
 }
 
-export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
+export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai', opts = {}) {
   const raw = rawInput && typeof rawInput === 'object' ? rawInput : { summary: String(rawInput || '') };
+  const normOpts = opts && typeof opts === 'object' ? opts : {};
+  const mt = normalizeBridgeMediaTelemetry(normOpts.mediaTelemetry ?? raw.mediaTelemetry ?? null);
+  const watchedVideo = Boolean(normOpts.watchedVideo ?? raw.watchedVideo ?? raw.visionInspected);
+  const visionInspected = Boolean(normOpts.visionInspected ?? watchedVideo);
+  const rawListenedFlag = normOpts.listenedAudio !== undefined ? Boolean(normOpts.listenedAudio) : Boolean(raw.listenedAudio);
+  const effectiveHasAudio = mt ? Boolean(mt.hasAudio) : rawListenedFlag;
+  const listenedAudio = Boolean(rawListenedFlag && effectiveHasAudio);
+  const agenticVideo = Boolean(watchedVideo && (normOpts.agenticVideo ?? raw.agenticVideo));
+  const effectiveMode = String(normOpts.mode || (watchedVideo ? 'watch_listen' : 'text_only'));
+  const requestedMode = String(normOpts.requestedMode || effectiveMode);
+  const watchListenFallbackReason = String(normOpts.watchListenFallbackReason ?? raw.watchListenFallbackReason ?? '').trim();
+
   const fullText = String(reel.transcript || reel.caption || reel.title || '').trim();
   const firstSentence = fullText ? fullText.split(/(?<=[.!?…])\s+|\n+/)[0].trim().slice(0, 220) : '';
 
@@ -3185,13 +3328,20 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
   let cleanBeats = rawBeats
     .slice(0, 8)
     .filter((b) => b && typeof b === 'object')
-    .map((b, idx) => ({
-      label: String(b.label || `Beat ${idx + 1}`).trim(),
-      timeRange: String(b.timeRange || b.time || '0:00').trim(),
-      text: String(b.text || b.transcript || '').trim(),
-      why: sanitizeRatioFloats(String(b.why || b.purpose || b.note || '').trim()),
-    }))
-    .filter((b) => b.text || b.why);
+    .map((b, idx) => {
+      const beatObj = {
+        label: String(b.label || `Beat ${idx + 1}`).trim(),
+        timeRange: String(b.timeRange || b.time || '0:00').trim(),
+        text: String(b.text || b.transcript || '').trim(),
+        why: sanitizeRatioFloats(String(b.why || b.purpose || b.note || '').trim()),
+      };
+      const visDetail = sanitizeRatioFloats(String(b.visual || b.visualNote || '').trim());
+      const audDetail = sanitizeRatioFloats(String(b.audio || b.audioNote || '').trim());
+      if (visDetail) beatObj.visual = visDetail;
+      if (audDetail) beatObj.audio = audDetail;
+      return beatObj;
+    })
+    .filter((b) => b.text || b.why || b.visual || b.audio);
   if (!cleanBeats.length && fullText) {
     cleanBeats = buildFallbackBeatsFromText(fullText, reel.duration || 45);
   }
@@ -3272,7 +3422,35 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
   const spokenHook = String(hook.spokenHook || hook.openingLine || firstSentence || '').trim();
   const visualHook = String(hook.visualHook || vis.visualHook || 'Direct-to-camera pattern interrupt with bold 3-second headline overlay').trim();
 
-  // Empirical calibration + null-dimension safety (text breakdown never fabricates audio/visual 0s!)
+  const rawVisualHooks = Array.isArray(raw.visualHooks)
+    ? raw.visualHooks
+    : Array.isArray(vis.visualHooks)
+      ? vis.visualHooks
+      : [];
+  const visualHooks = rawVisualHooks
+    .map((x) => sanitizeRatioFloats(String(x || '').trim()))
+    .filter(Boolean)
+    .slice(0, 6);
+  if (watchedVideo && !visualHooks.length && (hook.visualHook || vis.visualHook)) {
+    visualHooks.push(sanitizeRatioFloats(visualHook));
+  }
+
+  const vocalDelivery = sanitizeRatioFloats(
+    String(raw.vocalDelivery || raw.vocalToneAndDelivery || raw.audio?.vocalDelivery || '').trim()
+  ).slice(0, 600);
+  const musicAndSfx = sanitizeRatioFloats(
+    String(raw.musicAndSfx || raw.audio?.musicAndSfx || '').trim()
+  ).slice(0, 600);
+  const rawOnScreenText = Array.isArray(raw.onScreenTextDetected)
+    ? raw.onScreenTextDetected
+    : Array.isArray(raw.onScreenText)
+      ? raw.onScreenText
+      : Array.isArray(vis.onScreenTextDetected)
+        ? vis.onScreenTextDetected
+        : [];
+  const onScreenTextDetected = [...new Set(rawOnScreenText.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 12);
+
+  // Empirical calibration + null-dimension safety (text breakdown never fabricates audio/visual 0s; Watch+Listen keeps real 0-100 ints!)
   const hasReelPerformance = Boolean(
     (Number(reel.plays || reel.views || 0) > 0) || (Number(reel.ratio || 0) > 0)
   );
@@ -3282,12 +3460,14 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
     inspected: {
       hook: true,
       pacing: true,
-      audio: Boolean(raw.listenedAudio),
-      visuals: Boolean(raw.watchedVideo || raw.visionInspected),
+      audio: listenedAudio,
+      visuals: watchedVideo || visionInspected,
       cta: true,
     },
     uninspectedReasons: {
-      audio: 'Audio track not inspected in text breakdown',
+      audio: watchedVideo && mt && mt.hasAudio === false
+        ? 'Video has no audio track (detected by ffprobe)'
+        : 'Audio track not inspected in text breakdown',
       visuals: 'Video frames not inspected in text breakdown',
     },
     empiricalMetrics: hasReelPerformance ? reel : null,
@@ -3312,8 +3492,26 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
     String(vmIn.stealableFormula || raw.stealableFormula || hook.formula || hook.madLib || '').trim()
   ).slice(0, 280);
 
+  const engineStr = String(engine || raw.engine || 'ai');
+  const modalityCoverage = {
+    mode: effectiveMode,
+    requestedMode,
+    watchedVideo,
+    listenedAudio,
+    visionInspected,
+    agenticVideo,
+    hasAudio: listenedAudio ? true : Boolean(mt && mt.hasAudio),
+    hasMediaTelemetry: Boolean(mt),
+    durationSec: mt?.durationSec ?? (Number(reel.duration) > 0 ? Math.round(Number(reel.duration) * 100) / 100 : null),
+    cutsPer10s: mt?.cutsPer10s ?? null,
+    integratedLufs: mt?.integratedLufs ?? null,
+    model: String(normOpts.model || raw.model || '').trim(),
+    engine: engineStr,
+    fallbackReason: watchListenFallbackReason,
+  };
+
   return {
-    engine: String(engine || raw.engine || 'ai'),
+    engine: engineStr,
     analyzedAt: new Date().toISOString(),
     wordCount: fullText ? fullText.split(/\s+/).filter(Boolean).length : 0,
     overallScore: calibrated.overallScore,
@@ -3322,6 +3520,17 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
     inspectedDimensions: calibrated.inspectedDimensions,
     uninspectedDimensions: calibrated.uninspectedDimensions,
     calibration: calibrated.calibration,
+    watchedVideo,
+    listenedAudio,
+    visionInspected,
+    agenticVideo,
+    modalityCoverage,
+    mediaTelemetry: mt || null,
+    watchListenFallbackReason,
+    visualHooks,
+    vocalDelivery,
+    musicAndSfx,
+    onScreenTextDetected,
     viralMechanics: {
       whyItWorked,
       viralTriggers: viralTriggers.length ? viralTriggers : tacticsList.slice(0, 4),
@@ -3366,8 +3575,79 @@ export function normalizeBreakdownPayload(rawInput, reel = {}, engine = 'ai') {
   };
 }
 
-export async function generateDeepBreakdown(reel, { provider = 'auto', routingConfig = null, workspaceProfile = null, aiCtx = {} } = {}) {
-  const { system, prompt } = buildDeepBreakdownPrompt(reel, workspaceProfile);
+function normalizeBreakdownMode(raw) {
+  const m = String(raw || 'auto').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (m === 'watch_listen' || m === 'watch' || m === 'multimodal') return 'watch_listen';
+  if (m === 'text_only' || m === 'text' || m === 'fast' || m === 'script_only') return 'text_only';
+  return 'auto';
+}
+
+function sanitizeBreakdownCookiesBrowser(raw) {
+  const b = String(raw || '').trim().toLowerCase();
+  return /^(chrome|chromium|brave|safari|firefox|edge|opera|vivaldi|arc)$/.test(b) ? b : '';
+}
+
+async function resolveBreakdownMediaSources(reel = {}, shortCode = '') {
+  const sc = String(shortCode || reel.shortCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  let localVideoPath = '';
+
+  const candidateDownload = [reel.videoUrl, reel.clipUrl]
+    .map((u) => String(u || '').trim())
+    .find((u) => /^https?:\/\//i.test(u)) || '';
+
+  const platform = String(reel.platform || '').trim().toLowerCase();
+  let sourceUrl = '';
+  if (reel.url && /^https?:\/\//i.test(String(reel.url).trim())) {
+    sourceUrl = String(reel.url).trim();
+  } else if (sc && platform === 'instagram') {
+    sourceUrl = `https://www.instagram.com/reel/${encodeURIComponent(sc)}/`;
+  } else if (sc && platform === 'youtube') {
+    sourceUrl = `https://www.youtube.com/shorts/${encodeURIComponent(sc)}`;
+  }
+
+  // On local (non-Vercel) server, check if a non-stub MP4 already exists in clips/full/ or clips/
+  if (!IS_VERCEL && sc) {
+    const fullPath = path.resolve(CLIPS_DIR, 'full', `${sc}.mp4`);
+    const rootPath = path.resolve(CLIPS_DIR, `${sc}.mp4`);
+    if (fullPath.startsWith(CLIPS_DIR + path.sep)) {
+      try {
+        const st = await fs.stat(fullPath);
+        if (st.isFile() && st.size > 1024) localVideoPath = fullPath;
+      } catch {}
+    }
+    if (!localVideoPath && rootPath.startsWith(CLIPS_DIR + path.sep)) {
+      try {
+        const st = await fs.stat(rootPath);
+        // Avoid passing a tiny <180KB 3s hover stub when sourceUrl/videoDownloadUrl can fetch the full-audio MP4
+        const likelyStub = st.size < 180_000 && !reel.hasFullClip && (Number(reel.expectedDuration || reel.duration || 0) >= 10 || Boolean(candidateDownload || sourceUrl));
+        if (st.isFile() && st.size > 1024 && !likelyStub) {
+          localVideoPath = rootPath;
+        }
+      } catch {}
+    }
+  }
+
+  return {
+    localVideoPath,
+    videoDownloadUrl: candidateDownload,
+    sourceUrl,
+    hasMedia: Boolean(localVideoPath || candidateDownload || sourceUrl),
+  };
+}
+
+export async function generateDeepBreakdown(
+  reel,
+  {
+    provider = 'auto',
+    routingConfig = null,
+    workspaceProfile = null,
+    aiCtx = {},
+    mode = 'text_only',
+    requestedMode = '',
+    watchListenFallbackReason = '',
+  } = {}
+) {
+  const { system, prompt } = buildDeepBreakdownPrompt(reel, workspaceProfile, { watchListen: false });
   const out = await runTextCompletion({
     provider: String(provider || 'auto'),
     routingConfig,
@@ -3377,15 +3657,26 @@ export async function generateDeepBreakdown(reel, { provider = 'auto', routingCo
     ...aiCtx,
   });
   const parsed = extractJsonFromText(out.text) || { summary: out.text };
-  const breakdown = normalizeBreakdownPayload(parsed, reel, out.engine);
+  const breakdown = normalizeBreakdownPayload(parsed, reel, out.engine, {
+    watchedVideo: false,
+    listenedAudio: false,
+    visionInspected: false,
+    agenticVideo: false,
+    mediaTelemetry: null,
+    mode: mode === 'watch_listen' ? 'text_only' : 'text_only',
+    requestedMode: requestedMode || (mode === 'text_only' ? 'text_only' : 'auto'),
+    watchListenFallbackReason,
+  });
   return { breakdown, engine: out.engine, latencyMs: out.latencyMs };
 }
 
 app.post('/api/ai/breakdown', async (req, res) => {
   try {
     const data = req.body || {};
+    const requestedMode = normalizeBreakdownMode(data.mode);
+    const reqProvider = String(data.provider || 'auto').trim() || 'auto';
     const wsId = safeWorkspaceId(data.workspaceId || data.workspace || data.workspaceProfile?.id || 'aisimple');
-    const [config, ctx, richBrain] = await Promise.all([
+    const [config, ctx, richBrain, asideSettings] = await Promise.all([
       loadConfig().catch(() => ({})),
       resolveAiRequestContext(req, wsId).catch(() => ({
         caller: null,
@@ -3396,7 +3687,13 @@ app.post('/api/ai/breakdown', async (req, res) => {
       resolveRichWorkspaceBrain(data, wsId).catch(() =>
         data.brain && typeof data.brain === 'object' ? data.brain : {}
       ),
+      loadAsideSettingsDurable().catch(() => ({
+        enabled: true,
+        aiStudioModel: 'gemini-4-neon',
+        agenticVideoUnderstanding: true,
+      })),
     ]);
+
     const rawReel = data.reel && typeof data.reel === 'object' ? { ...data.reel } : {};
     if (data.shortCode && !rawReel.shortCode) rawReel.shortCode = String(data.shortCode);
     const { reel, empiricalMetrics } = await hydrateReelEmpiricalData(rawReel, { config, workspaceId: wsId });
@@ -3409,13 +3706,204 @@ app.post('/api/ai/breakdown', async (req, res) => {
       if (!Number(reel.engRatePct) && empiricalMetrics.engRatePct) reel.engRatePct = empiricalMetrics.engRatePct;
     }
     const sc = String(data.shortCode || reel.shortCode || '').trim();
+    const compactReelMeta = {
+      shortCode: sc,
+      creator_username: reel.creator_username || reel.creator || '',
+      platform: reel.platform || 'instagram',
+      url: String(reel.url || '').slice(0, 500),
+      duration: reel.duration || 0,
+      plays: Number(reel.plays || 0) || 0,
+      likes: Number(reel.likes || 0) || 0,
+      comments: Number(reel.comments || 0) || 0,
+      ratio: Number(reel.ratio || 0) || 0,
+      creatorMedianPlays: Number(reel.creatorMedianPlays || 0) || 0,
+      engRatePct: Number(reel.engRatePct || 0) || 0,
+      caption: String(reel.caption || '').slice(0, 1600),
+      title: String(reel.title || '').slice(0, 300),
+      transcript: String(reel.transcript || '').slice(0, 8000),
+    };
 
+    const bridges = requestedMode !== 'text_only' ? await listConnectedBridges(ctx).catch(() => []) : [];
+    const asideBridges = bridges.filter((b) => Boolean(b.capabilities?.aside));
+    const media = requestedMode !== 'text_only'
+      ? await resolveBreakdownMediaSources(reel, sc)
+      : { localVideoPath: '', videoDownloadUrl: '', sourceUrl: '', hasMedia: false };
+    const explicitNonAsideProvider = Boolean(
+      reqProvider && reqProvider !== 'auto' && !reqProvider.startsWith('bridge:aside')
+    );
+
+    // Explicit mode:'watch_listen' fails cleanly with actionable 503 when prerequisites are missing
+    if (requestedMode === 'watch_listen') {
+      if (!asideSettings.enabled) {
+        return res.status(503).json({
+          ok: false,
+          mode: 'watch_listen',
+          watchedVideo: false,
+          listenedAudio: false,
+          message: 'Aside Watch+Listen is disabled in Settings → AI Engine & Bridge. Enable Aside Browser to watch video + listen to audio.',
+        });
+      }
+      if (!asideBridges.length) {
+        return res.status(503).json({
+          ok: false,
+          mode: 'watch_listen',
+          watchedVideo: false,
+          listenedAudio: false,
+          message: 'No 24/7 Local Bridge with Aside Browser is currently online. Pair or start your Bridge with Aside CLI in Settings → AI Engine & Bridge for full Video + Audio Watch+Listen.',
+        });
+      }
+      if (!media.hasMedia) {
+        return res.status(503).json({
+          ok: false,
+          mode: 'watch_listen',
+          watchedVideo: false,
+          listenedAudio: false,
+          message: 'No downloadable video URL or public Reel/TikTok/Short link is attached to this item for Watch+Listen.',
+        });
+      }
+    }
+
+    const shouldTryWatchListen =
+      requestedMode === 'watch_listen' ||
+      (requestedMode === 'auto' &&
+        !explicitNonAsideProvider &&
+        Boolean(asideSettings.enabled) &&
+        asideBridges.length > 0 &&
+        media.hasMedia);
+
+    let watchListenFallbackReason = '';
+    if (requestedMode === 'auto' && !shouldTryWatchListen && !explicitNonAsideProvider) {
+      if (!asideSettings.enabled) {
+        watchListenFallbackReason = 'Aside Watch+Listen is disabled in Settings — ran fast text-only breakdown.';
+      } else if (!asideBridges.length) {
+        watchListenFallbackReason = 'No 24/7 Bridge with Aside Browser is online — pair your Bridge in Settings for full Video + Audio.';
+      } else if (!media.hasMedia) {
+        watchListenFallbackReason = 'No playable video URL or public reel link was available — ran fast text-only breakdown.';
+      }
+    }
+
+    const asyncOpts = resolveAsyncAiOptions(req);
+
+    // Path 1: FULL Watch + Listen (Gemini 4 Neon + Agentic video understanding + yt-dlp + parallel <3s ffprobe/ffmpeg telemetry)
+    if (shouldTryWatchListen) {
+      const aiStudioModel = asideSettings.aiStudioModel || 'gemini-4-neon';
+      const agenticVideo = asideSettings.agenticVideoUnderstanding !== false;
+      const cookiesBrowser = sanitizeBreakdownCookiesBrowser(data.cookiesBrowser || asideSettings.cookiesBrowser || '');
+      const { system, prompt } = buildDeepBreakdownPrompt(reel, richBrain, { watchListen: true });
+      try {
+        const asideOut = await dispatchToBridge('bridge:aside_gemini', {
+          jobType: 'aside_video_analyze',
+          model: aiStudioModel,
+          system,
+          prompt,
+          payload: {
+            videoPath: media.localVideoPath,
+            videoDownloadUrl: media.videoDownloadUrl,
+            sourceUrl: media.sourceUrl,
+            requireVideo: true,
+            cookiesBrowser,
+            asideHost: asideSettings.asideHost || 'local',
+            asideProfile: asideSettings.asideProfile || '',
+            aiStudioModel,
+            agenticVideoUnderstanding: agenticVideo,
+          },
+          accessCtx: ctx,
+          targetBridgeId: asideSettings.preferredBridgeId || '',
+          timeoutMs: IS_VERCEL ? 55_000 : 180_000,
+          ...asyncOpts,
+        });
+
+        const parsed = extractJsonFromText(asideOut.text) || { summary: asideOut.text };
+        const mediaTelemetry = normalizeBridgeMediaTelemetry(asideOut.data?.mediaTelemetry || null);
+        const watchedVideo = asideOut.data?.watchedVideo !== false;
+        const listenedAudio = watchedVideo && (mediaTelemetry ? Boolean(mediaTelemetry.hasAudio) : asideOut.data?.listenedAudio !== false);
+        const effectiveAgentic = Boolean(watchedVideo && (asideOut.data?.agenticVideo ?? agenticVideo));
+        const engine = asideOut.engine || `bridge:aside_gemini (${aiStudioModel})`;
+        const breakdown = normalizeBreakdownPayload(parsed, reel, engine, {
+          watchedVideo,
+          listenedAudio,
+          visionInspected: watchedVideo,
+          agenticVideo: effectiveAgentic,
+          mediaTelemetry,
+          mode: 'watch_listen',
+          requestedMode,
+          model: aiStudioModel,
+        });
+
+        if (sc) {
+          await persistBreakdownForShortcode(sc, breakdown, engine).catch(() => {});
+        }
+
+        return res.json({
+          ok: true,
+          engine,
+          breakdown,
+          latencyMs: asideOut.latencyMs,
+          mode: 'watch_listen',
+          requestedMode,
+          watchedVideo: Boolean(breakdown.watchedVideo),
+          listenedAudio: Boolean(breakdown.listenedAudio),
+          visionInspected: Boolean(breakdown.visionInspected),
+          agenticVideo: Boolean(breakdown.agenticVideo),
+          mediaTelemetry: breakdown.mediaTelemetry || null,
+          modalityCoverage: breakdown.modalityCoverage || null,
+          watchListenFallbackReason: '',
+        });
+      } catch (asideErr) {
+        if (asideErr instanceof BridgeJobPendingError) {
+          return respondAsyncJobAccepted(
+            res,
+            {
+              jobId: asideErr.jobId,
+              bridgeJobId: asideErr.bridgeJobId,
+              provider: asideErr.provider || 'bridge:aside_gemini',
+              deviceName: asideErr.deviceName || 'Local Bridge',
+              elapsedMs: asideErr.elapsedMs,
+              message: `Watching video + listening to audio (${aiStudioModel}${agenticVideo ? ' · Agentic' : ''}) on ${asideErr.deviceName || 'Local Bridge'}…`,
+            },
+            {
+              routeKind: 'ai_breakdown',
+              ctx,
+              workspaceId: wsId,
+              meta: {
+                shortCode: sc,
+                reel: compactReelMeta,
+                isAside: true,
+                watchedVideo: true,
+                listenedAudio: true,
+                agenticVideo,
+                model: aiStudioModel,
+                requestedMode,
+                provider: reqProvider,
+                isWorkspaceMember: Boolean(ctx.isWorkspaceMember),
+              },
+            }
+          );
+        }
+        const reasonMsg = String(asideErr?.message || 'Aside Watch+Listen failed').slice(0, 260);
+        if (requestedMode === 'watch_listen') {
+          return res.status(503).json({
+            ok: false,
+            mode: 'watch_listen',
+            watchedVideo: false,
+            listenedAudio: false,
+            message: `Watch+Listen breakdown failed: ${reasonMsg}`,
+          });
+        }
+        watchListenFallbackReason = `Watch+Listen unavailable (${reasonMsg.slice(0, 180)}) — fell back to fast text-only breakdown.`;
+      }
+    }
+
+    // Path 2: Fast Text-Only (~5s) OR clean automatic fallback when Aside Watch+Listen is offline/unavailable
     try {
       const { breakdown, engine, latencyMs } = await generateDeepBreakdown(reel, {
-        provider: String(data.provider || 'auto'),
+        provider: reqProvider,
         routingConfig: config.aiRouting,
         workspaceProfile: richBrain,
-        aiCtx: { ...ctx, ...resolveAsyncAiOptions(req) },
+        mode: 'text_only',
+        requestedMode,
+        watchListenFallbackReason,
+        aiCtx: { ...ctx, ...asyncOpts },
       });
 
       // Best-effort durable persistence so reloading keeps the breakdown
@@ -3423,30 +3911,36 @@ app.post('/api/ai/breakdown', async (req, res) => {
         await persistBreakdownForShortcode(sc, breakdown, engine).catch(() => {});
       }
 
-      return res.json({ ok: true, engine, breakdown, latencyMs });
+      return res.json({
+        ok: true,
+        engine,
+        breakdown,
+        latencyMs,
+        mode: 'text_only',
+        requestedMode,
+        watchedVideo: false,
+        listenedAudio: false,
+        visionInspected: false,
+        agenticVideo: false,
+        mediaTelemetry: null,
+        modalityCoverage: breakdown.modalityCoverage || null,
+        watchListenFallbackReason,
+      });
     } catch (err) {
       if (err instanceof BridgeJobPendingError) {
         return respondAsyncJobAccepted(res, err, {
-          routeKind: 'breakdown',
+          routeKind: 'ai_breakdown',
           ctx,
           workspaceId: wsId,
           meta: {
             shortCode: sc,
-            reel: {
-              shortCode: sc,
-              creator_username: reel.creator_username || reel.creator || '',
-              platform: reel.platform || 'instagram',
-              duration: reel.duration || 0,
-              plays: Number(reel.plays || 0) || 0,
-              likes: Number(reel.likes || 0) || 0,
-              comments: Number(reel.comments || 0) || 0,
-              ratio: Number(reel.ratio || 0) || 0,
-              creatorMedianPlays: Number(reel.creatorMedianPlays || 0) || 0,
-              engRatePct: Number(reel.engRatePct || 0) || 0,
-              caption: String(reel.caption || '').slice(0, 1600),
-              title: String(reel.title || '').slice(0, 300),
-              transcript: String(reel.transcript || '').slice(0, 8000),
-            },
+            reel: compactReelMeta,
+            isAside: false,
+            watchedVideo: false,
+            listenedAudio: false,
+            agenticVideo: false,
+            requestedMode,
+            watchListenFallbackReason,
           },
         });
       }
