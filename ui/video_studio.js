@@ -5066,6 +5066,7 @@
         if (t === "own:all") {
           return {
             workspaceId: wsId,
+            target: t,
             targetType: "own:all",
             platform: "all",
             handle: socials.map((s) => s.handle).join(", ") || activeWorkspace().name,
@@ -5082,6 +5083,7 @@
           const accRows = (acc?.items || []).map((it) => normalizeRow({ ...it, platform: it.platform || plat, creator_username: it.creator_username || h, creator_handle: h }, st.breakdownOverrides));
           return {
             workspaceId: wsId,
+            target: t,
             targetType: "own",
             platform: plat,
             handle: acc?.handle || "@" + h,
@@ -5095,6 +5097,7 @@
           const crRows = allRows.filter((r) => r.creator_handle.toLowerCase() === h.toLowerCase());
           return {
             workspaceId: wsId,
+            target: t,
             targetType: "creator",
             platform: cr?.platform || "instagram",
             handle: "@" + (cr?.username || h),
@@ -5102,13 +5105,13 @@
             socialsMeta: { ...(cr || {}), workspaceId: wsId },
           };
         }
-        return { workspaceId: wsId, targetType: "workspace", handle: activeWorkspace().name, rows: allRows, socialsMeta: { workspaceId: wsId } };
+        return { workspaceId: wsId, target: t || "workspace", targetType: "workspace", handle: activeWorkspace().name, rows: allRows, socialsMeta: { workspaceId: wsId } };
       };
 
       const audit = st.lastAccountAudit && st.lastAccountAudit.target === reportState.auditTarget
         ? st.lastAccountAudit.result
         : null;
-      const auditLabel = audit ? (st.lastAccountAudit?.handle || "") : "";
+      const auditLabel = audit ? (audit.creatorName ? `${audit.creatorName} (${audit.handle || st.lastAccountAudit?.handle || ""})` : (audit.handle || st.lastAccountAudit?.handle || "")) : "";
 
       const totalScore = Number(audit?.totalScore || 0);
       const scoreTone = totalScore >= 78 ? "vs-score-high" : totalScore >= 58 ? "vs-score-mid" : "vs-score-low";

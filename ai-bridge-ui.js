@@ -1902,6 +1902,7 @@
       if (typeof opts.asideDisabled === 'boolean') m.asideDisabled = opts.asideDisabled;
       if (typeof opts.hasOnlineNonAsideBridge === 'boolean') m.hasOnlineNonAsideBridge = opts.hasOnlineNonAsideBridge;
       if (typeof opts.canUseScriptFallback === 'boolean') m.canUseScriptFallback = opts.canUseScriptFallback;
+      if (typeof opts.hasTextProvider === 'boolean') m.hasTextProvider = opts.hasTextProvider;
       if (typeof opts.autoRetry === 'boolean') m.autoRetry = opts.autoRetry;
       if (typeof opts.onConnected === 'function') m.onConnected = opts.onConnected;
       if (typeof opts.onFallbackScript === 'function') m.onFallbackScript = opts.onFallbackScript;
@@ -1924,6 +1925,7 @@
       canUseScriptFallback: opts.canUseScriptFallback !== undefined
         ? Boolean(opts.canUseScriptFallback)
         : typeof opts.onFallbackScript === 'function',
+      hasTextProvider: typeof opts.hasTextProvider === 'boolean' ? opts.hasTextProvider : null,
       autoRetry: Boolean(opts.autoRetry),
       autoRetryDelayMs: opts.autoRetryDelayMs != null ? Number(opts.autoRetryDelayMs) : 900,
       autoRetryFired: false,
@@ -2205,11 +2207,14 @@
         slot.innerHTML = '';
         return;
       }
-      const noAiConfiguredYet = Boolean(
+      const inferredNoAi = Boolean(
         latestAiStatus &&
         !latestAiStatus.default &&
         Number(latestAiStatus.bridgeCount || 0) === 0 &&
-        !(Array.isArray(latestAiStatus.providers) && latestAiStatus.providers.some((p) => p && p.ready)) &&
+        !(Array.isArray(latestAiStatus.providers) && latestAiStatus.providers.some((p) => p && p.ready))
+      );
+      const noAiConfiguredYet = Boolean(
+        (m.hasTextProvider === false || inferredNoAi) &&
         !m.connectedDevice &&
         !m.cloudConnectedProvider
       );
@@ -2550,6 +2555,7 @@
         }
         toast(`${provLabel} key saved! Click Retry Now to continue.`, 'success');
         renderLiveBar();
+        renderFallbackOption();
       } catch (err) {
         if (m.closed) return;
         const msg = extractMsg(err, 'Failed saving API key');
@@ -2632,6 +2638,7 @@
       ),
       asideDisabled: Boolean(meta && meta.asideDisabled),
       hasOnlineNonAsideBridge: Boolean(meta && meta.hasOnlineNonAsideBridge),
+      ...(meta && typeof meta.hasTextProvider === 'boolean' ? { hasTextProvider: meta.hasTextProvider } : {}),
       ...options,
       canUseScriptFallback: options.canUseScriptFallback !== undefined
         ? Boolean(options.canUseScriptFallback)

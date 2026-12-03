@@ -1174,12 +1174,13 @@ test('6. getWorkspaceSocials preserves bundled Granny videos (17 YT + 15 TT) ove
   assert.match(mount.innerHTML, /@heywhatsherface \(YouTube · 17 videos\)/);
   assert.match(mount.innerHTML, /@heywhatshername00 \(TikTok · 15 videos\)/);
 
-  // Run Account Audit -> verifies workspaceId + 32 real rows sent!
+  // Run Account Audit -> verifies workspaceId + target + 32 real rows sent!
   mount.querySelector('#vs-run-account-audit').click();
   await env.flushMicrotasks();
   const auditCall = env.apiCalls.find((c) => c.url === '/api/reports/account-audit');
   assert.ok(auditCall);
   assert.equal(auditCall.body.workspaceId, 'aisimple');
+  assert.equal(auditCall.body.target, 'own:all');
   assert.equal(auditCall.body.rows.length, 32);
 
   // Switch to empty Instagram account -> 422 no_account_posts renders inline My Socials CTA
@@ -1382,8 +1383,10 @@ test('9. autoRetry fires onConnected automatically; canUseScriptFallback=false h
   assert.equal(autoCalled, 1, 'autoRetry must invoke onConnected exactly once');
   assert.equal(env.modalApi.isOpen(), false);
 
-  // Partial non-Aside bridge when needsAside=true -> saving Anthropic key flips live bar to Cloud AI Connected
-  env.modalApi.open({ needsAside: true, actionLabel: 'Reel Analyzer' });
+  // Partial non-Aside bridge when needsAside=true + hasTextProvider=false -> saving Anthropic key flips live bar to Cloud AI Connected & clears Option 3 warning pill
+  const err422NoText = new Error('Connect your 24/7 Bridge (with Aside Browser)');
+  err422NoText.data = { ok: false, code: 'bridge_required', bridgeRequired: true, needsAside: true, canUseScriptFallback: true, hasTextProvider: false };
+  env.modalApi.maybeOpenFromError(err422NoText, { actionLabel: 'Reel Analyzer', onFallbackScript: () => {} });
   await env.flushMicrotasks();
   const modal2 = env.document.getElementById('ol-bridge-connect-modal');
   assert.match(modal2.innerHTML, /Aside Browser Not Detected/);
@@ -1395,6 +1398,7 @@ test('9. autoRetry fires onConnected automatically; canUseScriptFallback=false h
   modal2.querySelector('#ol-bc-key-save').click();
   await env.flushMicrotasks();
   assert.match(modal2.innerHTML, /● Cloud AI Connected \(Anthropic \(Claude\)\)/);
+  assert.doesNotMatch(modal2.innerHTML, /Requires Option 1 or 2 above/);
   env.modalApi.close();
 });
 
