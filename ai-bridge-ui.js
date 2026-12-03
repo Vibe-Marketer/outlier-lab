@@ -709,6 +709,226 @@
         justify-content: space-between;
         gap: 10px;
       }
+
+      /* Quick Connect Bridge & AI Center-Screen Modal */
+      .olb-connect-backdrop {
+        z-index: 9900;
+        padding: 16px;
+        background: rgba(10, 10, 14, 0.62);
+        backdrop-filter: blur(5px);
+      }
+      .olb-connect-modal {
+        width: min(670px, 100%);
+        max-height: 90vh;
+        border-radius: 20px;
+      }
+      .olb-bc-live-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 13px 16px;
+        border-radius: 14px;
+        margin-bottom: 14px;
+        border: 1.5px solid var(--border-strong, #d4d1c7);
+        background: var(--surface-2, #f2f0ea);
+        transition: background 0.2s ease, border-color 0.2s ease;
+      }
+      .olb-bc-live-bar--waiting {
+        border-color: var(--amber, #b45309);
+        background: var(--amber-soft, rgba(180,83,9,0.09));
+      }
+      .olb-bc-live-bar--partial {
+        border-color: var(--blue, #1d4ed8);
+        background: var(--blue-soft, rgba(29,78,216,0.09));
+      }
+      .olb-bc-live-bar--connected {
+        border-color: var(--green, #15803d);
+        background: var(--green-soft, rgba(21,128,61,0.14));
+      }
+      @keyframes olbPulseDot {
+        0%, 100% { transform: scale(1); opacity: 1; }
+        50% { transform: scale(1.35); opacity: 0.55; }
+      }
+      .olb-bc-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        display: inline-block;
+        flex-shrink: 0;
+        background: var(--amber, #b45309);
+      }
+      .olb-bc-dot--pulse {
+        animation: olbPulseDot 1.6s ease-in-out infinite;
+      }
+      .olb-bc-dot--ok {
+        background: var(--green, #15803d);
+        box-shadow: 0 0 0 4px rgba(21, 128, 61, 0.2);
+      }
+      .olb-bc-retry-btn {
+        background: var(--green, #15803d) !important;
+        color: #ffffff !important;
+        border: 1px solid rgba(0, 0, 0, 0.12) !important;
+        font-size: 14px !important;
+        font-weight: 800 !important;
+        padding: 10px 18px !important;
+        border-radius: 11px !important;
+        box-shadow: 0 6px 18px rgba(21, 128, 61, 0.26);
+        cursor: pointer;
+      }
+      .olb-bc-retry-btn:hover {
+        filter: brightness(1.06);
+      }
+      .olb-bc-option {
+        padding: 16px;
+        border-radius: 15px;
+        border: 1px solid var(--border, #e7e5df);
+        background: var(--surface, #ffffff);
+        margin-bottom: 12px;
+      }
+      .olb-bc-option--primary {
+        border: 1.5px solid var(--gold-border, rgba(217,159,0,0.48));
+        background: linear-gradient(180deg, var(--gold-soft, rgba(255,199,29,0.12)) 0%, var(--surface, #ffffff) 44%);
+      }
+      .olb-bc-option--escape {
+        border: 1px dashed var(--border-strong, #d4d1c7);
+        background: var(--surface-2, #f2f0ea);
+      }
+      .olb-bc-copy-hero {
+        width: 100%;
+        justify-content: center;
+        padding: 12px 16px !important;
+        font-size: 14.5px !important;
+        font-weight: 800 !important;
+        border-radius: 12px !important;
+      }
+      .olb-bc-steps {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 9px;
+        margin-top: 12px;
+      }
+      @media (max-width: 640px) { .olb-bc-steps { grid-template-columns: 1fr; } }
+      .olb-bc-step {
+        padding: 10px 12px;
+        border-radius: 11px;
+        background: var(--surface-2, #f2f0ea);
+        border: 1px solid var(--border, #e7e5df);
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--ink-2, #3f3f46);
+      }
+      .olb-bc-step-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        border-radius: 999px;
+        background: var(--ink, #18181b);
+        color: var(--gold, #ffc71d);
+        font-size: 11px;
+        font-weight: 800;
+        margin-right: 6px;
+      }
+      .olb-bc-kbd {
+        display: inline-block;
+        padding: 1px 6px;
+        border-radius: 5px;
+        font-family: var(--font-mono, monospace);
+        font-size: 11px;
+        font-weight: 700;
+        background: var(--surface, #ffffff);
+        color: var(--ink, #18181b);
+        border: 1px solid var(--border-strong, #d4d1c7);
+        box-shadow: 0 1px 0 var(--border-strong, #d4d1c7);
+      }
+      .olb-bc-details {
+        margin-top: 11px;
+        padding: 10px 12px;
+        border-radius: 11px;
+        background: var(--surface-2, #f2f0ea);
+        border: 1px solid var(--border, #e7e5df);
+      }
+      .olb-bc-details summary {
+        cursor: pointer;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: var(--ink, #18181b);
+        list-style: none;
+      }
+      .olb-bc-details summary::-webkit-details-marker { display: none; }
+      .olb-bc-details summary::before {
+        content: '▸ ';
+        color: var(--muted, #6b6a65);
+      }
+      .olb-bc-details[open] summary::before {
+        content: '▾ ';
+      }
+      .olb-bc-textarea {
+        width: 100%;
+        min-height: 82px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--border-strong, #d4d1c7);
+        background: var(--surface, #ffffff);
+        color: var(--ink, #18181b);
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 1.5;
+        resize: vertical;
+        box-sizing: border-box;
+      }
+      .olb-bc-textarea:focus {
+        outline: none;
+        border-color: var(--gold, #ffc71d);
+        box-shadow: 0 0 0 3px var(--gold-soft, rgba(255,199,29,0.18));
+      }
+      .olb-bc-reason {
+        margin-top: 6px;
+        padding: 8px 11px;
+        border-radius: 10px;
+        font-size: 12px;
+        line-height: 1.45;
+        background: var(--surface-2, #f2f0ea);
+        border: 1px solid var(--border, #e7e5df);
+        color: var(--ink-2, #3f3f46);
+      }
+      [data-theme="dark"] .olb-connect-modal {
+        background: var(--surface, #18181b);
+        border-color: var(--border-strong, #3f3f46);
+      }
+      [data-theme="dark"] .olb-bc-option {
+        background: var(--surface, #1e1e23);
+        border-color: var(--border, #2e2e36);
+      }
+      [data-theme="dark"] .olb-bc-option--primary {
+        border-color: rgba(255, 199, 29, 0.45);
+        background: linear-gradient(180deg, rgba(255, 199, 29, 0.11) 0%, var(--surface, #1e1e23) 48%);
+      }
+      [data-theme="dark"] .olb-bc-option--escape,
+      [data-theme="dark"] .olb-bc-details,
+      [data-theme="dark"] .olb-bc-step,
+      [data-theme="dark"] .olb-bc-reason {
+        background: var(--surface-2, #26262c);
+        border-color: var(--border, #35353f);
+      }
+      [data-theme="dark"] .olb-bc-kbd {
+        background: #141418;
+        color: #f4f4f5;
+        border-color: #3f3f46;
+        box-shadow: 0 1px 0 #3f3f46;
+      }
+      [data-theme="dark"] .olb-bc-textarea {
+        background: #141418;
+        color: #f4f4f5;
+        border-color: #3f3f46;
+      }
+      [data-theme="dark"] .olb-bc-step-num {
+        background: var(--gold, #ffc71d);
+        color: #18181b;
+      }
     `;
     document.head.appendChild(style);
   }
@@ -868,6 +1088,7 @@
       err.status = res.status;
       err.code = data.code || data.storageState;
       err.payload = data;
+      err.data = data;
       throw err;
     }
     if (!res.ok && data.ok !== false) {
@@ -876,7 +1097,9 @@
         : extractMsg(data.message != null ? data.message : data.error, `HTTP ${res.status}`);
       const err = new Error(msg);
       err.status = res.status;
+      err.code = data.code;
       err.payload = data;
+      err.data = data;
       throw err;
     }
     if ((res.status === 202 || (data && data.pending === true)) && data && data.jobId && window.OL && typeof window.OL.pollAsyncAiJob === 'function') {
@@ -1561,6 +1784,890 @@
     defaultRootFolder: DEFAULT_ZD_ROOT,
     widgetPackage: '@7xsystems/zerodrive-widget',
     isWidgetRegistered: () => Boolean(window.customElements && window.customElements.get && window.customElements.get('zero-drive-picker')),
+  };
+
+  // ───────── Centered Quick Connect Your Computer / AI Modal ─────────
+  // Dead-simple, zero-jargon setup overlay that pops right in the middle of the
+  // screen without losing the user's place whenever Bridge / Aside / AI is offline.
+
+  const BRIDGE_RESTART_CMD_MAC = 'node ~/.outlier-lab/outlier-bridge.mjs --restart';
+  const BRIDGE_UPDATE_CMD_MAC = 'node ~/.outlier-lab/outlier-bridge.mjs --update';
+  const BRIDGE_RESTART_CMD_WIN = 'node "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs" --restart';
+  const BRIDGE_UPDATE_CMD_WIN = 'node "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs" --update';
+
+  const CLOUD_KEY_PROVIDERS = [
+    { id: 'gemini', label: 'Google Gemini', placeholder: 'AIzaSy…' },
+    { id: 'anthropic', label: 'Anthropic (Claude)', placeholder: 'sk-ant-api03-…' },
+    { id: 'openai', label: 'OpenAI (GPT)', placeholder: 'sk-proj-…' },
+    { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-v1-…' },
+  ];
+
+  function detectDefaultOs() {
+    try {
+      const p = String((navigator && (navigator.platform || navigator.userAgent)) || '');
+      return /win/i.test(p) ? 'win' : 'mac';
+    } catch (_) {
+      return 'mac';
+    }
+  }
+
+  function extractBridgeErrorMeta(errOrPayload) {
+    if (!errOrPayload) return { meta: null, message: '' };
+    const meta = (errOrPayload.data && typeof errOrPayload.data === 'object')
+      ? errOrPayload.data
+      : ((errOrPayload.payload && typeof errOrPayload.payload === 'object')
+          ? errOrPayload.payload
+          : (typeof errOrPayload === 'object' && !(errOrPayload instanceof Error) ? errOrPayload : null));
+    const message = extractMsg(errOrPayload, extractMsg(meta && (meta.message || meta.error), ''));
+    return { meta, message };
+  }
+
+  function isBridgeConnectError(errOrPayload) {
+    if (!errOrPayload) return false;
+    const { meta, message } = extractBridgeErrorMeta(errOrPayload);
+    const code = String((meta && meta.code) || errOrPayload.code || '').trim().toLowerCase();
+
+    // Never falsely pop up the modal on Firestore 429 quota throttling or explicit opt-out
+    if (meta && meta.bridgeRequired === false) return false;
+    if (errOrPayload.bridgeRequired === false) return false;
+    if (code === 'quota_throttled' || Boolean(meta && meta.degradedQuota)) return false;
+
+    // Structured backend signal
+    if (Boolean(meta && meta.bridgeRequired === true) || errOrPayload.bridgeRequired === true) return true;
+    if (code === 'bridge_required' || code === 'no_ai_provider' || code === 'aside_required' || code === 'bridge_offline') {
+      return true;
+    }
+
+    // Message fallback matching known bridge/Aside/no-AI errors
+    const msg = String(message || '').trim();
+    if (!msg) return false;
+    if (/Firestore\s+\w+\s+.*failed\s*\(429\)|RESOURCE_EXHAUSTED|Quota limit exceeded/i.test(msg)) return false;
+    return (
+      /Connect your (?:24\/7 |Local Subscription |Local CLI )?Bridge/i.test(msg) ||
+      /No\s+(?:["']?[a-z0-9_ -]{1,20}["']?\s+)?AI provider/i.test(msg) ||
+      /Aside Browser/i.test(msg) ||
+      /pair your (?:24\/7 )?(?:local )?bridge/i.test(msg) ||
+      /no (?:online |connected )?(?:24\/7 )?(?:local )?bridge/i.test(msg) ||
+      /bridge (?:is )?offline/i.test(msg) ||
+      /configure (?:your |an? )?(?:local )?(?:cli )?(?:bridge|ai provider)/i.test(msg) ||
+      /no ai engine/i.test(msg)
+    );
+  }
+
+  let _bcModal = null;
+
+  function closeBridgeConnectModal() {
+    if (_bcModal) {
+      const ref = _bcModal;
+      _bcModal = null;
+      ref.closed = true;
+      if (ref.pollTimer) {
+        clearInterval(ref.pollTimer);
+        ref.pollTimer = null;
+      }
+      if (ref.autoRetryTimer) {
+        clearTimeout(ref.autoRetryTimer);
+        ref.autoRetryTimer = null;
+      }
+      if (ref.copyFlashTimer) {
+        clearTimeout(ref.copyFlashTimer);
+        ref.copyFlashTimer = null;
+      }
+      if (typeof ref.cleanup === 'function') {
+        try { ref.cleanup(); } catch (_) {}
+      }
+      if (typeof ref.onClose === 'function') {
+        try { ref.onClose(); } catch (_) {}
+      }
+    }
+    const existing = document.getElementById('ol-bridge-connect-modal');
+    if (existing) existing.remove();
+  }
+
+  function openBridgeConnectModal(options = {}) {
+    ensureStyles();
+
+    const opts = options && typeof options === 'object' ? options : {};
+
+    // If modal is already open, smoothly upgrade its callbacks/context in place
+    // without losing the generated pairing code or resetting typed text.
+    if (_bcModal && !_bcModal.closed && document.getElementById('ol-bridge-connect-modal')) {
+      const m = _bcModal;
+      if (opts.title) m.title = String(opts.title);
+      if (opts.reason || opts.errorMessage || opts.message) {
+        m.reason = String(opts.reason || opts.errorMessage || opts.message);
+      }
+      if (opts.actionLabel) m.actionLabel = String(opts.actionLabel);
+      if (typeof opts.needsAside === 'boolean') m.needsAside = opts.needsAside;
+      if (typeof opts.asideDisabled === 'boolean') m.asideDisabled = opts.asideDisabled;
+      if (typeof opts.hasOnlineNonAsideBridge === 'boolean') m.hasOnlineNonAsideBridge = opts.hasOnlineNonAsideBridge;
+      if (typeof opts.canUseScriptFallback === 'boolean') m.canUseScriptFallback = opts.canUseScriptFallback;
+      if (typeof opts.autoRetry === 'boolean') m.autoRetry = opts.autoRetry;
+      if (typeof opts.onConnected === 'function') m.onConnected = opts.onConnected;
+      if (typeof opts.onFallbackScript === 'function') m.onFallbackScript = opts.onFallbackScript;
+      if (typeof opts.onClose === 'function') m.onClose = opts.onClose;
+      if (typeof opts.defaultScript === 'string' && !m.scriptDraft) m.scriptDraft = opts.defaultScript;
+      if (typeof m.refreshDynamicSections === 'function') m.refreshDynamicSections();
+      return window.OLBridgeConnectModal;
+    }
+
+    closeBridgeConnectModal();
+
+    const m = {
+      closed: false,
+      title: String(opts.title || 'Connect Your Computer or AI'),
+      reason: String(opts.reason || opts.errorMessage || opts.message || ''),
+      actionLabel: String(opts.actionLabel || ''),
+      needsAside: Boolean(opts.needsAside),
+      asideDisabled: Boolean(opts.asideDisabled),
+      hasOnlineNonAsideBridge: Boolean(opts.hasOnlineNonAsideBridge),
+      canUseScriptFallback: opts.canUseScriptFallback !== undefined
+        ? Boolean(opts.canUseScriptFallback)
+        : typeof opts.onFallbackScript === 'function',
+      autoRetry: Boolean(opts.autoRetry),
+      autoRetryDelayMs: opts.autoRetryDelayMs != null ? Number(opts.autoRetryDelayMs) : 900,
+      autoRetryFired: false,
+      onConnected: typeof opts.onConnected === 'function' ? opts.onConnected : null,
+      onFallbackScript: typeof opts.onFallbackScript === 'function' ? opts.onFallbackScript : null,
+      onClose: typeof opts.onClose === 'function' ? opts.onClose : null,
+      os: opts.os === 'win' ? 'win' : (opts.os === 'mac' ? 'mac' : detectDefaultOs()),
+      pairing: null,
+      pairingLoading: false,
+      pairingError: '',
+      copiedCmd: false,
+      bridges: [],
+      checkingDevices: false,
+      lastCheckedAt: 0,
+      connectedDevice: null,
+      connectedHasAside: false,
+      cloudConnectedProvider: '',
+      cloudKeyProvider: 'gemini',
+      cloudKeySaving: false,
+      cloudKeyError: '',
+      openRouterBusy: false,
+      scriptDraft: String(opts.defaultScript || ''),
+      scriptError: '',
+      pollTimer: null,
+      autoRetryTimer: null,
+      copyFlashTimer: null,
+      cleanup: null,
+      refreshDynamicSections: null,
+    };
+    _bcModal = m;
+
+    const wrap = document.createElement('div');
+    wrap.id = 'ol-bridge-connect-modal';
+    wrap.className = 'olb-modal-backdrop olb-connect-backdrop';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.setAttribute('aria-labelledby', 'ol-bc-title');
+
+    const resolveOrigin = () => {
+      try {
+        return (window.location && window.location.origin && window.location.origin !== 'null')
+          ? window.location.origin
+          : 'https://outlier.aisimple.co';
+      } catch (_) {
+        return 'https://outlier.aisimple.co';
+      }
+    };
+
+    const getInstallCmd = () => {
+      if (!m.pairing || !m.pairing.code) return '';
+      if (m.os === 'win') {
+        if (m.pairing.commandWin) return m.pairing.commandWin;
+        const origin = resolveOrigin();
+        return `New-Item -ItemType Directory -Force "$env:USERPROFILE\\.outlier-lab" | Out-Null; curl.exe -fsSL "${origin}/api/bridge/script" -o "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs"; node "$env:USERPROFILE\\.outlier-lab\\outlier-bridge.mjs" --server "${origin}" --pair "${m.pairing.code}" --install`;
+      }
+      if (m.pairing.commandMac) return m.pairing.commandMac;
+      const origin = resolveOrigin();
+      return `mkdir -p ~/.outlier-lab && curl -fsSL "${origin}/api/bridge/script" -o ~/.outlier-lab/outlier-bridge.mjs && node ~/.outlier-lab/outlier-bridge.mjs --server "${origin}" --pair "${m.pairing.code}" --install`;
+    };
+
+    const isPairingExpired = () => Boolean(m.pairing && m.pairing.expiresAt && Number(m.pairing.expiresAt) <= Date.now());
+
+    const triggerRetryNow = () => {
+      const cb = m.onConnected;
+      const ctx = {
+        mode: (m.connectedDevice && (!m.needsAside || m.connectedHasAside))
+          ? 'bridge'
+          : (m.cloudConnectedProvider ? 'cloud_ai' : (m.connectedDevice ? 'bridge' : 'manual')),
+        device: m.connectedDevice,
+        devices: m.bridges.slice(),
+        provider: m.cloudConnectedProvider || '',
+      };
+      closeBridgeConnectModal();
+      if (typeof cb === 'function') {
+        try { cb(ctx); } catch (err) { toast(extractMsg(err, 'Retry failed'), 'error'); }
+      } else {
+        toast('Connected! You can retry your action now.', 'success');
+      }
+    };
+
+    const renderLiveBar = () => {
+      const slot = wrap.querySelector('#ol-bc-live-bar-slot');
+      if (!slot) return;
+
+      const hasBridge = Boolean(m.connectedDevice);
+      const hasFullBridge = Boolean(hasBridge && (!m.needsAside || m.connectedHasAside));
+      const hasCloud = Boolean(m.cloudConnectedProvider);
+      const bridgeName = (m.connectedDevice && (m.connectedDevice.deviceName || m.connectedDevice.name || m.connectedDevice.bridgeId)) || 'Your Computer';
+      const caps = (m.connectedDevice && m.connectedDevice.capabilities) || {};
+      const capLabels = [];
+      if (caps.aside) capLabels.push('Aside Watch+Listen');
+      if (caps.codex) capLabels.push('Codex');
+      if (caps.claude) capLabels.push('Claude');
+      if (caps.gemini_cli) capLabels.push('Gemini');
+      if (caps.ollama) capLabels.push('Ollama');
+
+      const partialAside = hasBridge && !hasFullBridge && !hasCloud;
+      const barCls = (hasFullBridge || hasCloud)
+        ? 'olb-bc-live-bar olb-bc-live-bar--connected'
+        : (partialAside ? 'olb-bc-live-bar olb-bc-live-bar--partial' : 'olb-bc-live-bar olb-bc-live-bar--waiting');
+
+      if (hasFullBridge) {
+        slot.innerHTML = `
+          <div class="${barCls}" id="ol-bc-live-bar" data-status="connected">
+            <div style="display:flex;align-items:center;gap:10px;min-width:200px;flex:1;">
+              <span class="olb-bc-dot olb-bc-dot--ok" aria-hidden="true"></span>
+              <div>
+                <div style="font-size:14.5px;font-weight:800;color:var(--green,#15803d);">● Connected to ${esc(bridgeName)}</div>
+                <div class="olb-muted">${capLabels.length ? `Ready: ${esc(capLabels.join(' · '))}` : 'Your computer is online and ready to run.'}</div>
+              </div>
+            </div>
+            <button type="button" class="cos-btn olb-bc-retry-btn" id="ol-bc-retry-btn">▶ Retry Now</button>
+          </div>
+        `;
+      } else if (hasCloud) {
+        slot.innerHTML = `
+          <div class="${barCls}" id="ol-bc-live-bar" data-status="connected">
+            <div style="display:flex;align-items:center;gap:10px;min-width:200px;flex:1;">
+              <span class="olb-bc-dot olb-bc-dot--ok" aria-hidden="true"></span>
+              <div>
+                <div style="font-size:14.5px;font-weight:800;color:var(--green,#15803d);">● Cloud AI Connected (${esc(m.cloudConnectedProvider)})</div>
+                <div class="olb-muted">Saved securely — click Retry Now to pick up right where you left off.</div>
+              </div>
+            </div>
+            <button type="button" class="cos-btn olb-bc-retry-btn" id="ol-bc-retry-btn">▶ Retry Now</button>
+          </div>
+        `;
+      } else if (partialAside) {
+        slot.innerHTML = `
+          <div class="${barCls}" id="ol-bc-live-bar" data-status="partial">
+            <div style="display:flex;align-items:center;gap:10px;min-width:200px;flex:1;">
+              <span class="olb-bc-dot olb-bc-dot--ok" aria-hidden="true"></span>
+              <div>
+                <div style="font-size:14px;font-weight:800;">● Connected to ${esc(bridgeName)} <span class="olb-pill olb-pill--warn" style="margin-left:4px;">Aside Browser Not Detected</span></div>
+                <div class="olb-muted">${m.asideDisabled ? 'Aside Watch+Listen is paused in Settings. Enable it or restart your Bridge below.' : 'Open Aside Browser on that computer (or restart your Bridge below) for full video + audio watching.'}</div>
+              </div>
+            </div>
+            <button type="button" class="cos-btn olb-bc-retry-btn" id="ol-bc-retry-btn">▶ Retry Now</button>
+          </div>
+        `;
+      } else {
+        slot.innerHTML = `
+          <div class="${barCls}" id="ol-bc-live-bar" data-status="waiting">
+            <div style="display:flex;align-items:center;gap:10px;min-width:200px;flex:1;">
+              <span class="olb-bc-dot olb-bc-dot--pulse" aria-hidden="true"></span>
+              <div>
+                <div style="font-size:13.5px;font-weight:700;">Listening for your computer…</div>
+                <div class="olb-muted">${m.checkingDevices ? 'Checking connected devices…' : 'Auto-detects every 3 seconds — the moment you run the command below, this flips green.'}</div>
+              </div>
+            </div>
+            <button type="button" class="cos-btn cos-btn--sm" id="ol-bc-check-now" ${m.checkingDevices ? 'disabled' : ''}>↻ Check Now</button>
+          </div>
+        `;
+      }
+
+      slot.querySelector('#ol-bc-retry-btn')?.addEventListener('click', triggerRetryNow);
+      slot.querySelector('#ol-bc-check-now')?.addEventListener('click', () => pollBridgeDevices(true));
+    };
+
+    const renderPairingSection = () => {
+      const slot = wrap.querySelector('#ol-bc-pair-slot');
+      if (!slot) return;
+
+      const expired = isPairingExpired();
+      const hasValidCode = Boolean(m.pairing && m.pairing.code && !expired);
+      const cmd = hasValidCode ? getInstallCmd() : '';
+      const restartCmd = m.os === 'win' ? BRIDGE_RESTART_CMD_WIN : BRIDGE_RESTART_CMD_MAC;
+      const updateCmd = m.os === 'win' ? BRIDGE_UPDATE_CMD_WIN : BRIDGE_UPDATE_CMD_MAC;
+
+      const stepsHtml = m.os === 'win'
+        ? `
+          <div class="olb-bc-steps">
+            <div class="olb-bc-step"><span class="olb-bc-step-num">1</span><strong>Click Copy</strong>Click the big button above to copy your personal command.</div>
+            <div class="olb-bc-step"><span class="olb-bc-step-num">2</span><strong>Open PowerShell</strong>Press <kbd class="olb-bc-kbd">Win</kbd>, type <strong>PowerShell</strong>, press <kbd class="olb-bc-kbd">Enter</kbd>.</div>
+            <div class="olb-bc-step"><span class="olb-bc-step-num">3</span><strong>Paste &amp; Enter</strong>Right-click (or <kbd class="olb-bc-kbd">Ctrl + V</kbd>), press <kbd class="olb-bc-kbd">Enter</kbd> — done forever, auto-updates in background!</div>
+          </div>
+        `
+        : `
+          <div class="olb-bc-steps">
+            <div class="olb-bc-step"><span class="olb-bc-step-num">1</span><strong>Click Copy</strong>Click the big button above to copy your personal command.</div>
+            <div class="olb-bc-step"><span class="olb-bc-step-num">2</span><strong>Open Terminal</strong>Press <kbd class="olb-bc-kbd">⌘ + Space</kbd>, type <strong>Terminal</strong>, press <kbd class="olb-bc-kbd">Enter</kbd>.</div>
+            <div class="olb-bc-step"><span class="olb-bc-step-num">3</span><strong>Paste &amp; Enter</strong>Press <kbd class="olb-bc-kbd">⌘ + V</kbd>, press <kbd class="olb-bc-kbd">Enter</kbd> — done forever, auto-updates in background!</div>
+          </div>
+        `;
+
+      const detailsWasOpen = Boolean(slot.querySelector('#ol-bc-already-installed')?.open);
+
+      slot.innerHTML = `
+        <div class="olb-row" style="margin-bottom:10px;gap:8px;">
+          <div class="olb-row-start">
+            <span class="olb-pill olb-pill--gold">Option 1 · Recommended · $0 API Key</span>
+            ${hasValidCode ? `<span class="olb-pill cos-mono" id="ol-bc-pair-code">${esc(m.pairing.code)}</span>` : ''}
+            ${expired ? `<span class="olb-pill olb-pill--warn">Code expired</span>` : ''}
+          </div>
+          <div class="olb-row-start">
+            <button type="button" class="cos-btn cos-btn--sm ${m.os === 'mac' ? 'cos-btn--primary' : ''}" data-bc-os="mac">Mac</button>
+            <button type="button" class="cos-btn cos-btn--sm ${m.os === 'win' ? 'cos-btn--primary' : ''}" data-bc-os="win">Windows</button>
+            <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-bc-new-code" ${m.pairingLoading ? 'disabled' : ''}>${m.pairingLoading ? 'Generating…' : '↻ New Code'}</button>
+          </div>
+        </div>
+
+        <h4 class="olb-title" style="margin:0 0 4px;">Connect This Computer in 1 Click</h4>
+        <p class="olb-sub" style="margin-bottom:10px;">Uses your own computer &amp; subscriptions at <strong>$0 API cost</strong> — works silently in the background forever.</p>
+
+        ${m.pairingLoading && !hasValidCode ? `
+          <div class="olb-card olb-card--soft" style="padding:14px;text-align:center;margin-bottom:10px;">
+            <span class="olb-muted">Preparing your personal 1-click pairing command…</span>
+          </div>
+        ` : m.pairingError && !hasValidCode ? `
+          <div class="olb-card olb-card--soft" style="padding:12px 14px;margin-bottom:10px;border-color:var(--amber,#b45309);">
+            <div style="font-size:12.5px;color:var(--red,#b91c1c);margin-bottom:8px;">${esc(m.pairingError)}</div>
+            <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-bc-retry-pair">↻ Try Generating Code Again</button>
+          </div>
+        ` : hasValidCode ? `
+          <button type="button" class="cos-btn cos-btn--primary olb-bc-copy-hero" id="ol-bc-copy-cmd">
+            ${m.copiedCmd ? '✓ Copied! Now paste into ' + (m.os === 'win' ? 'PowerShell' : 'Terminal') + ' & press Enter' : '📋 Copy 1-Click Command'}
+          </button>
+          <pre class="olb-code-box" id="ol-bc-cmd-pre" style="font-size:11.5px;max-height:84px;overflow-y:auto;">${esc(cmd)}</pre>
+        ` : `
+          <button type="button" class="cos-btn cos-btn--primary olb-bc-copy-hero" id="ol-bc-retry-pair">↻ Generate Fresh Pairing Command</button>
+        `}
+
+        ${stepsHtml}
+
+        <details class="olb-bc-details" id="ol-bc-already-installed" ${detailsWasOpen ? 'open' : ''}>
+          <summary>Already installed earlier? (2-second wake-up fix)</summary>
+          <div style="margin-top:9px;display:flex;flex-direction:column;gap:8px;">
+            <div class="olb-muted">
+              <strong>Mac Menu Bar:</strong> Click the <strong>⚡</strong> icon in your Mac's top Menu Bar → <strong>Restart Bridge Daemon</strong>.
+            </div>
+            <div class="olb-row-start" style="gap:6px;">
+              <button type="button" class="cos-btn cos-btn--sm" id="ol-bc-copy-restart" title="${esc(restartCmd)}">📋 Copy Restart Command</button>
+              <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-bc-copy-update" title="${esc(updateCmd)}">📋 Copy Update Command</button>
+            </div>
+            <code class="olb-muted" style="font-family:var(--font-mono,monospace);font-size:11px;word-break:break-all;">${esc(restartCmd)}</code>
+          </div>
+        </details>
+      `;
+
+      slot.querySelectorAll('[data-bc-os]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextOs = btn.getAttribute('data-bc-os') === 'win' ? 'win' : 'mac';
+          if (m.os !== nextOs) {
+            m.os = nextOs;
+            m.copiedCmd = false;
+            renderPairingSection();
+          }
+        });
+      });
+
+      slot.querySelector('#ol-bc-new-code')?.addEventListener('click', () => fetchPairingCode(true));
+      slot.querySelector('#ol-bc-retry-pair')?.addEventListener('click', () => fetchPairingCode(true));
+      slot.querySelector('#ol-bc-copy-cmd')?.addEventListener('click', () => {
+        const curCmd = getInstallCmd();
+        if (!curCmd) return;
+        copyText(curCmd, m.os === 'win' ? 'Copied! Paste into PowerShell and press Enter' : 'Copied! Open Terminal, press ⌘ + V, then Enter');
+        m.copiedCmd = true;
+        renderPairingSection();
+        if (m.copyFlashTimer) clearTimeout(m.copyFlashTimer);
+        m.copyFlashTimer = setTimeout(() => {
+          if (!m.closed) {
+            m.copiedCmd = false;
+            renderPairingSection();
+          }
+        }, 4500);
+      });
+      slot.querySelector('#ol-bc-copy-restart')?.addEventListener('click', () => {
+        copyText(restartCmd, 'Restart command copied — paste in Terminal');
+      });
+      slot.querySelector('#ol-bc-copy-update')?.addEventListener('click', () => {
+        copyText(updateCmd, 'Update command copied — paste in Terminal');
+      });
+    };
+
+    const renderFallbackOption = () => {
+      const slot = wrap.querySelector('#ol-bc-fallback-slot');
+      if (!slot) return;
+      if (typeof m.onFallbackScript !== 'function' || m.canUseScriptFallback === false) {
+        slot.innerHTML = '';
+        return;
+      }
+      const noAiConfiguredYet = Boolean(
+        latestAiStatus &&
+        !latestAiStatus.default &&
+        Number(latestAiStatus.bridgeCount || 0) === 0 &&
+        !(Array.isArray(latestAiStatus.providers) && latestAiStatus.providers.some((p) => p && p.ready)) &&
+        !m.connectedDevice &&
+        !m.cloudConnectedProvider
+      );
+      slot.innerHTML = `
+        <div class="olb-bc-option olb-bc-option--escape" id="ol-bc-script-fallback">
+          <div class="olb-row-start" style="margin-bottom:6px;">
+            <span class="olb-pill olb-pill--blue">Option 3 · Instant Escape Hatch</span>
+            ${noAiConfiguredYet ? `<span class="olb-pill olb-pill--warn">Requires Option 1 or 2 above if no AI is active yet</span>` : ''}
+          </div>
+          <h4 class="olb-title" style="margin:0 0 4px;">Or paste a quick script/transcript to analyze right now without video</h4>
+          <p class="olb-muted" style="margin-bottom:9px;">Skip video watching for now and get a fast hook, pacing &amp; CTA review immediately.</p>
+          <textarea class="olb-bc-textarea" id="ol-bc-script-input" placeholder="Paste your spoken hook, script, or rough talking points here…">${esc(m.scriptDraft)}</textarea>
+          ${m.scriptError ? `<div style="font-size:12px;color:var(--red,#b91c1c);margin-top:6px;">${esc(m.scriptError)}</div>` : ''}
+          <div class="olb-row" style="margin-top:9px;">
+            <span class="olb-muted">Runs script-only review right on this draft.</span>
+            <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-bc-script-submit">▶ Run Script Review</button>
+          </div>
+        </div>
+      `;
+
+      const ta = slot.querySelector('#ol-bc-script-input');
+      if (ta) {
+        ta.addEventListener('input', () => {
+          m.scriptDraft = ta.value;
+          if (m.scriptError && ta.value.trim()) {
+            m.scriptError = '';
+          }
+        });
+      }
+      slot.querySelector('#ol-bc-script-submit')?.addEventListener('click', () => {
+        const curTa = slot.querySelector('#ol-bc-script-input');
+        const txt = String(curTa ? curTa.value : m.scriptDraft || '').trim();
+        if (!txt) {
+          m.scriptError = 'Paste at least a short hook or script first.';
+          renderFallbackOption();
+          return;
+        }
+        const cb = m.onFallbackScript;
+        closeBridgeConnectModal();
+        if (typeof cb === 'function') {
+          try { cb(txt); } catch (err) { toast(extractMsg(err, 'Script review failed'), 'error'); }
+        }
+      });
+    };
+
+    const renderReasonHeader = () => {
+      const titleEl = wrap.querySelector('#ol-bc-title');
+      if (titleEl) titleEl.textContent = m.title;
+      const reasonEl = wrap.querySelector('#ol-bc-reason-slot');
+      if (reasonEl) {
+        reasonEl.innerHTML = m.reason
+          ? `<div class="olb-bc-reason">${esc(m.reason)}</div>`
+          : '';
+      }
+    };
+
+    m.refreshDynamicSections = () => {
+      renderReasonHeader();
+      renderLiveBar();
+      renderFallbackOption();
+    };
+
+    const fetchPairingCode = async (force) => {
+      if (m.closed) return null;
+      if (!force && m.pairing && m.pairing.code && !isPairingExpired()) {
+        renderPairingSection();
+        return m.pairing;
+      }
+      if (m.pairingLoading) return null;
+      m.pairingLoading = true;
+      m.pairingError = '';
+      renderPairingSection();
+      try {
+        const res = await apiJson('/api/bridge/pair', {
+          workspaceId: getActiveWorkspaceId(),
+        });
+        if (m.closed) return null;
+        if (!res || res.ok === false || !res.code) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not generate pairing code right now.'));
+        }
+        m.pairing = {
+          code: res.code,
+          expiresAt: res.expiresAt || (Date.now() + 10 * 60 * 1000),
+          commandMac: res.commandMac || '',
+          commandWin: res.commandWin || '',
+        };
+        m.pairingExpiredRendered = false;
+        // Also share with Settings panel state so both stay in sync
+        uiState.pairing = {
+          ...m.pairing,
+          commandMacForeground: res.commandMacForeground || '',
+          commandUninstall: res.commandUninstall || '',
+        };
+        m.pairingError = '';
+      } catch (err) {
+        if (m.closed) return null;
+        m.pairingError = extractMsg(err, 'Could not generate pairing code — make sure you are signed in.');
+      } finally {
+        if (!m.closed) {
+          m.pairingLoading = false;
+          renderPairingSection();
+        }
+      }
+      return m.pairing;
+    };
+
+    const pollBridgeDevices = async (manual) => {
+      if (m.closed) return [];
+      if (!manual && document.hidden) return m.bridges;
+      if (m.checkingDevices) return m.bridges;
+      m.checkingDevices = true;
+      if (manual) renderLiveBar();
+      try {
+        const wsId = getActiveWorkspaceId();
+        const res = await apiJson(`/api/bridge/devices?workspace=${encodeURIComponent(wsId)}`);
+        if (m.closed) return [];
+        const list = Array.isArray(res && res.bridges) ? res.bridges : [];
+        const wasConnected = Boolean(m.connectedDevice && (!m.needsAside || m.connectedHasAside));
+        m.bridges = list;
+        m.lastCheckedAt = Date.now();
+        const asideMatch = list.find((b) => b && b.capabilities && b.capabilities.aside);
+        const bestBridge = asideMatch || list[0] || null;
+        m.connectedDevice = bestBridge;
+        m.connectedHasAside = Boolean(asideMatch);
+        const isNowFullyConnected = Boolean(bestBridge && (!m.needsAside || asideMatch));
+
+        if (!wasConnected && isNowFullyConnected) {
+          refreshAiStatusOnly().catch(() => {});
+          if (window.OL && typeof window.OL.probeAiStatus === 'function') {
+            window.OL.probeAiStatus().catch(() => {});
+          }
+          if (m.autoRetry && typeof m.onConnected === 'function' && !m.autoRetryFired) {
+            m.autoRetryFired = true;
+            const delay = Math.max(0, Number(m.autoRetryDelayMs) || 0);
+            if (delay === 0) {
+              triggerRetryNow();
+              return list;
+            }
+            m.autoRetryTimer = setTimeout(() => {
+              if (!m.closed) triggerRetryNow();
+            }, delay);
+          }
+        }
+      } catch (_) {
+        // Silent poll error — keep modal open and retry on next 3s tick
+      } finally {
+        if (!m.closed) {
+          m.checkingDevices = false;
+          renderLiveBar();
+          if (m.pairing && isPairingExpired() && !m.pairingExpiredRendered) {
+            m.pairingExpiredRendered = true;
+            renderPairingSection();
+          }
+        }
+      }
+      return m.bridges;
+    };
+
+    // Initial full static shell render (dynamic slots updated in-place to preserve focus!)
+    wrap.innerHTML = `
+      <div class="olb-modal olb-connect-modal">
+        <div class="olb-modal-head">
+          <div style="flex:1;min-width:0;">
+            <div class="olb-row-start" style="margin-bottom:5px;">
+              <span class="olb-pill olb-pill--gold">⚡ Quick Connect</span>
+              <span class="olb-pill">Zero Page Reload</span>
+              ${m.actionLabel ? `<span class="olb-pill olb-pill--blue">${esc(m.actionLabel)}</span>` : ''}
+            </div>
+            <h3 class="olb-hero-title" id="ol-bc-title" style="margin:0;">${esc(m.title)}</h3>
+            <div class="olb-muted" style="margin-top:3px;">Connect your computer once (free, no API key) or sign in with 1-click Cloud AI — then hit Retry right here.</div>
+            <div id="ol-bc-reason-slot"></div>
+          </div>
+          <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-bc-close" aria-label="Close" style="font-size:16px;line-height:1;">×</button>
+        </div>
+
+        <div class="olb-modal-body">
+          <!-- Live Auto-Detection Bar (polls GET /api/bridge/devices every 3s) -->
+          <div id="ol-bc-live-bar-slot"></div>
+
+          <!-- Option 1: Primary · Connect This Computer in 1 Click -->
+          <div class="olb-bc-option olb-bc-option--primary" id="ol-bc-pair-slot"></div>
+
+          <!-- Option 2: Zero Terminal · Connect Cloud AI in 1 Click -->
+          <div class="olb-bc-option" id="ol-bc-cloud-option">
+            <div class="olb-row-start" style="margin-bottom:6px;">
+              <span class="olb-pill olb-pill--blue">Option 2 · Zero Terminal</span>
+              <span class="olb-pill">Works in Browser</span>
+            </div>
+            <h4 class="olb-title" style="margin:0 0 4px;">Connect Cloud AI in 1 Click</h4>
+            <p class="olb-sub" style="margin-bottom:10px;">Don't want to open Terminal? Connect OpenRouter in 1 click or paste an API key — works immediately.</p>
+            <div class="olb-row-start" style="gap:8px;">
+              <button type="button" class="cos-btn cos-btn--primary" id="ol-bc-openrouter-btn">⚡ Sign in with OpenRouter (1-Click Browser)</button>
+            </div>
+
+            <details class="olb-bc-details" id="ol-bc-paste-key-details">
+              <summary>Or paste a Gemini, Anthropic, or OpenAI API key</summary>
+              <div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                <select class="olb-select" id="ol-bc-key-provider" aria-label="Cloud AI Provider">
+                  ${CLOUD_KEY_PROVIDERS.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}
+                </select>
+                <input
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  class="olb-input"
+                  id="ol-bc-key-input"
+                  placeholder="${esc(CLOUD_KEY_PROVIDERS[0].placeholder)}"
+                  aria-label="API Key"
+                  style="flex:1;min-width:190px;"
+                />
+                <button type="button" class="cos-btn cos-btn--primary cos-btn--sm" id="ol-bc-key-save">Save Key</button>
+              </div>
+              <div id="ol-bc-key-status" class="olb-muted" style="margin-top:6px;"></div>
+            </details>
+          </div>
+
+          <!-- Option 3: Inline Escape Hatch (Reel Analyzer script fallback) -->
+          <div id="ol-bc-fallback-slot"></div>
+        </div>
+
+        <div class="olb-modal-foot">
+          <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-bc-open-settings">Open Full AI &amp; Bridge Settings →</button>
+          <button type="button" class="cos-btn cos-btn--ghost cos-btn--sm" id="ol-bc-dismiss">Dismiss</button>
+        </div>
+      </div>
+    `;
+
+    wrap.addEventListener('click', (e) => {
+      if (e.target === wrap) closeBridgeConnectModal();
+    });
+    document.body.appendChild(wrap);
+
+    // Wire static shell buttons
+    wrap.querySelector('#ol-bc-close')?.addEventListener('click', closeBridgeConnectModal);
+    wrap.querySelector('#ol-bc-dismiss')?.addEventListener('click', closeBridgeConnectModal);
+    wrap.querySelector('#ol-bc-open-settings')?.addEventListener('click', () => {
+      closeBridgeConnectModal();
+      uiState.activeInSettings = true;
+      if (window.OL && typeof window.OL.navigate === 'function') {
+        window.OL.navigate('settings');
+      } else {
+        window.location.hash = '#/settings';
+      }
+    });
+
+    // Wire Option 2: OpenRouter 1-click OAuth
+    wrap.querySelector('#ol-bc-openrouter-btn')?.addEventListener('click', async (ev) => {
+      if (m.openRouterBusy) return;
+      const btn = ev.currentTarget;
+      m.openRouterBusy = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Opening OpenRouter…';
+      }
+      try {
+        const returnPath = `${(window.location && window.location.pathname) || '/'}${(window.location && window.location.hash) || '#/settings'}`;
+        const res = await apiJson('/api/oauth/openrouter/authorize', {
+          scope: 'user',
+          workspaceId: getActiveWorkspaceId(),
+          returnTo: returnPath,
+        });
+        if (res && res.ok && res.authorizeUrl) {
+          window.location.assign(res.authorizeUrl);
+          return;
+        }
+        throw new Error(extractMsg(res && (res.message || res.error), 'Could not start OpenRouter sign-in.'));
+      } catch (err) {
+        toast(extractMsg(err, 'OpenRouter sign-in failed'), 'error');
+        if (!m.closed && btn) {
+          btn.disabled = false;
+          btn.textContent = '⚡ Sign in with OpenRouter (1-Click Browser)';
+        }
+      } finally {
+        m.openRouterBusy = false;
+      }
+    });
+
+    // Wire Option 2: Quick-paste Gemini / Anthropic / OpenAI / OpenRouter key save
+    const keyProvSel = wrap.querySelector('#ol-bc-key-provider');
+    const keyInput = wrap.querySelector('#ol-bc-key-input');
+    const keySaveBtn = wrap.querySelector('#ol-bc-key-save');
+    const keyStatusEl = wrap.querySelector('#ol-bc-key-status');
+
+    if (keyProvSel && keyInput) {
+      keyProvSel.addEventListener('change', () => {
+        m.cloudKeyProvider = keyProvSel.value || 'gemini';
+        const spec = CLOUD_KEY_PROVIDERS.find((p) => p.id === m.cloudKeyProvider) || CLOUD_KEY_PROVIDERS[0];
+        keyInput.placeholder = spec.placeholder;
+      });
+    }
+
+    const doSaveQuickKey = async () => {
+      if (m.cloudKeySaving) return;
+      const provId = (keyProvSel && keyProvSel.value) || m.cloudKeyProvider || 'gemini';
+      const rawKey = String((keyInput && keyInput.value) || '').trim();
+      if (!rawKey) {
+        if (keyStatusEl) {
+          keyStatusEl.textContent = 'Paste an API key first before saving.';
+          keyStatusEl.style.color = 'var(--red, #b91c1c)';
+        }
+        return;
+      }
+      m.cloudKeySaving = true;
+      if (keySaveBtn) {
+        keySaveBtn.disabled = true;
+        keySaveBtn.textContent = 'Saving…';
+      }
+      if (keyStatusEl) {
+        keyStatusEl.textContent = 'Encrypting & saving your key…';
+        keyStatusEl.style.color = '';
+      }
+      try {
+        const res = await apiJson('/api/ai/config', {
+          scope: 'user',
+          workspaceId: getActiveWorkspaceId(),
+          apiKeys: { [provId]: rawKey },
+        });
+        if (m.closed) return;
+        if (!res || res.ok === false) {
+          throw new Error(extractMsg(res && (res.message || res.error), 'Could not save API key.'));
+        }
+        const spec = CLOUD_KEY_PROVIDERS.find((p) => p.id === provId);
+        const provLabel = (spec && spec.label) || provId.toUpperCase();
+        m.cloudConnectedProvider = provLabel;
+        if (keyInput) keyInput.value = '';
+        if (keyStatusEl) {
+          keyStatusEl.textContent = `✓ ${provLabel} key saved! Click ▶ Retry Now above.`;
+          keyStatusEl.style.color = 'var(--green, #15803d)';
+        }
+        if (res.status) {
+          latestAiStatus = res.status;
+          updateSidebarBadge(res.status);
+        } else {
+          refreshAiStatusOnly().catch(() => {});
+        }
+        if (window.OL && typeof window.OL.probeAiStatus === 'function') {
+          window.OL.probeAiStatus().catch(() => {});
+        }
+        toast(`${provLabel} key saved! Click Retry Now to continue.`, 'success');
+        renderLiveBar();
+      } catch (err) {
+        if (m.closed) return;
+        const msg = extractMsg(err, 'Failed saving API key');
+        if (keyStatusEl) {
+          keyStatusEl.textContent = msg;
+          keyStatusEl.style.color = 'var(--red, #b91c1c)';
+        }
+        toast(msg, 'error');
+      } finally {
+        m.cloudKeySaving = false;
+        if (!m.closed && keySaveBtn) {
+          keySaveBtn.disabled = false;
+          keySaveBtn.textContent = 'Save Key';
+        }
+      }
+    };
+
+    keySaveBtn?.addEventListener('click', doSaveQuickKey);
+    keyInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        doSaveQuickKey();
+      }
+    });
+
+    // Global Escape + Route-change cleanup so modal is NEVER stuck across hash navigation
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        closeBridgeConnectModal();
+      }
+    };
+    const onRouteExit = () => closeBridgeConnectModal();
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('hashchange', onRouteExit);
+    window.addEventListener('popstate', onRouteExit);
+    const unsubOlRoute = window.OL && typeof window.OL.on === 'function'
+      ? window.OL.on('route:change', onRouteExit)
+      : null;
+
+    m.cleanup = () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('hashchange', onRouteExit);
+      window.removeEventListener('popstate', onRouteExit);
+      if (typeof unsubOlRoute === 'function') {
+        try { unsubOlRoute(); } catch (_) {}
+      }
+    };
+
+    // Initial render of dynamic sections
+    renderReasonHeader();
+    renderLiveBar();
+    renderPairingSection();
+    renderFallbackOption();
+
+    // Auto-mint pairing code AND start live 3s device detection polling immediately
+    fetchPairingCode(false);
+    pollBridgeDevices(false);
+    m.pollTimer = setInterval(() => {
+      pollBridgeDevices(false);
+    }, 3000);
+
+    m.pollDevicesNow = () => pollBridgeDevices(true);
+    m.generatePairingCode = () => fetchPairingCode(true);
+
+    return window.OLBridgeConnectModal;
+  }
+
+  function maybeOpenBridgeConnectFromError(errOrPayload, options = {}) {
+    if (!isBridgeConnectError(errOrPayload)) return false;
+    const { meta, message } = extractBridgeErrorMeta(errOrPayload);
+    const merged = {
+      reason: message || '',
+      needsAside: Boolean(
+        options.needsAside !== undefined
+          ? options.needsAside
+          : (meta && meta.needsAside !== undefined
+              ? meta.needsAside
+              : /Aside Browser|Watch \+ Listen/i.test(message || ''))
+      ),
+      asideDisabled: Boolean(meta && meta.asideDisabled),
+      hasOnlineNonAsideBridge: Boolean(meta && meta.hasOnlineNonAsideBridge),
+      ...options,
+      canUseScriptFallback: options.canUseScriptFallback !== undefined
+        ? Boolean(options.canUseScriptFallback)
+        : (meta && meta.canUseScriptFallback !== undefined
+            ? Boolean(meta.canUseScriptFallback)
+            : typeof options.onFallbackScript === 'function'),
+    };
+    openBridgeConnectModal(merged);
+    return true;
+  }
+
+  window.OLBridgeConnectModal = {
+    open: openBridgeConnectModal,
+    close: closeBridgeConnectModal,
+    isOpen: () => Boolean(_bcModal && !_bcModal.closed && document.getElementById('ol-bridge-connect-modal')),
+    isBridgeError: isBridgeConnectError,
+    isBridgeRequiredError: isBridgeConnectError,
+    maybeOpenFromError: maybeOpenBridgeConnectFromError,
+    pollDevicesNow: () => (_bcModal && typeof _bcModal.pollDevicesNow === 'function' ? _bcModal.pollDevicesNow() : Promise.resolve([])),
+    generatePairingCode: () => (_bcModal && typeof _bcModal.generatePairingCode === 'function' ? _bcModal.generatePairingCode() : Promise.resolve(null)),
+    getState: () => {
+      if (!_bcModal || _bcModal.closed) return null;
+      return {
+        open: true,
+        title: _bcModal.title,
+        reason: _bcModal.reason,
+        os: _bcModal.os,
+        needsAside: _bcModal.needsAside,
+        pairing: _bcModal.pairing,
+        bridges: _bcModal.bridges.slice(),
+        connectedDevice: _bcModal.connectedDevice,
+        cloudConnectedProvider: _bcModal.cloudConnectedProvider,
+        hasPollingTimer: Boolean(_bcModal.pollTimer),
+        hasFallbackScript: typeof _bcModal.onFallbackScript === 'function',
+      };
+    },
   };
 
   const uiState = {

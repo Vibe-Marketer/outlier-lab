@@ -1013,6 +1013,60 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  function isBridgeRequiredError(errOrPayload) {
+    if (!errOrPayload) return false;
+    if (window.OLBridgeConnectModal && typeof window.OLBridgeConnectModal.isBridgeError === "function") {
+      return window.OLBridgeConnectModal.isBridgeError(errOrPayload);
+    }
+    const meta = (errOrPayload.data && typeof errOrPayload.data === "object")
+      ? errOrPayload.data
+      : ((errOrPayload.payload && typeof errOrPayload.payload === "object")
+          ? errOrPayload.payload
+          : (typeof errOrPayload === "object" && !(errOrPayload instanceof Error) ? errOrPayload : null));
+    const code = String((meta && meta.code) || errOrPayload.code || "").trim().toLowerCase();
+    if ((meta && meta.bridgeRequired === false) || errOrPayload.bridgeRequired === false) return false;
+    if (code === "quota_throttled" || Boolean(meta && meta.degradedQuota)) return false;
+    if (Boolean(meta && meta.bridgeRequired === true) || errOrPayload.bridgeRequired === true) return true;
+    if (code === "bridge_required" || code === "no_ai_provider" || code === "aside_required" || code === "bridge_offline") {
+      return true;
+    }
+    const msg = extractMessage(errOrPayload, extractMessage(meta && (meta.message || meta.error), ""));
+    if (!msg) return false;
+    if (/Firestore\s+\w+\s+.*failed\s*\(429\)|RESOURCE_EXHAUSTED|Quota limit exceeded/i.test(msg)) return false;
+    return (
+      /Connect your (?:24\/7 |Local Subscription |Local CLI )?Bridge/i.test(msg) ||
+      /No\s+(?:["']?[a-z0-9_ -]{1,20}["']?\s+)?AI provider/i.test(msg) ||
+      /Aside Browser/i.test(msg) ||
+      /pair your (?:24\/7 )?(?:local )?bridge/i.test(msg) ||
+      /no (?:online |connected )?(?:24\/7 )?(?:local )?bridge/i.test(msg) ||
+      /bridge (?:is )?offline/i.test(msg) ||
+      /configure (?:your |an? )?(?:local )?(?:cli )?(?:bridge|ai provider)/i.test(msg) ||
+      /no ai engine/i.test(msg)
+    );
+  }
+
+  function openBridgeConnectModal(opts) {
+    if (window.OLBridgeConnectModal && typeof window.OLBridgeConnectModal.open === "function") {
+      return window.OLBridgeConnectModal.open(opts || {});
+    }
+    return null;
+  }
+
+  function maybeOpenBridgeConnectModal(err, opts) {
+    if (!isBridgeRequiredError(err)) return false;
+    if (window.OLBridgeConnectModal && typeof window.OLBridgeConnectModal.maybeOpenFromError === "function") {
+      return window.OLBridgeConnectModal.maybeOpenFromError(err, opts || {});
+    }
+    return false;
+  }
+
+  function shouldAutoTriggerBridgeModal(path, options) {
+    if (options && options.suppressBridgeModal === true) return false;
+    const p = String(path || "");
+    if (/^\/api\/(ai\/status|ai\/config|bridge\/devices|bridge\/pair|health)\b/i.test(p)) return false;
+    return true;
+  }
+
   async function pollAsyncAiJob(initialData, sourcePath, opts) {
     const options = opts || {};
     const jobId = String((initialData && initialData.jobId) || "").trim();
@@ -1066,7 +1120,11 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
         }
         const err = new Error(formatGatewayError(res.status, poll, pollUrl));
         err.status = res.status;
+        err.code = poll && poll.code;
         err.data = poll;
+        if (shouldAutoTriggerBridgeModal(sourcePath, options)) {
+          maybeOpenBridgeConnectModal(err, options.bridgeModalOptions || {});
+        }
         throw err;
       }
 
@@ -1100,7 +1158,11 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
         });
         const err = new Error(failMsg);
         err.status = res.status;
+        err.code = poll && poll.code;
         err.data = poll;
+        if (shouldAutoTriggerBridgeModal(sourcePath, options)) {
+          maybeOpenBridgeConnectModal(err, options.bridgeModalOptions || {});
+        }
         throw err;
       }
 
@@ -1176,14 +1238,22 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
       }
       const err = new Error(serverMsg);
       err.status = res.status;
+      err.code = data && data.code;
       err.data = data;
+      if (shouldAutoTriggerBridgeModal(path, options)) {
+        maybeOpenBridgeConnectModal(err, options.bridgeModalOptions || {});
+      }
       throw err;
     }
 
     if (data && data.ok === false && (data.message || data.error)) {
       const err = new Error(extractMessage(data.message != null ? data.message : data.error, "Request failed"));
       err.status = res.status;
+      err.code = data.code;
       err.data = data;
+      if (shouldAutoTriggerBridgeModal(path, options)) {
+        maybeOpenBridgeConnectModal(err, options.bridgeModalOptions || {});
+      }
       throw err;
     }
 
@@ -2649,6 +2719,10 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     // Global Esc handler for modal & breakdown overlay
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
+      if (window.OLBridgeConnectModal && typeof window.OLBridgeConnectModal.isOpen === "function" && window.OLBridgeConnectModal.isOpen()) {
+        window.OLBridgeConnectModal.close();
+        return;
+      }
       const modalRoot = document.getElementById("app-modal-root");
       if (modalRoot && modalRoot.innerHTML.trim()) {
         closeModal();
@@ -2665,6 +2739,9 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
 
     // Hash routing sync
     window.addEventListener("hashchange", () => {
+      if (window.OLBridgeConnectModal && typeof window.OLBridgeConnectModal.isOpen === "function" && window.OLBridgeConnectModal.isOpen()) {
+        window.OLBridgeConnectModal.close();
+      }
       const next = (location.hash || "#/dashboard").replace(/^#\/?/, "") || "dashboard";
       if (next !== _currentRoute) {
         _currentRoute = next;
@@ -2673,6 +2750,7 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
         refreshSidebar();
         setBreadcrumb(defaultBreadcrumbFor(next));
         renderCurrentRoute();
+        emit("route:change", { route: next, space: _activeSpace, params: _currentParams });
       }
     });
   }
@@ -2764,6 +2842,9 @@ Use this 8-step architecture when transitioning from teaching/storytelling into 
     // Overlays & Shell UI
     openModal,
     closeModal,
+    openBridgeConnectModal,
+    maybeOpenBridgeConnectModal,
+    isBridgeRequiredError,
     openCreateWorkspaceModal,
     openVideoBreakdown,
     closeVideoBreakdown,

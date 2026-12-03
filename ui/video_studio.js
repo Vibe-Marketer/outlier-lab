@@ -203,18 +203,83 @@
 
   /* ───────────────────────────── API HELPERS ─────────────────────────────── */
 
+  function isBridgeRequiredErr(errOrPayload) {
+    if (!errOrPayload) return false;
+    if (window.OLBridgeConnectModal && typeof window.OLBridgeConnectModal.isBridgeError === "function") {
+      return window.OLBridgeConnectModal.isBridgeError(errOrPayload);
+    }
+    if (typeof OL.isBridgeRequiredError === "function") {
+      return OL.isBridgeRequiredError(errOrPayload);
+    }
+    const meta = (errOrPayload.data && typeof errOrPayload.data === "object")
+      ? errOrPayload.data
+      : ((errOrPayload.payload && typeof errOrPayload.payload === "object")
+          ? errOrPayload.payload
+          : (typeof errOrPayload === "object" && !(errOrPayload instanceof Error) ? errOrPayload : null));
+    const code = String((meta && meta.code) || errOrPayload.code || "").trim().toLowerCase();
+    if ((meta && meta.bridgeRequired === false) || errOrPayload.bridgeRequired === false) return false;
+    if (code === "quota_throttled" || Boolean(meta && meta.degradedQuota)) return false;
+    if (Boolean(meta && meta.bridgeRequired === true) || errOrPayload.bridgeRequired === true) return true;
+    if (code === "bridge_required" || code === "no_ai_provider" || code === "aside_required" || code === "bridge_offline") {
+      return true;
+    }
+    const msg = readableText(errOrPayload, readableText(meta && (meta.message || meta.error), ""));
+    if (!msg) return false;
+    if (/Firestore\s+\w+\s+.*failed\s*\(429\)|RESOURCE_EXHAUSTED|Quota limit exceeded/i.test(msg)) return false;
+    return (
+      /Connect your (?:24\/7 |Local Subscription |Local CLI )?Bridge/i.test(msg) ||
+      /No\s+(?:["']?[a-z0-9_ -]{1,20}["']?\s+)?AI provider/i.test(msg) ||
+      /Aside Browser/i.test(msg) ||
+      /pair your (?:24\/7 )?(?:local )?bridge/i.test(msg) ||
+      /no (?:online |connected )?(?:24\/7 )?(?:local )?bridge/i.test(msg) ||
+      /bridge (?:is )?offline/i.test(msg) ||
+      /configure (?:your |an? )?(?:local )?(?:cli )?(?:bridge|ai provider)/i.test(msg) ||
+      /no ai engine/i.test(msg)
+    );
+  }
+
+  function openBridgeConnect(opts) {
+    if (window.OLBridgeConnectModal && typeof window.OLBridgeConnectModal.open === "function") {
+      return window.OLBridgeConnectModal.open(opts || {});
+    }
+    if (typeof OL.openBridgeConnectModal === "function") {
+      return OL.openBridgeConnectModal(opts || {});
+    }
+    navigate("settings");
+    return null;
+  }
+
+  function maybeOpenBridgeConnect(err, opts) {
+    if (!isBridgeRequiredErr(err)) return false;
+    if (window.OLBridgeConnectModal && typeof window.OLBridgeConnectModal.maybeOpenFromError === "function") {
+      return window.OLBridgeConnectModal.maybeOpenFromError(err, opts || {});
+    }
+    if (typeof OL.maybeOpenBridgeConnectModal === "function") {
+      return OL.maybeOpenBridgeConnectModal(err, opts || {});
+    }
+    return false;
+  }
+
+  function makeApiError(data, status, path) {
+    const err = new Error(extractHttpErr(data, status, path));
+    err.status = status;
+    err.code = data && data.code;
+    err.data = data;
+    return err;
+  }
+
   async function apiGet(path) {
     const res = await fetch(path, { headers: { Accept: "application/json" } });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(extractHttpErr(data, res.status, path));
+    if (!res.ok) throw makeApiError(data, res.status, path);
     return data;
   }
 
-  async function apiPost(path, payload) {
+  async function apiPost(path, payload, opts) {
     if (typeof OL.api === "function") {
       try {
-        const res = await OL.api(path, payload);
-        if (res && res.error && !res.ok) throw new Error(extractHttpErr(res, 400, path));
+        const res = await OL.api(path, payload, opts);
+        if (res && res.error && !res.ok) throw makeApiError(res, 400, path);
         return res;
       } catch (err) {
         throw err;
@@ -230,10 +295,10 @@
     if (rawText) {
       try { data = JSON.parse(rawText); } catch (_) { data = { raw: rawText }; }
     }
-    if (!res.ok) throw new Error(extractHttpErr(data, res.status, path));
+    if (!res.ok) throw makeApiError(data, res.status, path);
     if ((res.status === 202 || (data && data.pending === true)) && data && data.jobId) {
       if (typeof OL.pollAsyncAiJob === "function") {
-        return OL.pollAsyncAiJob(data, path);
+        return OL.pollAsyncAiJob(data, path, opts);
       }
       const pollUrl = data.pollUrl || ("/api/ai/jobs/" + encodeURIComponent(data.jobId));
       const deadline = Date.now() + 240000;
@@ -241,10 +306,10 @@
         await new Promise((r) => setTimeout(r, 2200));
         const pr = await fetch(pollUrl, { headers: { Accept: "application/json" } });
         const pd = await pr.json().catch(() => ({}));
-        if (!pr.ok) throw new Error(extractHttpErr(pd, pr.status, pollUrl));
+        if (!pr.ok) throw makeApiError(pd, pr.status, pollUrl);
         if (pd.pending === true || pd.status === "running" || pd.status === "queued") continue;
         if (pd.status === "failed" || pd.ok === false) {
-          throw new Error(extractHttpErr(pd, pr.status, pollUrl));
+          throw makeApiError(pd, pr.status, pollUrl);
         }
         return (pd.result && typeof pd.result === "object") ? pd.result : pd;
       }
@@ -974,11 +1039,58 @@
       : (Array.isArray(window.__OWN_SOCIALS__) ? window.__OWN_SOCIALS__.filter((s) => (s.workspaceId || "aisimple") === ws.id) : []);
     const map = new Map();
     const keyOf = (s) => `${(s.platform || "instagram").toLowerCase()}:${String(s.handle || "").toLowerCase().replace(/^@/, "")}`;
+    const extractSocialItems = (s) => {
+      if (!s || typeof s !== "object") return [];
+      if (Array.isArray(s.items) && s.items.length) return s.items;
+      if (Array.isArray(s.posts) && s.posts.length) return s.posts;
+      if (Array.isArray(s.videos) && s.videos.length) return s.videos;
+      return [];
+    };
+    const mergeSocialItems = (prevList, nextList) => {
+      if (!nextList.length) return prevList;
+      if (!prevList.length) return nextList;
+      const byKey = new Map();
+      [...nextList, ...prevList].forEach((it, idx) => {
+        if (!it || typeof it !== "object") return;
+        const k = String(it.shortCode || it.id || it.url || `idx_${idx}`);
+        if (!byKey.has(k)) byKey.set(k, it);
+      });
+      return Array.from(byKey.values());
+    };
     [...scopedOwn, ...st.connectedSocials].forEach((s) => {
       if (!s || !s.handle) return;
       const k = keyOf(s);
       const prev = map.get(k) || {};
-      map.set(k, { ...prev, ...s, platform: (s.platform || prev.platform || "instagram").toLowerCase() });
+      const prevItems = extractSocialItems(prev);
+      const nextItems = extractSocialItems(s);
+      const mergedItems = mergeSocialItems(prevItems, nextItems);
+      const mergedFollowerCount = Number(s.followerCount || 0) > 0 ? Number(s.followerCount) : Number(prev.followerCount || 0);
+      const mergedMedianViews = Number(s.medianViews || 0) > 0 ? Number(s.medianViews) : Number(prev.medianViews || 0);
+      const mergedTotalViews = Number(s.totalViews || 0) > 0 ? Number(s.totalViews) : Number(prev.totalViews || 0);
+      const mergedHistory = Array.isArray(s.history) && s.history.length
+        ? s.history
+        : (Array.isArray(prev.history) ? prev.history : []);
+      const resolvedCreatorName = String(prev.creatorName || s.creatorName || "").trim();
+      const merged = {
+        ...prev,
+        ...s,
+        platform: (s.platform || prev.platform || "instagram").toLowerCase(),
+        items: mergedItems,
+        videoCount: Math.max(mergedItems.length, Number(s.videoCount || 0), Number(prev.videoCount || 0)),
+        followerCount: mergedFollowerCount,
+        followers: (s.followers && s.followers !== "—") ? s.followers : (prev.followers || "—"),
+        medianViews: mergedMedianViews,
+        totalViews: mergedTotalViews,
+        history: mergedHistory,
+      };
+      if (resolvedCreatorName) {
+        merged.creatorName = resolvedCreatorName;
+        // Avoid stale unrelated display names (e.g. from older local brain templates) when real creatorName exists
+        if (merged.name && merged.name !== resolvedCreatorName && !mergedItems.some((it) => String(it.creator_username || "").toLowerCase() === String(merged.name).toLowerCase())) {
+          merged.name = resolvedCreatorName;
+        }
+      }
+      map.set(k, merged);
     });
     return Array.from(map.values());
   }
@@ -1682,7 +1794,7 @@
     }
 
     const fallbackHtml = (!mod.watchedVideo && mod.fallbackReason)
-      ? `<div class="vs-wl-fallback-chip" id="vs-bd-wl-fallback" role="status" data-fallback-reason="${esc(mod.fallbackReason)}">ℹ️ ${esc(formatWatchListenFallbackMessage(mod.fallbackReason))}</div>`
+      ? `<div class="vs-wl-fallback-chip" id="vs-bd-wl-fallback" role="status" data-fallback-reason="${esc(mod.fallbackReason)}"><span>ℹ️ ${esc(formatWatchListenFallbackMessage(mod.fallbackReason))}</span><button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-connect-bridge-btn" data-open-bridge-modal="watch_listen">⚡ Connect Bridge</button></div>`
       : "";
 
     if (!pills.length && !fallbackHtml) return "";
@@ -2297,6 +2409,7 @@
     let analyzingMode = "auto";
     let deepAiNotice = "";
     let deepAiError = "";
+    let deepAiErrorBridgeRequired = false;
     let deepAiProgressTitle = formatDeepAiProgressState("auto", null).title;
     let deepAiProgressSub = formatDeepAiProgressState("auto", null).sub;
     let deepAiStartedAt = 0;
@@ -2463,8 +2576,13 @@
               ` : ""}
               ${!analyzingDeepAi && deepAiError ? `
                 <div class="vs-card-box vs-tint-amber vs-mb-12" id="vs-deep-ai-error" role="alert">
-                  <strong>Could not complete Deep AI Breakdown</strong>
-                  <div class="vs-muted-sm vs-mt-4">${esc(deepAiError)}</div>
+                  <div class="vs-row-between vs-wrap" style="gap:8px;">
+                    <div>
+                      <strong>Could not complete Deep AI Breakdown</strong>
+                      <div class="vs-muted-sm vs-mt-4">${esc(deepAiError)}</div>
+                    </div>
+                    ${deepAiErrorBridgeRequired ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-xs vs-connect-bridge-btn" data-open-bridge-modal="watch_listen">⚡ Connect Bridge</button>` : ""}
+                  </div>
                 </div>
               ` : ""}
 
@@ -2536,6 +2654,7 @@
         analyzingMode = "auto";
         deepAiNotice = "";
         deepAiError = "";
+        deepAiErrorBridgeRequired = false;
         flashUpdated = false;
         renderOverlay();
       };
@@ -2613,6 +2732,7 @@
         analyzingMode = runMode;
         deepAiNotice = "";
         deepAiError = "";
+        deepAiErrorBridgeRequired = false;
         deepAiStartedAt = Date.now();
         const initProg = formatDeepAiProgressState(runMode, null);
         deepAiProgressTitle = initProg.title;
@@ -2644,7 +2764,7 @@
             workspaceProfile: ws,
             brain: getBrain(),
             reel: reqReel,
-          });
+          }, { suppressBridgeModal: true });
           if (res && res.breakdown) {
             const normalizedBd = normalizeBreakdownData(res.breakdown, reqReel, res);
             if (current.shortCode === reqShortCode) {
@@ -2684,6 +2804,14 @@
           stopDeepAiProgressTrackers();
           analyzingDeepAi = false;
           deepAiError = readableText(err, "AI breakdown failed — verify your AI Engine & Bridge connection in Settings.");
+          deepAiErrorBridgeRequired = isBridgeRequiredErr(err);
+          if (deepAiErrorBridgeRequired) {
+            maybeOpenBridgeConnect(err, {
+              actionLabel: runMode === "text_only" ? "Fast Text Breakdown" : "Watch + Listen Breakdown",
+              needsAside: runMode === "watch_listen",
+              onConnected: () => doDeepAi(runMode),
+            });
+          }
           toast(deepAiError, "error");
           renderOverlay();
         }
@@ -2728,10 +2856,22 @@
             renderOverlay();
           } else {
             if (changed) persistUpdatedReel(current);
+            if (isBridgeRequiredErr(res)) {
+              maybeOpenBridgeConnect(res, {
+                actionLabel: "Full MP4 Capture",
+                needsAside: false,
+                onConnected: doCaptureClip,
+              });
+            }
             toast(res?.message || "Preview metadata refreshed. Connect your 24/7 Bridge in Settings for full MP4 Watch+Listen capture.", res?.thumbUrl || res?.captured ? "info" : "error");
             renderOverlay();
           }
         } catch (err) {
+          maybeOpenBridgeConnect(err, {
+            actionLabel: "Full MP4 Capture",
+            needsAside: false,
+            onConnected: doCaptureClip,
+          });
           toast(err.message || "Capture failed — check Media Capture settings or 24/7 Bridge status.", "error");
           renderOverlay();
         }
@@ -2747,6 +2887,16 @@
       overlay.querySelector("#vs-act-ai")?.addEventListener("click", () => doDeepAi("auto"));
       overlay.querySelector("#vs-act-ai-fast")?.addEventListener("click", () => doDeepAi("text_only"));
       overlay.querySelector("#vs-act-open")?.addEventListener("click", doOpenOriginal);
+      overlay.querySelectorAll("[data-open-bridge-modal]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          openBridgeConnect({
+            actionLabel: "Watch + Listen Breakdown",
+            needsAside: true,
+            reason: deepAiError || "Connect your 24/7 Bridge (with Aside Browser) for full Video + Audio Watch+Listen Breakdown, or connect Cloud AI in 1 click.",
+            onConnected: () => doDeepAi("auto"),
+          });
+        });
+      });
 
       /* Telemetry Seek Timestamp Chips */
       overlay.querySelectorAll("[data-bd-seek]").forEach((chip) => {
@@ -2923,7 +3073,7 @@
         doTranscribe(val);
       });
       overlay.querySelector("#vs-vis-capture-first")?.addEventListener("click", doCaptureClip);
-      overlay.querySelector("#vs-vis-watch-frames")?.addEventListener("click", async () => {
+      const doWatchFrames = async () => {
         if (!current.hasClip || watchingFrames) return;
         watchingFrames = true;
         renderOverlay();
@@ -2933,7 +3083,7 @@
             shortCode: current.shortCode,
             reel: current,
             force: Boolean(existingWf),
-          });
+          }, { suppressBridgeModal: true });
           if (res && (res.ok || Array.isArray(res.frames))) {
             const cur = getStudioState();
             updateStudioState({
@@ -2948,12 +3098,18 @@
             throw new Error(res?.message || "No frame analysis returned");
           }
         } catch (err) {
+          maybeOpenBridgeConnect(err, {
+            actionLabel: "AI Vision Watch",
+            needsAside: true,
+            onConnected: doWatchFrames,
+          });
           toast(err.message || "AI vision watch failed — check your AI Engine & Bridge in Settings", "error");
         } finally {
           watchingFrames = false;
           renderOverlay();
         }
-      });
+      };
+      overlay.querySelector("#vs-vis-watch-frames")?.addEventListener("click", doWatchFrames);
       overlay.querySelectorAll("[data-bd-copy-formula]").forEach((btn) => btn.addEventListener("click", () => {
         const val = btn.getAttribute("data-bd-copy-formula") || "";
         if (val) copyText(val, "Stealable formula copied");
@@ -4669,6 +4825,8 @@
     auditTarget: "own:all",
     auditLoading: false,
     auditError: "",
+    auditErrorCode: "",
+    auditErrorBridgeRequired: false,
   };
 
   function getOwnedVideosList() {
@@ -4792,17 +4950,62 @@
     autoMatching: false,
     runningPmId: null,
     data: null,
+    error: "",
+    errorBridgeRequired: false,
+    notice: "",
+    noticeBridgeHint: false,
   };
+
+  function mergeCoachResultLocally(res, fallbackPredId) {
+    if (!res || typeof res !== "object") return;
+    const cur = coachUiState.data && typeof coachUiState.data === "object"
+      ? {
+          ...coachUiState.data,
+          predictions: Array.isArray(coachUiState.data.predictions) ? coachUiState.data.predictions.slice() : [],
+          postMortems: Array.isArray(coachUiState.data.postMortems) ? coachUiState.data.postMortems.slice() : [],
+        }
+      : { ok: true, workspaceId: activeWorkspace().id, predictions: [], postMortems: [], coachMemory: {}, calibrationMetrics: {} };
+
+    if (res.coachMemory && typeof res.coachMemory === "object") cur.coachMemory = res.coachMemory;
+    if (res.calibrationMetrics && typeof res.calibrationMetrics === "object") cur.calibrationMetrics = res.calibrationMetrics;
+    if (Array.isArray(res.predictions)) {
+      cur.predictions = res.predictions;
+    } else if (res.prediction && res.prediction.predictionId) {
+      const pid = res.prediction.predictionId;
+      cur.predictions = [res.prediction, ...cur.predictions.filter((p) => (p.predictionId || p.id) !== pid)];
+    }
+    if (Array.isArray(res.postMortems)) {
+      cur.postMortems = res.postMortems;
+    } else if (res.postMortem && (res.postMortem.predictionId || fallbackPredId)) {
+      const pmPid = res.postMortem.predictionId || fallbackPredId;
+      cur.postMortems = [res.postMortem, ...cur.postMortems.filter((pm) => pm.predictionId !== pmPid)];
+    }
+    coachUiState.data = cur;
+  }
 
   async function refreshCoachState(wsId, container) {
     if (coachUiState.loading) return;
     coachUiState.loading = true;
+    const wsChanged = coachUiState.loadedWs && coachUiState.loadedWs !== wsId;
     coachUiState.loadedWs = wsId;
+    if (wsChanged) {
+      coachUiState.error = "";
+      coachUiState.errorBridgeRequired = false;
+      coachUiState.notice = "";
+      coachUiState.noticeBridgeHint = false;
+    }
     try {
       const res = await fetch(`/api/coach/state?workspace=${encodeURIComponent(wsId)}`, { cache: "no-store" });
-      if (res.ok) {
-        const json = await res.json();
-        if (json && json.ok) coachUiState.data = json;
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json && json.ok) {
+        if (!json.storageDegraded || !coachUiState.data || (Array.isArray(json.predictions) && json.predictions.length)) {
+          coachUiState.data = json;
+        }
+        coachUiState.error = "";
+        coachUiState.errorBridgeRequired = false;
+      } else if (!res.ok) {
+        coachUiState.error = extractHttpErr(json, res.status, "/api/coach/state");
+        coachUiState.errorBridgeRequired = isBridgeRequiredErr({ ...json, message: coachUiState.error });
       }
     } catch {
       /* offline static fallback */
@@ -4859,11 +5062,16 @@
 
       const resolveAuditPayload = () => {
         const t = reportState.auditTarget || "";
+        const wsId = activeWorkspace().id;
         if (t === "own:all") {
           return {
+            workspaceId: wsId,
+            targetType: "own:all",
+            platform: "all",
             handle: socials.map((s) => s.handle).join(", ") || activeWorkspace().name,
+            handles: socials.map((s) => s.handle).filter(Boolean),
             rows: ownedVideos,
-            socialsMeta: { accounts: socials, combined: true },
+            socialsMeta: { workspaceId: wsId, accounts: socials, combined: true },
           };
         }
         if (t.startsWith("own:")) {
@@ -4873,9 +5081,12 @@
           const acc = socials.find((s) => s.platform === plat && String(s.handle || "").replace(/^@/, "").toLowerCase() === h.toLowerCase());
           const accRows = (acc?.items || []).map((it) => normalizeRow({ ...it, platform: it.platform || plat, creator_username: it.creator_username || h, creator_handle: h }, st.breakdownOverrides));
           return {
+            workspaceId: wsId,
+            targetType: "own",
+            platform: plat,
             handle: acc?.handle || "@" + h,
             rows: accRows,
-            socialsMeta: acc || {},
+            socialsMeta: { ...(acc || {}), workspaceId: wsId, platform: plat },
           };
         }
         if (t.startsWith("creator:")) {
@@ -4883,12 +5094,15 @@
           const cr = creators.find((c) => c.handle.toLowerCase() === h.toLowerCase());
           const crRows = allRows.filter((r) => r.creator_handle.toLowerCase() === h.toLowerCase());
           return {
+            workspaceId: wsId,
+            targetType: "creator",
+            platform: cr?.platform || "instagram",
             handle: "@" + (cr?.username || h),
             rows: crRows,
-            socialsMeta: cr || {},
+            socialsMeta: { ...(cr || {}), workspaceId: wsId },
           };
         }
-        return { handle: activeWorkspace().name, rows: allRows, socialsMeta: {} };
+        return { workspaceId: wsId, targetType: "workspace", handle: activeWorkspace().name, rows: allRows, socialsMeta: { workspaceId: wsId } };
       };
 
       const audit = st.lastAccountAudit && st.lastAccountAudit.target === reportState.auditTarget
@@ -4937,7 +5151,15 @@
               </div>
             </div>
 
-            ${reportState.auditError ? `<div class="vs-err">${esc(reportState.auditError)}</div>` : ""}
+            ${reportState.auditError ? `
+              <div class="vs-err-banner" id="vs-audit-error-banner" role="alert">
+                <div class="vs-err">${esc(reportState.auditError)}</div>
+                <div class="vs-row-gap-xs vs-wrap">
+                  ${reportState.auditErrorCode === "no_account_posts" ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-xs" id="vs-audit-go-socials">Open My Socials to Sync →</button>` : ""}
+                  ${reportState.auditErrorBridgeRequired ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-xs vs-connect-bridge-btn" id="vs-audit-open-bridge">⚡ Connect Bridge</button>` : ""}
+                </div>
+              </div>
+            ` : ""}
 
             ${audit ? `
               <div class="vs-audit-hero">
@@ -5070,6 +5292,19 @@
               </div>
             </div>
 
+            ${coachUiState.error ? `
+              <div class="vs-err-banner" id="vs-coach-error" role="alert">
+                <div class="vs-err">${esc(coachUiState.error)}</div>
+                ${coachUiState.errorBridgeRequired ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-xs vs-connect-bridge-btn" data-coach-open-bridge="1">⚡ Connect Bridge</button>` : ""}
+              </div>
+            ` : ""}
+            ${coachUiState.notice ? `
+              <div class="vs-card-box vs-tint-butter vs-row-between vs-wrap" id="vs-coach-notice" role="status" style="padding:10px 14px;">
+                <span class="vs-muted-sm" style="color:var(--ink,#18181b);">${esc(coachUiState.notice)}</span>
+                ${coachUiState.noticeBridgeHint ? `<button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-connect-bridge-btn" data-coach-open-bridge="1">⚡ Connect Bridge</button>` : ""}
+              </div>
+            ` : ""}
+
             <div class="vs-kpi-grid">
               <div class="vs-kpi-card">
                 <div class="vs-kpi-label">Calibration Score</div>
@@ -5137,11 +5372,12 @@
                   </thead>
                   <tbody>
                     ${cPreds.slice(0, 20).map((cp) => {
+                      const pid = String(cp.predictionId || cp.id || "").trim();
                       const bs = cp.blindSnapshot || {};
                       const pmMetrics = bs.predictedMetrics || {};
-                      const lo = cp.latestOutcome || null;
+                      const lo = cp.latestOutcome || (Array.isArray(cp.outcomes) && cp.outcomes.length ? cp.outcomes[cp.outcomes.length - 1] : null);
                       const cal = cp.calibration || null;
-                      const pmDoc = pmByPred.get(cp.predictionId) || null;
+                      const pmDoc = pmByPred.get(pid) || null;
                       const dirCls = cal ? (cal.outcomeDirection === "calibrated_hit" ? "vs-pill-green" : cal.outcomeDirection === "underpredicted" ? "vs-pill-blue" : "vs-pill-amber") : "vs-pill-neutral";
                       return `
                         <tr>
@@ -5162,15 +5398,15 @@
                               <div class="vs-muted-xs">❤️ ${esc(fmtNum(lo.likes || 0))} · 💬 ${esc(fmtNum(lo.comments || 0))} · ↗ ${esc(fmtNum(lo.shares || 0))} · 🔖 ${esc(fmtNum(lo.saves || 0))} · +${esc(fmtNum(lo.follows || 0))} flw (${esc(String(lo.engRatePct || 0))}% ER)</div>
                             ` : `
                               <div class="vs-row-gap-xs">
-                                <input type="number" min="0" class="vs-input vs-input-sm" style="width:92px;" data-coach-views="${esc(cp.predictionId)}" placeholder="Views…" />
-                                <input type="number" min="0" class="vs-input vs-input-sm" style="width:72px;" data-coach-likes="${esc(cp.predictionId)}" placeholder="Likes" />
-                                <select class="vs-select vs-select-sm" data-coach-horizon="${esc(cp.predictionId)}" style="width:68px;">
+                                <input type="number" min="0" class="vs-input vs-input-sm" style="width:92px;" data-coach-views="${esc(pid)}" placeholder="Views…" />
+                                <input type="number" min="0" class="vs-input vs-input-sm" style="width:72px;" data-coach-likes="${esc(pid)}" placeholder="Likes" />
+                                <select class="vs-select vs-select-sm" data-coach-horizon="${esc(pid)}" style="width:68px;">
                                   <option value="24h">24h</option>
                                   <option value="72h">72h</option>
                                   <option value="7d" selected>7d</option>
                                   <option value="28d">28d</option>
                                 </select>
-                                <button type="button" class="vs-btn vs-btn-primary vs-btn-xs" data-coach-log-outcome="${esc(cp.predictionId)}">Save</button>
+                                <button type="button" class="vs-btn vs-btn-primary vs-btn-xs" data-coach-log-outcome="${esc(pid)}">Save</button>
                               </div>
                             `}
                           </td>
@@ -5181,12 +5417,14 @@
                                 <div class="vs-muted-xs vs-mt-4"><strong>Cause:</strong> ${esc(String(pmDoc.primaryCause || "").replace(/_/g, " "))}</div>
                                 <div class="vs-muted-xs">${esc(String(pmDoc.diagnosis || "").slice(0, 140))}</div>
                               ` : ""}
-                            ` : `<span class="vs-pill vs-pill-neutral">Awaiting Actuals</span>`}
+                            ` : `<span class="vs-pill vs-pill-neutral">Awaiting Actuals</span><div class="vs-muted-xs vs-mt-4">Log actual views to run Post-Mortem</div>`}
                           </td>
                           <td>
                             <div class="vs-row-gap-xs">
-                              ${lo ? `<button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-coach-run-pm="${esc(cp.predictionId)}" ${coachUiState.runningPmId === cp.predictionId ? "disabled" : ""}>${coachUiState.runningPmId === cp.predictionId ? "…" : "↻ Post-Mortem"}</button>` : ""}
-                              <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-danger-text" data-coach-del="${esc(cp.predictionId)}" title="Delete blind prediction">✕</button>
+                              ${lo
+                                ? `<button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-coach-run-pm="${esc(pid)}" ${coachUiState.runningPmId === pid ? "disabled" : ""}>${coachUiState.runningPmId === pid ? "…" : "↻ Post-Mortem"}</button>`
+                                : `<button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" data-coach-needs-outcome="${esc(pid)}" title="Enter actual views and click Save first">Log Views →</button>`}
+                              <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-danger-text" data-coach-del="${esc(pid)}" title="Delete blind prediction">✕</button>
                             </div>
                           </td>
                         </tr>`;
@@ -5280,15 +5518,19 @@
       container.querySelector("#vs-audit-target")?.addEventListener("change", (e) => {
         reportState.auditTarget = e.target.value;
         reportState.auditError = "";
+        reportState.auditErrorCode = "";
+        reportState.auditErrorBridgeRequired = false;
         renderReports(container);
       });
-      container.querySelector("#vs-run-account-audit")?.addEventListener("click", async () => {
+      const runAccountAudit = async () => {
         const payload = resolveAuditPayload();
         reportState.auditLoading = true;
         reportState.auditError = "";
+        reportState.auditErrorCode = "";
+        reportState.auditErrorBridgeRequired = false;
         renderReports(container);
         try {
-          const res = await apiPost("/api/reports/account-audit", payload);
+          const res = await apiPost("/api/reports/account-audit", payload, { suppressBridgeModal: true });
           if (res && (res.ok || res.totalScore != null)) {
             updateStudioState({
               lastAccountAudit: {
@@ -5303,12 +5545,31 @@
             throw new Error(res?.message || "Account audit returned no score");
           }
         } catch (err) {
-          reportState.auditError = err.message || "Could not reach /api/reports/account-audit";
+          reportState.auditError = readableText(err, "Could not reach /api/reports/account-audit");
+          reportState.auditErrorCode = String(err?.data?.code || err?.code || "");
+          reportState.auditErrorBridgeRequired = isBridgeRequiredErr(err);
+          if (reportState.auditErrorBridgeRequired) {
+            maybeOpenBridgeConnect(err, {
+              actionLabel: "Account Audit",
+              needsAside: false,
+              onConnected: runAccountAudit,
+            });
+          }
           toast(reportState.auditError, "error");
         } finally {
           reportState.auditLoading = false;
           renderReports(container);
         }
+      };
+      container.querySelector("#vs-run-account-audit")?.addEventListener("click", runAccountAudit);
+      container.querySelector("#vs-audit-go-socials")?.addEventListener("click", () => navigate("socials"));
+      container.querySelector("#vs-audit-open-bridge")?.addEventListener("click", () => {
+        openBridgeConnect({
+          actionLabel: "Account Audit",
+          needsAside: false,
+          reason: reportState.auditError,
+          onConnected: runAccountAudit,
+        });
       });
       container.querySelector("#vs-pred-go-analyzer")?.addEventListener("click", () => navigate("analyzer"));
       container.querySelector("#vs-pred-add-btn")?.addEventListener("click", () => openLogPredictionModal(() => renderReports(container)));
@@ -5346,16 +5607,108 @@
       }));
 
       // Self-Calibrating Coach event handlers
-      container.querySelector("#vs-coach-backtest-btn")?.addEventListener("click", async () => {
-        coachUiState.backtesting = true;
+      const runCoachPostMortem = async (pid) => {
+        const cleanPid = String(pid || "").trim();
+        if (!cleanPid) {
+          coachUiState.error = "Missing prediction ID for Post-Mortem — refresh Reports and retry.";
+          coachUiState.errorBridgeRequired = false;
+          toast(coachUiState.error, "error");
+          renderReports(container);
+          return;
+        }
+        coachUiState.runningPmId = cleanPid;
+        coachUiState.error = "";
+        coachUiState.errorBridgeRequired = false;
+        coachUiState.notice = "";
+        coachUiState.noticeBridgeHint = false;
         renderReports(container);
         try {
-          const res = await apiPost("/api/coach/backtest", { workspaceId: activeWorkspace().id, maxVideos: 12, useLlm: false });
-          toast(res.message || `Backtest complete (Policy v${res.policyVersion || 1})`, "success");
-          coachUiState.loadedWs = null;
-          await refreshCoachState(activeWorkspace().id, container);
+          const res = await apiPost(
+            "/api/coach/post-mortem",
+            { workspaceId: activeWorkspace().id, predictionId: cleanPid, useLlm: true },
+            { suppressBridgeModal: true }
+          );
+          mergeCoachResultLocally(res, cleanPid);
+          if (res && res.llmFallback) {
+            coachUiState.notice = `Causal Post-Mortem updated via deterministic attribution${res.storageDegraded ? " (cloud quota busy — shown locally)" : ""}. Connect your Bridge or Cloud AI for deep LLM narrative.`;
+            coachUiState.noticeBridgeHint = true;
+            toast("Post-mortem saved (deterministic mode — connect Bridge/AI for LLM deep analysis)", "info");
+          } else {
+            coachUiState.notice = res && res.storageDegraded
+              ? "Causal Post-Mortem updated (cloud quota busy — displayed locally)."
+              : "";
+            coachUiState.noticeBridgeHint = false;
+            toast("Causal error-attribution post-mortem updated & coach memory calibrated!", "success");
+          }
+          if (!(res && res.storageDegraded)) {
+            coachUiState.loadedWs = null;
+            await refreshCoachState(activeWorkspace().id, container);
+          }
         } catch (err) {
-          toast(err.message || "Blind backtest failed", "error");
+          const code = String(err?.data?.code || err?.code || "").toLowerCase();
+          if (code === "no_outcome_recorded" || err?.data?.needsOutcome) {
+            coachUiState.error = readableText(err, "Log actual views first before running Post-Mortem.");
+            coachUiState.errorBridgeRequired = false;
+            toast(coachUiState.error, "info");
+            const vInp = container.querySelector(`[data-coach-views="${CSS.escape(cleanPid)}"]`);
+            if (vInp && typeof vInp.focus === "function") vInp.focus();
+          } else {
+            coachUiState.error = readableText(err, "Post-mortem failed");
+            coachUiState.errorBridgeRequired = isBridgeRequiredErr(err);
+            if (coachUiState.errorBridgeRequired) {
+              maybeOpenBridgeConnect(err, {
+                actionLabel: "Causal Post-Mortem",
+                needsAside: false,
+                onConnected: () => runCoachPostMortem(cleanPid),
+              });
+            }
+            toast(coachUiState.error, "error");
+          }
+        } finally {
+          coachUiState.runningPmId = null;
+          renderReports(container);
+        }
+      };
+
+      container.querySelectorAll("[data-coach-open-bridge]").forEach((btn) => btn.addEventListener("click", () => {
+        openBridgeConnect({
+          actionLabel: "Self-Calibrating Coach",
+          needsAside: false,
+          reason: coachUiState.error || coachUiState.notice || "Connect your 24/7 Bridge or Cloud AI in 1 click.",
+          onConnected: () => {
+            coachUiState.loadedWs = null;
+            refreshCoachState(activeWorkspace().id, container);
+          },
+        });
+      }));
+
+      container.querySelector("#vs-coach-backtest-btn")?.addEventListener("click", async () => {
+        coachUiState.backtesting = true;
+        coachUiState.error = "";
+        coachUiState.errorBridgeRequired = false;
+        coachUiState.notice = "";
+        coachUiState.noticeBridgeHint = false;
+        renderReports(container);
+        try {
+          const validOwned = ownedVideos.filter((r) => Number(r.plays ?? r.views ?? 0) > 0);
+          const validOrg = allRows.filter((r) => !r.isCommercial && Number(r.plays ?? r.views ?? 0) > 0);
+          const backtestRows = validOwned.length >= 3 ? validOwned : (validOrg.length >= 3 ? validOrg : (validOwned.length ? validOwned : null));
+          const res = await apiPost("/api/coach/backtest", {
+            workspaceId: activeWorkspace().id,
+            maxVideos: 12,
+            useLlm: false,
+            ...(backtestRows ? { rows: backtestRows } : {}),
+          }, { suppressBridgeModal: true });
+          mergeCoachResultLocally(res);
+          toast(res.message || `Backtest complete (Policy v${res.policyVersion || 1})`, "success");
+          if (!(res && res.storageDegraded)) {
+            coachUiState.loadedWs = null;
+            await refreshCoachState(activeWorkspace().id, container);
+          }
+        } catch (err) {
+          coachUiState.error = readableText(err, "Blind backtest failed");
+          coachUiState.errorBridgeRequired = isBridgeRequiredErr(err);
+          toast(coachUiState.error, "error");
         } finally {
           coachUiState.backtesting = false;
           renderReports(container);
@@ -5364,64 +5717,85 @@
 
       container.querySelector("#vs-coach-automatch-btn")?.addEventListener("click", async () => {
         coachUiState.autoMatching = true;
+        coachUiState.error = "";
+        coachUiState.errorBridgeRequired = false;
         renderReports(container);
         try {
-          const res = await apiPost("/api/coach/predictions/auto-match", { workspaceId: activeWorkspace().id, useLlm: false });
+          const res = await apiPost("/api/coach/predictions/auto-match", {
+            workspaceId: activeWorkspace().id,
+            useLlm: false,
+            ...(ownedVideos.length ? { ownedVideos } : {}),
+          }, { suppressBridgeModal: true });
+          mergeCoachResultLocally(res);
           toast(res.matchedCount ? `Matched ${res.matchedCount} prediction(s) against synced socials & ran post-mortems!` : `Scanned ${res.ownedVideosScanned || 0} synced videos — no new matches found.`, res.matchedCount ? "success" : "info");
-          coachUiState.loadedWs = null;
-          await refreshCoachState(activeWorkspace().id, container);
+          if (!(res && res.storageDegraded)) {
+            coachUiState.loadedWs = null;
+            await refreshCoachState(activeWorkspace().id, container);
+          }
         } catch (err) {
-          toast(err.message || "Auto-match failed", "error");
+          coachUiState.error = readableText(err, "Auto-match failed");
+          coachUiState.errorBridgeRequired = isBridgeRequiredErr(err);
+          toast(coachUiState.error, "error");
         } finally {
           coachUiState.autoMatching = false;
           renderReports(container);
         }
       });
 
+      container.querySelectorAll("[data-coach-needs-outcome]").forEach((btn) => btn.addEventListener("click", () => {
+        const pid = btn.getAttribute("data-coach-needs-outcome") || "";
+        const msg = "Enter actual views and click Save first — Post-Mortem runs automatically once actuals are logged!";
+        coachUiState.notice = msg;
+        coachUiState.noticeBridgeHint = false;
+        toast(msg, "info");
+        const vInp = pid ? container.querySelector(`[data-coach-views="${CSS.escape(pid)}"]`) : null;
+        if (vInp && typeof vInp.focus === "function") vInp.focus();
+      }));
+
       container.querySelectorAll("[data-coach-log-outcome]").forEach((btn) => btn.addEventListener("click", async () => {
         const pid = btn.getAttribute("data-coach-log-outcome");
         const vInp = container.querySelector(`[data-coach-views="${CSS.escape(pid)}"]`);
         const lInp = container.querySelector(`[data-coach-likes="${CSS.escape(pid)}"]`);
         const hSel = container.querySelector(`[data-coach-horizon="${CSS.escape(pid)}"]`);
-        const views = Number(vInp?.value || 0);
-        if (!views || views < 0) {
-          toast("Enter actual views first.", "error");
+        const rawViews = String(vInp?.value ?? "").trim();
+        const views = Number(rawViews);
+        if (rawViews === "" || !Number.isFinite(views) || views < 0) {
+          toast("Enter actual views first (0 or higher).", "error");
+          if (vInp && typeof vInp.focus === "function") vInp.focus();
           return;
         }
         btn.disabled = true;
+        coachUiState.error = "";
+        coachUiState.errorBridgeRequired = false;
         try {
-          await apiPost("/api/coach/predictions/outcome", {
+          const res = await apiPost("/api/coach/predictions/outcome", {
             workspaceId: activeWorkspace().id,
             predictionId: pid,
             horizon: hSel?.value || "7d",
-            actuals: { views, likes: Number(lInp?.value || 0) },
+            actuals: { views, likes: Math.max(0, Number(lInp?.value || 0) || 0) },
             autoPostMortem: true,
             useLlm: false,
-          });
+          }, { suppressBridgeModal: true });
+          mergeCoachResultLocally(res, pid);
           toast("Recorded actual outcome & updated Self-Calibrating Coach Policy!", "success");
-          coachUiState.loadedWs = null;
-          await refreshCoachState(activeWorkspace().id, container);
+          if (!(res && res.storageDegraded)) {
+            coachUiState.loadedWs = null;
+            await refreshCoachState(activeWorkspace().id, container);
+          } else {
+            renderReports(container);
+          }
         } catch (err) {
-          toast(err.message || "Failed saving outcome", "error");
+          coachUiState.error = readableText(err, "Failed saving outcome");
+          coachUiState.errorBridgeRequired = isBridgeRequiredErr(err);
+          toast(coachUiState.error, "error");
           btn.disabled = false;
+          renderReports(container);
         }
       }));
 
-      container.querySelectorAll("[data-coach-run-pm]").forEach((btn) => btn.addEventListener("click", async () => {
+      container.querySelectorAll("[data-coach-run-pm]").forEach((btn) => btn.addEventListener("click", () => {
         const pid = btn.getAttribute("data-coach-run-pm");
-        coachUiState.runningPmId = pid;
-        renderReports(container);
-        try {
-          await apiPost("/api/coach/post-mortem", { workspaceId: activeWorkspace().id, predictionId: pid, useLlm: true });
-          toast("Causal error-attribution post-mortem updated & coach memory calibrated!", "success");
-          coachUiState.loadedWs = null;
-          await refreshCoachState(activeWorkspace().id, container);
-        } catch (err) {
-          toast(err.message || "Post-mortem failed", "error");
-        } finally {
-          coachUiState.runningPmId = null;
-          renderReports(container);
-        }
+        runCoachPostMortem(pid);
       }));
 
       container.querySelectorAll("[data-coach-del]").forEach((btn) => btn.addEventListener("click", async () => {
@@ -6581,31 +6955,39 @@
       renderSeo(container);
     });
 
-    container.querySelector("#vs-seo-gen-ai")?.addEventListener("click", async () => {
-      const topic = seoState.title || seoState.keyword;
-      if (!topic.trim()) {
-        toast("Enter a video title or keyword first", "error");
-        return;
-      }
-      seoState.aiPackLoading = true;
-      renderSeo(container);
-      try {
-        const res = await apiPost("/api/seo/package", {
-          topic,
-          keyword: seoState.keyword || topic,
-          workspaceProfile: activeWorkspace(),
-          provider: "auto",
-        });
-        seoState.aiPack = res;
-        if (res.description && !seoState.description) seoState.description = res.description;
-        if (res.tags?.length && !seoState.tagsText) seoState.tagsText = res.tags.map((t) => t.tag).join(", ");
-        toast("Generated AI title variations & packaging", "success");
-      } catch (err) {
-        toast(err.message || "AI packaging failed — check AI Engine & Bridge in Settings", "error");
-      } finally {
-        seoState.aiPackLoading = false;
+    container.querySelector("#vs-seo-gen-ai")?.addEventListener("click", () => {
+      const runSeoAiPack = async () => {
+        const topic = seoState.title || seoState.keyword;
+        if (!topic.trim()) {
+          toast("Enter a video title or keyword first", "error");
+          return;
+        }
+        seoState.aiPackLoading = true;
         renderSeo(container);
-      }
+        try {
+          const res = await apiPost("/api/seo/package", {
+            topic,
+            keyword: seoState.keyword || topic,
+            workspaceProfile: activeWorkspace(),
+            provider: "auto",
+          }, { suppressBridgeModal: true });
+          seoState.aiPack = res;
+          if (res.description && !seoState.description) seoState.description = res.description;
+          if (res.tags?.length && !seoState.tagsText) seoState.tagsText = res.tags.map((t) => t.tag).join(", ");
+          toast("Generated AI title variations & packaging", "success");
+        } catch (err) {
+          maybeOpenBridgeConnect(err, {
+            actionLabel: "SEO AI Packaging",
+            needsAside: false,
+            onConnected: runSeoAiPack,
+          });
+          toast(err.message || "AI packaging failed — check AI Engine & Bridge in Settings", "error");
+        } finally {
+          seoState.aiPackLoading = false;
+          renderSeo(container);
+        }
+      };
+      runSeoAiPack();
     });
 
     container.querySelectorAll("[data-pick-ai-title]").forEach((b) => b.addEventListener("click", () => {
@@ -7053,6 +7435,11 @@
         persistDraft(d);
         renderScriptBuilder(container, { id: d.id });
       } catch (err) {
+        maybeOpenBridgeConnect(err, {
+          actionLabel: "AI Script Builder",
+          needsAside: false,
+          onConnected: () => runStep(stepName, btnEl, onSuccess),
+        });
         toast(err.message || "AI generation failed — check your 24/7 Bridge or AI provider in Settings.", "error");
         btnEl.disabled = false;
         btnEl.textContent = orig;
@@ -8484,6 +8871,8 @@
     running: false,
     progressText: "",
     errorText: "",
+    errorBridgeRequired: false,
+    lastFailedRun: null,
   };
 
   const _zdResolvedStreamCache = new Map();
@@ -8740,6 +9129,7 @@
 
     const renderScoreReport = () => {
       if (!analysis) {
+        const existingHintVal = analyzerState.scriptHint || activeDraft.scriptHint || "";
         return `
           <section class="vs-card-box vs-stack-md">
             <div class="vs-row-between vs-wrap">
@@ -8747,17 +9137,31 @@
                 <div class="vs-eyebrow">Draft v${esc(String(activeVersionObj.version || 1))} · Uploaded</div>
                 <h2 class="vs-h2 vs-mt-4">${esc(activeDraft.title || "Untitled Draft")}</h2>
               </div>
-              <button type="button" class="vs-btn vs-btn-primary" id="vs-az-run-existing" ${analyzerState.running ? "disabled" : ""}>
-                ${analyzerState.running ? "⏳ Running Analysis…" : "⚡ Analyze Draft Second-by-Second"}
-              </button>
+              <div class="vs-row-gap-xs vs-wrap">
+                <button type="button" class="vs-btn vs-btn-ghost vs-btn-sm vs-connect-bridge-btn" id="vs-az-connect-bridge-btn">⚡ Connect Bridge</button>
+                <button type="button" class="vs-btn vs-btn-primary" id="vs-az-run-existing" ${analyzerState.running ? "disabled" : ""}>
+                  ${analyzerState.running ? "⏳ Running Analysis…" : "⚡ Analyze Draft Second-by-Second"}
+                </button>
+              </div>
             </div>
             ${activeVersionObj.videoUrl ? `
               <div class="vs-az-video-wrap">
                 ${renderDraftVideoEl(activeVersionObj.videoUrl)}
               </div>
             ` : ""}
+            <label class="vs-field">
+              <span>Optional Script / Transcript Brief (enables instant script-only review if Bridge is offline)</span>
+              <textarea id="vs-az-existing-hint" rows="3" placeholder="Paste your spoken hook, script, or talking points here…">${esc(existingHintVal)}</textarea>
+            </label>
             ${analyzerState.progressText ? `<div class="vs-card-box vs-tint-butter"><strong id="vs-az-progress-msg">${esc(analyzerState.progressText)}</strong></div>` : ""}
-            ${analyzerState.errorText ? `<div class="vs-err">${esc(analyzerState.errorText)}</div>` : ""}
+            ${analyzerState.errorText ? `
+              <div class="vs-err-banner" id="vs-az-error-banner" role="alert">
+                <div class="vs-err">${esc(analyzerState.errorText)}</div>
+                ${analyzerState.errorBridgeRequired || isBridgeRequiredErr(analyzerState.errorText)
+                  ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-xs vs-connect-bridge-btn" data-az-open-bridge="1">⚡ Connect Bridge</button>`
+                  : ""}
+              </div>
+            ` : ""}
           </section>`;
       }
 
@@ -9238,7 +9642,10 @@
           <div class="vs-row-gap-xs vs-wrap">
             <span class="vs-pill ${storagePillCls}">${esc(storagePillText)}</span>
           </div>
-          <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" id="vs-az-open-settings">AI Engine &amp; Storage Settings →</button>
+          <div class="vs-row-gap-xs vs-wrap">
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs vs-connect-bridge-btn" id="vs-az-connect-bridge-btn">⚡ Connect Bridge</button>
+            <button type="button" class="vs-btn vs-btn-ghost vs-btn-xs" id="vs-az-open-settings">AI Engine &amp; Storage Settings →</button>
+          </div>
         </div>
         <div class="vs-row-between vs-wrap">
           <div>
@@ -9376,7 +9783,14 @@
             </div>
           ` : ""}
 
-          ${analyzerState.errorText ? `<div class="vs-err">${esc(analyzerState.errorText)}</div>` : ""}
+          ${analyzerState.errorText ? `
+            <div class="vs-err-banner" id="vs-az-error-banner" role="alert">
+              <div class="vs-err">${esc(analyzerState.errorText)}</div>
+              ${analyzerState.errorBridgeRequired || isBridgeRequiredErr(analyzerState.errorText)
+                ? `<button type="button" class="vs-btn vs-btn-primary vs-btn-xs vs-connect-bridge-btn" data-az-open-bridge="1">⚡ Connect Bridge</button>`
+                : ""}
+            </div>
+          ` : ""}
 
           <div class="vs-row-end">
             <button type="submit" class="vs-btn vs-btn-primary" id="vs-az-submit" ${analyzerState.running ? "disabled" : ""}>
@@ -9666,6 +10080,7 @@
 
     container.querySelector("#vs-az-title")?.addEventListener("input", (e) => { analyzerState.title = e.target.value; });
     container.querySelector("#vs-az-hint")?.addEventListener("input", (e) => { analyzerState.scriptHint = e.target.value; });
+    container.querySelector("#vs-az-existing-hint")?.addEventListener("input", (e) => { analyzerState.scriptHint = e.target.value; });
 
     const runAnalysisForDraft = async (draftId, title, scriptHint, draftOverride) => {
       analyzerState.running = true;
@@ -9673,6 +10088,7 @@
       let liveBaseMsg = "Watch + Listen + objective ffmpeg telemetry running…";
       analyzerState.progressText = `${liveBaseMsg} (0s)`;
       analyzerState.errorText = "";
+      analyzerState.errorBridgeRequired = false;
       renderAnalyzer(container, true);
 
       const syncAzProgress = () => {
@@ -9692,8 +10108,8 @@
           })
         : null;
 
+      const knownDraft = draftOverride || (analyzerState.drafts || []).find((d) => d && d.draftId === draftId) || null;
       try {
-        const knownDraft = draftOverride || (analyzerState.drafts || []).find((d) => d && d.draftId === draftId) || null;
         const knownVer = knownDraft && Array.isArray(knownDraft.versions) && knownDraft.versions.length
           ? knownDraft.versions[knownDraft.versions.length - 1]
           : null;
@@ -9711,7 +10127,7 @@
           driveId: knownVer?.mediaRef?.drive_id || undefined,
           filename: knownVer?.originalName || knownVer?.filename || undefined,
           workspaceBrain: getBrain(),
-        });
+        }, { suppressBridgeModal: true });
         if (!runRes || (!runRes.ok && !runRes.analysis)) {
           throw new Error(runRes?.message || "Draft analysis failed");
         }
@@ -9721,7 +10137,9 @@
         }
         const listRes = await apiGet(`/api/analyzer/drafts?workspace=${encodeURIComponent(ws.id)}`).catch(() => null);
         if (listRes && Array.isArray(listRes.drafts) && (!listRes.storageDegraded || listRes.drafts.length > 0)) {
-          analyzerState.drafts = mergeAnalyzerDraftLists(listRes.drafts, runRes.draft ? [runRes.draft] : analyzerState.drafts);
+          analyzerState.drafts = runRes.draft
+            ? mergeAnalyzerDraftLists([runRes.draft], listRes.drafts)
+            : mergeAnalyzerDraftLists(listRes.drafts, analyzerState.drafts);
           writeCachedAnalyzerDrafts(ws.id, analyzerState.drafts);
         }
         analyzerState.selectedDraftId = runRes.draftId || draftId;
@@ -9731,9 +10149,26 @@
         analyzerState.selectedClipCode = "";
         analyzerState.selectedZeroDriveRef = null;
         analyzerState.zdPreviewUrl = "";
+        analyzerState.lastFailedRun = null;
         analyzerState.mode = "report";
       } catch (err) {
-        analyzerState.errorText = readableText(err, "Draft analysis failed — check AI Engine & Bridge in Settings.");
+        analyzerState.errorText = readableText(err, "Draft analysis failed — connect your 24/7 Bridge or Cloud AI.");
+        analyzerState.errorBridgeRequired = isBridgeRequiredErr(err);
+        analyzerState.lastFailedRun = { draftId, title, scriptHint, draftOverride: knownDraft };
+        if (analyzerState.errorBridgeRequired) {
+          const canScript = err?.data?.canUseScriptFallback !== false;
+          maybeOpenBridgeConnect(err, {
+            actionLabel: "Reel Analyzer",
+            needsAside: err?.data?.needsAside !== false,
+            canUseScriptFallback: canScript,
+            defaultScript: scriptHint || knownDraft?.scriptHint || "",
+            onConnected: () => runAnalysisForDraft(draftId, title, analyzerState.scriptHint || scriptHint, knownDraft),
+            onFallbackScript: (pastedScript) => {
+              analyzerState.scriptHint = pastedScript;
+              runAnalysisForDraft(draftId, title, pastedScript, knownDraft);
+            },
+          });
+        }
         toast(analyzerState.errorText, "error");
       } finally {
         clearInterval(progTimer);
@@ -9743,6 +10178,30 @@
         renderAnalyzer(container, true);
       }
     };
+
+    const openAnalyzerBridgeModal = () => {
+      const targetDraft = analyzerState.lastFailedRun
+        ? analyzerState.lastFailedRun
+        : (activeDraft ? { draftId: activeDraft.draftId, title: activeDraft.title || "Untitled Draft", scriptHint: analyzerState.scriptHint || "", draftOverride: activeDraft } : null);
+      openBridgeConnect({
+        actionLabel: "Reel Analyzer",
+        needsAside: true,
+        reason: analyzerState.errorText || "Connect your 24/7 Bridge (with Aside Browser) to watch + listen to video & audio ($0 API key), or connect Cloud AI in 1 click.",
+        defaultScript: analyzerState.scriptHint || (activeDraft && activeDraft.scriptHint) || "",
+        onConnected: targetDraft
+          ? () => runAnalysisForDraft(targetDraft.draftId, targetDraft.title, analyzerState.scriptHint || targetDraft.scriptHint, targetDraft.draftOverride)
+          : undefined,
+        onFallbackScript: targetDraft
+          ? (pastedScript) => {
+              analyzerState.scriptHint = pastedScript;
+              runAnalysisForDraft(targetDraft.draftId, targetDraft.title, pastedScript, targetDraft.draftOverride);
+            }
+          : undefined,
+      });
+    };
+
+    container.querySelector("#vs-az-connect-bridge-btn")?.addEventListener("click", openAnalyzerBridgeModal);
+    container.querySelectorAll("[data-az-open-bridge]").forEach((btn) => btn.addEventListener("click", openAnalyzerBridgeModal));
 
     container.querySelector("#vs-az-upload-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -9951,6 +10410,16 @@
         if (upRes.draft && upRes.draft.draftId) {
           upsertAnalyzerDraft(ws.id, upRes.draft);
         }
+        // Switch straight to this saved draft before running analysis so retrying after an offline error
+        // NEVER re-uploads or creates duplicate drafts!
+        analyzerState.selectedDraftId = upRes.draftId;
+        analyzerState.selectedVersion = upRes.latestVersion || (upRes.draft && upRes.draft.latestVersion) || 1;
+        analyzerState.parentDraftId = "";
+        analyzerState.selectedFile = null;
+        analyzerState.selectedClipCode = "";
+        analyzerState.selectedZeroDriveRef = null;
+        analyzerState.zdPreviewUrl = "";
+        analyzerState.mode = "report";
         await runAnalysisForDraft(upRes.draftId, title, scriptHint, upRes.draft || null);
       } catch (err) {
         analyzerState.running = false;
@@ -9967,7 +10436,10 @@
 
     container.querySelector("#vs-az-run-existing")?.addEventListener("click", () => {
       if (!activeDraft) return;
-      runAnalysisForDraft(activeDraft.draftId, activeDraft.title || "Untitled Draft", analyzerState.scriptHint || "", activeDraft);
+      const hintEl = container.querySelector("#vs-az-existing-hint");
+      const curHint = (hintEl ? hintEl.value : analyzerState.scriptHint || activeDraft.scriptHint || "").trim();
+      analyzerState.scriptHint = curHint;
+      runAnalysisForDraft(activeDraft.draftId, activeDraft.title || "Untitled Draft", curHint, activeDraft);
     });
 
     container.querySelector("#vs-az-upload-v2")?.addEventListener("click", () => {
@@ -10061,6 +10533,8 @@
       .vs-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted, #6b6a65); }
       .vs-val-lg { font-size: 17px; font-weight: 700; color: var(--ink, #18181b); margin-top: 4px; }
       .vs-err { color: var(--red, #b91c1c); font-weight: 600; }
+      .vs-err-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-radius: 12px; background: var(--red-soft, rgba(185,28,28,0.08)); border: 1px solid rgba(185,28,28,0.28); }
+      .vs-connect-bridge-btn { white-space: nowrap; flex-shrink: 0; }
       .vs-danger-text { color: var(--red, #b91c1c) !important; }
       .vs-pre-wrap { white-space: pre-wrap; font-family: inherit; margin: 0; font-size: 13.5px; line-height: 1.6; }
 
@@ -10196,7 +10670,7 @@
       .vs-wl-modality-bar { display: flex; flex-direction: column; gap: 7px; }
       .vs-wl-pill { border: 1px solid var(--tier-a-border, rgba(21,128,61,0.34)); font-weight: 800; }
       .vs-agentic-pill { border: 1px solid rgba(109,40,217,0.3); font-weight: 800; }
-      .vs-wl-fallback-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 10px; background: var(--blue-soft, rgba(29,78,216,0.08)); border: 1px solid rgba(29,78,216,0.2); color: var(--ink-2, #3f3f46); font-size: 12px; line-height: 1.4; }
+      .vs-wl-fallback-chip { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 7px 11px; border-radius: 10px; background: var(--blue-soft, rgba(29,78,216,0.08)); border: 1px solid rgba(29,78,216,0.2); color: var(--ink-2, #3f3f46); font-size: 12px; line-height: 1.4; }
       .vs-wl-insights-card { border-left: 3px solid var(--green, #15803d); }
       .vs-score-val-wrap { display: inline-flex; align-items: baseline; gap: 2px; }
       .vs-score-denom { font-family: var(--font-mono, monospace); font-size: 10.5px; font-weight: 600; color: var(--muted, #6b6a65); }
@@ -10519,6 +10993,11 @@
     renderPublicVideoCardHtml,
     normalizeBreakdownData,
     getWorkspaceRowsFor,
+    getWorkspaceSocials,
+    getOwnedVideosList,
+    isBridgeRequiredErr,
+    renderReports,
+    renderAnalyzer,
   };
 
   registerAllRoutes();
