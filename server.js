@@ -1061,12 +1061,18 @@ function parseCoachRequestBody(req) {
 }
 
 function sendCoachError(res, err, fallbackMessage, fallbackStatus = 500) {
-  const status = Number.isInteger(err?.statusCode) ? err.statusCode : fallbackStatus;
+  const isQuota = Boolean(err?.degradedQuota || isQuotaThrottleError(err));
+  const status = isQuota ? 503 : Number.isInteger(err?.statusCode) ? err.statusCode : fallbackStatus;
   res.set('Cache-Control', 'no-store');
   return res.status(status).json({
     ok: false,
-    ...(err?.code ? { code: err.code } : {}),
-    message: String(err?.message || fallbackMessage),
+    ...(isQuota ? { code: 'quota_throttled', degradedQuota: true, bridgeRequired: false } : err?.code ? { code: err.code } : {}),
+    ...(err?.needsOutcome ? { needsOutcome: true } : {}),
+    ...(err?.predictionId ? { predictionId: err.predictionId } : {}),
+    ...(err?.bridgeRequired ? { bridgeRequired: true } : {}),
+    message: isQuota
+      ? 'Cloud storage daily quota is temporarily throttled. Retry shortly.'
+      : String(err?.message || fallbackMessage),
   });
 }
 
@@ -1147,7 +1153,8 @@ app.post('/api/coach/predictions/outcome', async (req, res) => {
     const body = parseCoachRequestBody(req);
     const rawWs = body.workspaceId !== undefined ? body.workspaceId : body.workspace;
     const wsId = parseStrictCoachWorkspaceId(rawWs);
-    const predId = typeof body.predictionId === 'string' ? body.predictionId.trim() : '';
+    const rawPredId = body.predictionId ?? body.id ?? body.prediction_id;
+    const predId = typeof rawPredId === 'string' ? rawPredId.trim() : '';
     if (!predId) {
       return res.status(400).json({ ok: false, code: 'missing_prediction_id', message: 'Provide a predictionId.' });
     }
@@ -1156,9 +1163,25 @@ app.post('/api/coach/predictions/outcome', async (req, res) => {
     }
     let callLlmJsonFn = null;
     if (body.useLlm) {
-      const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
+      const [config, ctx] = await Promise.all([
+        loadConfig().catch(() => ({})),
+        resolveAiRequestContext(req, wsId).catch(() => ({
+          caller: null,
+          workspaceId: wsId,
+          isWorkspaceMember: !IS_VERCEL,
+          isWorkspaceOwner: false,
+        })),
+      ]);
       callLlmJsonFn = async (prompt) => {
-        const out = await runTextCompletion({ provider: 'auto', routingConfig: config.aiRouting, prompt, jsonMode: true, ...ctx });
+        const out = await runTextCompletion({
+          provider: 'auto',
+          routingConfig: config.aiRouting,
+          prompt,
+          jsonMode: true,
+          asyncCapable: false,
+          deadlineMs: IS_VERCEL ? 12_000 : 25_000,
+          ...ctx,
+        });
         return { engine: out.engine, parsed: extractJsonFromText(out.text) };
       };
     }
@@ -1199,26 +1222,67 @@ app.post('/api/coach/predictions/auto-match', async (req, res) => {
 });
 
 app.post('/api/coach/post-mortem', async (req, res) => {
+  let ctx = null;
   try {
     const body = parseCoachRequestBody(req);
     const rawWs = body.workspaceId !== undefined ? body.workspaceId : body.workspace;
     const wsId = parseStrictCoachWorkspaceId(rawWs);
-    const predId = typeof body.predictionId === 'string' ? body.predictionId.trim() : '';
+    const rawPredId = body.predictionId ?? body.id ?? body.prediction_id;
+    const predId = typeof rawPredId === 'string' ? rawPredId.trim() : '';
     if (!predId) {
       return res.status(400).json({ ok: false, code: 'missing_prediction_id', message: 'Provide a predictionId.' });
     }
+    const requireLlm = Boolean(body.requireLlm);
     let callLlmJsonFn = null;
     if (body.useLlm !== false) {
-      const [config, ctx] = await Promise.all([loadConfig(), resolveAiRequestContext(req, wsId)]);
+      const [config, resolvedCtx] = await Promise.all([
+        loadConfig().catch(() => ({})),
+        resolveAiRequestContext(req, wsId).catch(() => ({
+          caller: null,
+          workspaceId: wsId,
+          isWorkspaceMember: !IS_VERCEL,
+          isWorkspaceOwner: false,
+        })),
+      ]);
+      ctx = resolvedCtx;
       callLlmJsonFn = async (prompt) => {
-        const out = await runTextCompletion({ provider: 'auto', routingConfig: config.aiRouting, prompt, jsonMode: true, ...ctx });
+        const out = await runTextCompletion({
+          provider: String(body.provider || 'auto'),
+          routingConfig: config.aiRouting,
+          prompt,
+          jsonMode: true,
+          asyncCapable: false,
+          deadlineMs: IS_VERCEL ? 12_000 : 25_000,
+          ...ctx,
+        });
         return { engine: out.engine, parsed: extractJsonFromText(out.text) };
       };
     }
-    const result = await runPostMortem(wsId, predId, { callLlmJsonFn });
+    const inlineActuals =
+      body.actuals && typeof body.actuals === 'object' && !Array.isArray(body.actuals)
+        ? body.actuals
+        : body.views !== undefined || body.plays !== undefined
+          ? body
+          : null;
+    const result = await runPostMortem(wsId, predId, {
+      callLlmJsonFn,
+      actuals: inlineActuals,
+      horizon: String(body.horizon || '7d'),
+      requireLlm,
+    });
     res.set('Cache-Control', 'no-store');
     res.json(result);
   } catch (err) {
+    if (isBridgeOrAiMissingError(err)) {
+      const built = await buildAiRouteErrorPayload(err, {
+        fallbackMessage: 'AI post-mortem requires a connected 24/7 Bridge or Cloud AI key.',
+        needsAside: false,
+        canUseScriptFallback: false,
+        ctx,
+      });
+      res.set('Cache-Control', 'no-store');
+      return res.status(built.status).json(built.body);
+    }
     return sendCoachError(res, err, 'Failed running causal post-mortem', 400);
   }
 });
@@ -1466,8 +1530,132 @@ function resolveJobOwnerUid(ctx) {
 const _asyncJobMemCache = new Map();
 
 function isQuotaThrottleError(err) {
+  if (isFirestoreQuotaError(err)) return true;
   const msg = String(err?.message || err || '');
   return /\b429\b|RESOURCE_EXHAUSTED|Quota limit exceeded|quota exceeded/i.test(msg);
+}
+
+function isBridgeOrAiMissingError(err) {
+  if (!err) return false;
+  if (err.degradedQuota || isQuotaThrottleError(err)) return false;
+  const msg = String(err?.message || err || '');
+  if (
+    /Connect your 24\/7 Bridge|No paired 24\/7 Bridge|No 24\/7 (?:Local )?Bridge|No Local Subscription Bridge|No connected Local Bridge|No "(?:text|vision|video|image|audio)" AI provider is currently available|No AI provider|Local bridge disconnected|Local bridge offline|Local bridge job expired|Aside Browser|Aside Watch\+Listen is disabled/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+  const attempts = Array.isArray(err?.attempts) ? err.attempts : [];
+  if (attempts.length > 0 && attempts.every((a) => a && a.status === 'skipped')) {
+    return true;
+  }
+  return false;
+}
+
+function buildBridgeRequiredPayload({
+  message = '',
+  needsAside = false,
+  canUseScriptFallback = false,
+  connectedBridgesCount = 0,
+  asideBridgesCount = 0,
+  asideDisabled = false,
+  hasTextProvider = null,
+  extra = null,
+} = {}) {
+  const conn = Math.max(0, Number(connectedBridgesCount) || 0);
+  const asideCnt = Math.max(0, Number(asideBridgesCount) || 0);
+  const payload = {
+    ok: false,
+    code: 'bridge_required',
+    bridgeRequired: true,
+    needsAside: Boolean(needsAside),
+    canUseScriptFallback: Boolean(canUseScriptFallback),
+    connectedBridgesCount: conn,
+    asideBridgesCount: asideCnt,
+    asideDisabled: Boolean(asideDisabled),
+    hasOnlineNonAsideBridge: Boolean(conn > 0 && asideCnt === 0),
+    ...(typeof hasTextProvider === 'boolean' ? { hasTextProvider } : {}),
+    message:
+      String(message || '').trim() ||
+      'Connect your 24/7 Local Bridge or configure a Cloud AI provider in Settings → AI Engine & Bridge.',
+  };
+  if (extra && typeof extra === 'object') {
+    Object.assign(payload, extra);
+  }
+  return payload;
+}
+
+async function resolveBridgeCountsForError(ctx, preloadedBridges = null) {
+  if (Array.isArray(preloadedBridges)) {
+    const asideCnt = preloadedBridges.filter((b) => Boolean(b?.capabilities?.aside)).length;
+    return { connectedBridgesCount: preloadedBridges.length, asideBridgesCount: asideCnt };
+  }
+  const bridges = await listConnectedBridges(ctx).catch(() => []);
+  const asideCnt = bridges.filter((b) => Boolean(b?.capabilities?.aside)).length;
+  return { connectedBridgesCount: bridges.length, asideBridgesCount: asideCnt };
+}
+
+async function buildAiRouteErrorPayload(
+  err,
+  {
+    fallbackMessage = 'AI request failed.',
+    needsAside = false,
+    canUseScriptFallback = false,
+    asideDisabled = false,
+    hasTextProvider = null,
+    ctx = null,
+    bridges = null,
+    extra = null,
+  } = {}
+) {
+  const isQuota = Boolean(err?.degradedQuota || isQuotaThrottleError(err));
+  const rawMsg = String(err?.message || fallbackMessage);
+  if (isQuota) {
+    return {
+      status: 503,
+      body: {
+        ok: false,
+        code: 'quota_throttled',
+        bridgeRequired: false,
+        degradedQuota: true,
+        message:
+          'Cloud storage daily quota is temporarily throttled. Check Settings → AI Engine & Bridge to use a server environment API key or retry shortly.',
+        ...(Array.isArray(err?.attempts) && err.attempts.length ? { attempts: err.attempts } : {}),
+        ...(extra && typeof extra === 'object' ? extra : {}),
+      },
+    };
+  }
+  const status = Number(err?.statusCode) || 503;
+  if (isBridgeOrAiMissingError(err)) {
+    const counts = await resolveBridgeCountsForError(ctx, bridges);
+    return {
+      status,
+      body: buildBridgeRequiredPayload({
+        message: rawMsg,
+        needsAside,
+        canUseScriptFallback,
+        connectedBridgesCount: counts.connectedBridgesCount,
+        asideBridgesCount: counts.asideBridgesCount,
+        asideDisabled,
+        hasTextProvider,
+        extra: {
+          ...(Array.isArray(err?.attempts) && err.attempts.length ? { attempts: err.attempts } : {}),
+          ...(extra && typeof extra === 'object' ? extra : {}),
+        },
+      }),
+    };
+  }
+  return {
+    status,
+    body: {
+      ok: false,
+      bridgeRequired: false,
+      message: rawMsg,
+      ...(Array.isArray(err?.attempts) && err.attempts.length ? { attempts: err.attempts } : {}),
+      ...(extra && typeof extra === 'object' ? extra : {}),
+    },
+  };
 }
 
 function cacheAsyncJobMem(jobDoc) {
@@ -2371,6 +2559,10 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
         provider: asyncJob.provider || 'bridge',
         deviceName: asyncJob.deviceName || 'Local Bridge',
         elapsedMs,
+        code: 'bridge_required',
+        bridgeRequired: true,
+        needsAside: Boolean(asyncJob.meta?.isAside),
+        canUseScriptFallback: asyncJob.routeKind === 'analyzer_run',
         message: errMsg,
         error: errMsg,
       });
@@ -2391,6 +2583,10 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
           provider: asyncJob.provider || 'bridge',
           deviceName: asyncJob.deviceName || 'Local Bridge',
           elapsedMs,
+          code: 'bridge_required',
+          bridgeRequired: true,
+          needsAside: Boolean(asyncJob.meta?.isAside),
+          canUseScriptFallback: asyncJob.routeKind === 'analyzer_run',
           message: errMsg,
           error: errMsg,
         });
@@ -2477,6 +2673,7 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
       const failedDoc = { ...asyncJob, status: 'failed', elapsedMs, error: errMsg };
       cacheAsyncJobMem(failedDoc);
       await putAiAsyncJob(failedDoc).catch(() => {});
+      const isBridgeMissing = isBridgeOrAiMissingError({ message: errMsg });
       return res.json({
         ok: false,
         pending: false,
@@ -2485,6 +2682,14 @@ app.get('/api/ai/jobs/:jobId', async (req, res) => {
         provider: asyncJob.provider || 'bridge',
         deviceName: asyncJob.deviceName || 'Local Bridge',
         elapsedMs,
+        ...(isBridgeMissing
+          ? {
+              code: 'bridge_required',
+              bridgeRequired: true,
+              needsAside: Boolean(asyncJob.meta?.isAside),
+              canUseScriptFallback: asyncJob.routeKind === 'analyzer_run',
+            }
+          : {}),
         message: errMsg,
         error: errMsg,
       });
@@ -3045,11 +3250,14 @@ app.post('/api/ai/chat', async (req, res) => {
         meta: { mode: activeMode },
       });
     }
-    res.status(503).json({
-      ok: false,
-      message: String(err?.message || 'Chat request failed'),
-      attempts: err?.attempts || [],
+    const built = await buildAiRouteErrorPayload(err, {
+      fallbackMessage: 'Chat request failed',
+      needsAside: false,
+      canUseScriptFallback: false,
+      ctx,
+      extra: { attempts: err?.attempts || [] },
     });
+    res.status(built.status).json(built.body);
   }
 });
 
@@ -3090,7 +3298,13 @@ app.post('/api/ai/script', async (req, res) => {
         meta: { step: normStep },
       });
     }
-    res.status(503).json({ ok: false, message: String(err?.message || 'Script generation failed') });
+    const built = await buildAiRouteErrorPayload(err, {
+      fallbackMessage: 'Script generation failed',
+      needsAside: false,
+      canUseScriptFallback: false,
+      ctx,
+    });
+    res.status(built.status).json(built.body);
   }
 });
 
@@ -3735,22 +3949,32 @@ app.post('/api/ai/breakdown', async (req, res) => {
     // Explicit mode:'watch_listen' fails cleanly with actionable 503 when prerequisites are missing
     if (requestedMode === 'watch_listen') {
       if (!asideSettings.enabled) {
-        return res.status(503).json({
-          ok: false,
-          mode: 'watch_listen',
-          watchedVideo: false,
-          listenedAudio: false,
-          message: 'Aside Watch+Listen is disabled in Settings → AI Engine & Bridge. Enable Aside Browser to watch video + listen to audio.',
-        });
+        return res.status(503).json(
+          buildBridgeRequiredPayload({
+            needsAside: true,
+            canUseScriptFallback: false,
+            connectedBridgesCount: bridges.length,
+            asideBridgesCount: asideBridges.length,
+            asideDisabled: true,
+            message:
+              'Aside Watch+Listen is disabled in Settings → AI Engine & Bridge. Enable Aside Browser to watch video + listen to audio.',
+            extra: { mode: 'watch_listen', watchedVideo: false, listenedAudio: false },
+          })
+        );
       }
       if (!asideBridges.length) {
-        return res.status(503).json({
-          ok: false,
-          mode: 'watch_listen',
-          watchedVideo: false,
-          listenedAudio: false,
-          message: 'No 24/7 Local Bridge with Aside Browser is currently online. Pair or start your Bridge with Aside CLI in Settings → AI Engine & Bridge for full Video + Audio Watch+Listen.',
-        });
+        return res.status(503).json(
+          buildBridgeRequiredPayload({
+            needsAside: true,
+            canUseScriptFallback: false,
+            connectedBridgesCount: bridges.length,
+            asideBridgesCount: 0,
+            asideDisabled: false,
+            message:
+              'No 24/7 Local Bridge with Aside Browser is currently online. Pair or start your Bridge with Aside CLI in Settings → AI Engine & Bridge for full Video + Audio Watch+Listen.',
+            extra: { mode: 'watch_listen', watchedVideo: false, listenedAudio: false },
+          })
+        );
       }
       if (!media.hasMedia) {
         return res.status(503).json({
@@ -3882,13 +4106,23 @@ app.post('/api/ai/breakdown', async (req, res) => {
         }
         const reasonMsg = String(asideErr?.message || 'Aside Watch+Listen failed').slice(0, 260);
         if (requestedMode === 'watch_listen') {
-          return res.status(503).json({
-            ok: false,
-            mode: 'watch_listen',
-            watchedVideo: false,
-            listenedAudio: false,
-            message: `Watch+Listen breakdown failed: ${reasonMsg}`,
-          });
+          const built = await buildAiRouteErrorPayload(
+            Object.assign(new Error(`Watch+Listen breakdown failed: ${reasonMsg}`), {
+              statusCode: 503,
+              degradedQuota: Boolean(asideErr?.degradedQuota || isQuotaThrottleError(asideErr)),
+              attempts: asideErr?.attempts,
+            }),
+            {
+              fallbackMessage: `Watch+Listen breakdown failed: ${reasonMsg}`,
+              needsAside: true,
+              canUseScriptFallback: false,
+              asideDisabled: !asideSettings.enabled,
+              ctx,
+              bridges,
+              extra: { mode: 'watch_listen', watchedVideo: false, listenedAudio: false },
+            }
+          );
+          return res.status(built.status).json(built.body);
         }
         watchListenFallbackReason = `Watch+Listen unavailable (${reasonMsg.slice(0, 180)}) — fell back to fast text-only breakdown.`;
       }
@@ -3944,17 +4178,15 @@ app.post('/api/ai/breakdown', async (req, res) => {
           },
         });
       }
-      const status = Number(err?.statusCode) || 503;
-      const rawMsg = String(err?.message || 'Video breakdown failed');
-      const friendlyMsg = isQuotaThrottleError(err)
-        ? 'Cloud storage daily quota is temporarily throttled. Check Settings → AI Engine & Bridge to use a server environment API key or wait for quota reset.'
-        : rawMsg;
-      return res.status(status).json({
-        ok: false,
-        message: friendlyMsg,
-        degradedQuota: Boolean(err?.degradedQuota || isQuotaThrottleError(err)),
-        ...(Array.isArray(err?.attempts) && err.attempts.length ? { attempts: err.attempts } : {}),
+      const built = await buildAiRouteErrorPayload(err, {
+        fallbackMessage: 'Video breakdown failed',
+        needsAside: requestedMode === 'watch_listen',
+        canUseScriptFallback: false,
+        ctx,
+        bridges: requestedMode !== 'text_only' ? bridges : null,
+        extra: { degradedQuota: Boolean(err?.degradedQuota || isQuotaThrottleError(err)) },
       });
+      return res.status(built.status).json(built.body);
     }
   } catch (outerErr) {
     return res.status(503).json({
@@ -4722,7 +4954,13 @@ app.post('/api/ai/arsenal', async (req, res) => {
         },
       });
     }
-    res.status(503).json({ ok: false, message: String(err?.message || 'Arsenal generation failed') });
+    const built = await buildAiRouteErrorPayload(err, {
+      fallbackMessage: 'Arsenal generation failed',
+      needsAside: false,
+      canUseScriptFallback: false,
+      ctx,
+    });
+    res.status(built.status).json(built.body);
   }
 });
 
@@ -5045,15 +5283,27 @@ app.post('/api/media/watch-frames', async (req, res) => {
     } catch {}
 
     if (!frames.length) {
-      return res.status(503).json({
-        ok: false,
-        shortCode,
-        frames: [],
-        visionInspected: false,
-        mediaInspected: false,
-        visionError: 'No pre-extracted keyframes stored for this clip. Pair your 24/7 Bridge (with Aside Browser or ffmpeg) in Settings for full Watch+Listen.',
-        message: 'No extracted keyframes stored on cloud host yet. Connect your 24/7 Bridge in Settings to watch and listen to the full video directly.',
-      });
+      const wsIdForFrames = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
+      const frameCtx = await resolveAiRequestContext(req, wsIdForFrames).catch(() => null);
+      const counts = await resolveBridgeCountsForError(frameCtx);
+      return res.status(503).json(
+        buildBridgeRequiredPayload({
+          needsAside: true,
+          canUseScriptFallback: false,
+          connectedBridgesCount: counts.connectedBridgesCount,
+          asideBridgesCount: counts.asideBridgesCount,
+          message:
+            'No extracted keyframes stored on cloud host yet. Connect your 24/7 Bridge in Settings to watch and listen to the full video directly.',
+          extra: {
+            shortCode,
+            frames: [],
+            visionInspected: false,
+            mediaInspected: false,
+            visionError:
+              'No pre-extracted keyframes stored for this clip. Pair your 24/7 Bridge (with Aside Browser or ffmpeg) in Settings for full Watch+Listen.',
+          },
+        })
+      );
     }
 
     const wsId = safeWorkspaceId(req.body?.workspaceId || req.body?.workspace || 'aisimple');
@@ -5102,14 +5352,19 @@ app.post('/api/media/watch-frames', async (req, res) => {
           meta: { shortCode, frames },
         });
       }
-      return res.status(503).json({
-        ok: false,
-        shortCode,
-        frames,
-        visionInspected: false,
-        visionError: String(err?.message || 'Vision provider unavailable'),
-        message: String(err?.message || 'Visual frame audit unavailable — connect Local Bridge or configure an AI provider in Settings.'),
+      const built = await buildAiRouteErrorPayload(err, {
+        fallbackMessage: 'Visual frame audit unavailable — connect Local Bridge or configure an AI provider in Settings.',
+        needsAside: true,
+        canUseScriptFallback: false,
+        ctx,
+        extra: {
+          shortCode,
+          frames,
+          visionInspected: false,
+          visionError: String(err?.message || 'Vision provider unavailable'),
+        },
       });
+      return res.status(built.status).json(built.body);
     }
   } catch (outerErr) {
     return res.status(503).json({
@@ -5205,6 +5460,59 @@ app.post('/api/analyzer/upload', async (req, res) => {
       const drafts = await loadDraftsIndex();
       let draft = parentId ? drafts.find((d) => d.draftId === parentId) : null;
       const nowIso = new Date().toISOString();
+      const driveIdQuery =
+        mediaRef.drive_id && mediaRef.drive_id !== 'primary'
+          ? `&driveId=${encodeURIComponent(mediaRef.drive_id)}`
+          : '';
+      const streamUrlEndpoint = `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}${driveIdQuery}`;
+
+      // Reuse an existing unanalyzed draft pointing to the exact same ZeroDrive path so failed run retries don't create duplicate drafts
+      if (!draft && !parentId && !req.body?.draftId) {
+        const reusable = drafts.find((d) => {
+          if (!d || (d.workspaceId || 'aisimple') !== wsId) return false;
+          const dm = String(d.analysisMode || 'organic').toLowerCase();
+          if (dm !== requestedAnalysisMode) return false;
+          const vers = Array.isArray(d.versions) ? d.versions : [];
+          if (!vers.length) return false;
+          const lv = vers[vers.length - 1];
+          const samePath = String(lv?.mediaRef?.path || lv?.objectKey || '').trim() === mediaRef.path;
+          const sameDrive = String(lv?.mediaRef?.drive_id || 'primary') === String(mediaRef.drive_id || 'primary');
+          const hasAnalysis = Boolean(d.analysis || lv?.analysis || lv?.overallScore != null);
+          return samePath && sameDrive && !hasAnalysis;
+        });
+        if (reusable) {
+          reusable.title = title || reusable.title;
+          reusable.updatedAt = nowIso;
+          const lv = reusable.versions[reusable.versions.length - 1];
+          lv.filename = rawName;
+          lv.originalName = rawName;
+          lv.fileSize = mediaRef.size;
+          lv.mediaRef = mediaRef;
+          lv.videoUrl = streamUrlEndpoint;
+          let storageWarning = '';
+          try {
+            await saveDraftsIndex(drafts);
+          } catch (saveErr) {
+            if (!isQuotaThrottleError(saveErr)) throw saveErr;
+            storageWarning = 'Draft updated in session cache while cloud storage quota recovers.';
+          }
+          return res.json({
+            ok: true,
+            reusedExistingDraft: true,
+            draftId: reusable.draftId,
+            version: Number(lv.version || reusable.latestVersion || 1),
+            fileSize: mediaRef.size,
+            storageProvider: 'zerodrive',
+            mediaRef,
+            ref: mediaRef,
+            streamUrlEndpoint,
+            maxUploadBytes: MAX_VIDEO_UPLOAD_BYTES,
+            ...(storageWarning ? { storageWarning } : {}),
+            draft: reusable,
+          });
+        }
+      }
+
       if (!draft) {
         draft = {
           draftId: safeDraftId(req.body?.draftId || `draft_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`),
@@ -5219,11 +5527,6 @@ app.post('/api/analyzer/upload', async (req, res) => {
         drafts.unshift(draft);
       }
       const nextVer = (draft.versions?.length || 0) + 1;
-      const driveIdQuery =
-        mediaRef.drive_id && mediaRef.drive_id !== 'primary'
-          ? `&driveId=${encodeURIComponent(mediaRef.drive_id)}`
-          : '';
-      const streamUrlEndpoint = `/api/zerodrive/stream-url?workspace=${encodeURIComponent(wsId)}&path=${encodeURIComponent(mediaRef.path)}${driveIdQuery}`;
       draft.versions.push({
         version: nextVer,
         filename: rawName,
@@ -5788,13 +6091,15 @@ app.post('/api/analyzer/run', async (req, res) => {
           const listed = await zdAdapter.listFiles('', { kind: 'video' });
           const files = Array.isArray(listed?.items) ? listed.items : Array.isArray(listed?.files) ? listed.files : [];
           const wantTitle = String(data.title || '').trim().toLowerCase();
+          const normWantTitle = wantTitle.replace(/^drafts\//, '').replace(/\.[^.]+$/, '').replace(/[_-\s]+/g, ' ').trim();
           const wantFile = String(data.filename || '').trim().toLowerCase();
           const hit = files.find((f) => {
             const name = String(f?.name || path.basename(f?.path || '')).toLowerCase();
-            const base = name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+            const base = name.replace(/\.[^.]+$/, '').replace(/[_-\s]+/g, ' ').trim();
             return (
               (wantFile && name === wantFile) ||
-              (wantTitle && (base === wantTitle || name.includes(wantTitle))) ||
+              (normWantTitle && (base === normWantTitle || base.includes(normWantTitle) || (base.length >= 3 && normWantTitle.includes(base)))) ||
+              (wantTitle && name.includes(wantTitle)) ||
               (files.length === 1 && draftsDegraded)
             );
           });
@@ -5942,7 +6247,11 @@ app.post('/api/analyzer/run', async (req, res) => {
     const brainText = formatBrainContext(brain, { maxChars: 4200 });
 
     // Check if a paired 24/7 Bridge device with Aside Browser is online for genuine Watch+Listen
-    const bridges = await listConnectedBridges(ctx).catch(() => []);
+    let bridgeLookupQuotaError = false;
+    const bridges = await listConnectedBridges(ctx).catch((err) => {
+      if (isQuotaThrottleError(err)) bridgeLookupQuotaError = true;
+      return [];
+    });
     const asideBridges = bridges.filter((b) => Boolean(b.capabilities?.aside));
     const canUseAsideBridge = Boolean(asideSettings.enabled && asideBridges.length > 0);
 
@@ -5951,6 +6260,7 @@ app.post('/api/analyzer/run', async (req, res) => {
     // 2) Direct external HTTPS URL -> use as-is
     // 3) Server-hosted /clips/* or /data/drafts/* -> route through bridge-token-authenticated /api/bridge/media/:draftId
     let videoDownloadUrl = '';
+    let zeroDriveStreamError = '';
     const origin = resolveRequestOrigin(req);
     if (latestVer.storageProvider === 'zerodrive' || latestVer.mediaRef?.path) {
       try {
@@ -5961,7 +6271,9 @@ app.post('/api/analyzer/run', async (req, res) => {
         if (streamInfo?.url && /^https?:\/\//i.test(String(streamInfo.url))) {
           videoDownloadUrl = String(streamInfo.url);
         }
-      } catch {}
+      } catch (zdErr) {
+        zeroDriveStreamError = String(zdErr?.message || 'Could not resolve ZeroDrive stream URL').slice(0, 220);
+      }
     }
     if (!videoDownloadUrl && latestVer.videoUrl && /^https?:\/\//i.test(String(latestVer.videoUrl))) {
       videoDownloadUrl = String(latestVer.videoUrl);
@@ -5999,12 +6311,64 @@ app.post('/api/analyzer/run', async (req, res) => {
 
     // Refuse media-blind score fabrication if neither Aside Watch+Listen Bridge nor a script/transcript/caption is available
     if (!canUseAsideBridge && !effectiveTranscript && !effectiveCaption) {
+      if (bridgeLookupQuotaError) {
+        return res.status(503).json({
+          ok: false,
+          code: 'quota_throttled',
+          bridgeRequired: false,
+          degradedQuota: true,
+          mediaInspected: false,
+          visionInspected: false,
+          message:
+            'Cloud storage daily quota is temporarily throttled, so your connected 24/7 Bridge session could not be verified. Retry shortly or paste a script/transcript brief.',
+        });
+      }
+      const aiSt = await buildAiStatus(config.aiRouting, ctx).catch(() => null);
+      const hasTextProvider = Boolean(
+        aiSt &&
+          (aiSt.claude ||
+            aiSt.codex ||
+            aiSt.geminiCli ||
+            aiSt.ollama ||
+            aiSt.anthropic ||
+            aiSt.openai ||
+            aiSt.gemini ||
+            aiSt.openrouter)
+      );
+      const bridgeMsg = !asideSettings.enabled
+        ? 'Aside Watch+Listen is disabled in Settings → AI Engine & Bridge. Re-enable Aside Browser to Watch + Listen to the actual video + audio on Google AI Studio ($0 API key), or paste a script/transcript brief for script-only review.'
+        : bridges.length > 0 && asideBridges.length === 0
+          ? 'Your 24/7 Bridge is online, but Aside Browser CLI was not detected on it. Restart or update your Bridge with Aside installed in Settings → AI Engine & Bridge to Watch + Listen, or paste a script/transcript brief for script-only review.'
+          : 'Connect your 24/7 Bridge (with Aside Browser) in Settings → AI Engine & Bridge to Watch + Listen to the actual video + audio on Google AI Studio ($0 API key), or paste a script/transcript brief for script-only review.';
+      return res.status(422).json(
+        buildBridgeRequiredPayload({
+          message: bridgeMsg,
+          needsAside: true,
+          canUseScriptFallback: true,
+          connectedBridgesCount: bridges.length,
+          asideBridgesCount: asideBridges.length,
+          asideDisabled: !asideSettings.enabled,
+          hasTextProvider,
+          extra: {
+            mediaInspected: false,
+            visionInspected: false,
+          },
+        })
+      );
+    }
+
+    // Refuse media-blind fallback if Aside Bridge is online but we have no playable media URL AND no script/transcript/caption
+    if (canUseAsideBridge && !videoDownloadUrl && !latestVer.localPath && !effectiveTranscript && !effectiveCaption) {
       return res.status(422).json({
         ok: false,
+        code: 'media_stream_unavailable',
+        bridgeRequired: false,
         mediaInspected: false,
         visionInspected: false,
-        message:
-          'Connect your 24/7 Bridge (with Aside Browser) in Settings → AI Engine & Bridge to Watch + Listen to the actual video + audio on Google AI Studio ($0 API key), or paste a script/transcript brief for script-only review.',
+        canUseScriptFallback: true,
+        message: zeroDriveStreamError
+          ? `Could not obtain a playable video stream from ZeroDrive (${zeroDriveStreamError}). Reconnect ZeroDrive, re-select the draft video, or paste a script/transcript brief for script-only review.`
+          : 'This draft does not have a downloadable video URL yet. Re-select it from ZeroDrive, re-upload the MP4, or paste a script/transcript brief for script-only review.',
       });
     }
 
@@ -6153,11 +6517,23 @@ app.post('/api/analyzer/run', async (req, res) => {
         }
         visionError = String(asideErr?.message || 'Aside Bridge watch+listen failed').slice(0, 280);
         if (!effectiveTranscript && !effectiveCaption) {
-          return res.status(503).json({
-            ok: false,
-            visionInspected: false,
-            message: `Aside Watch+Listen failed: ${visionError}`,
-          });
+          const built = await buildAiRouteErrorPayload(
+            Object.assign(new Error(`Aside Watch+Listen failed: ${visionError}`), {
+              statusCode: 503,
+              degradedQuota: Boolean(asideErr?.degradedQuota || isQuotaThrottleError(asideErr)),
+              attempts: asideErr?.attempts,
+            }),
+            {
+              fallbackMessage: `Aside Watch+Listen failed: ${visionError}`,
+              needsAside: true,
+              canUseScriptFallback: true,
+              asideDisabled: !asideSettings.enabled,
+              ctx,
+              bridges,
+              extra: { mediaInspected: false, visionInspected: false },
+            }
+          );
+          return res.status(built.status).json(built.body);
         }
       }
     }
@@ -6200,11 +6576,15 @@ app.post('/api/analyzer/run', async (req, res) => {
             },
           });
         }
-        return res.status(Number(err?.statusCode) || 503).json({
-          ok: false,
-          message: String(err?.message || 'Draft analysis failed — connect your 24/7 Bridge or configure an AI provider in Settings.'),
-          ...(Array.isArray(err?.attempts) && err.attempts.length ? { attempts: err.attempts } : {}),
+        const built = await buildAiRouteErrorPayload(err, {
+          fallbackMessage: 'Draft analysis failed — connect your 24/7 Bridge or configure an AI provider in Settings.',
+          needsAside: false,
+          canUseScriptFallback: false,
+          hasTextProvider: false,
+          ctx,
+          bridges,
         });
+        return res.status(built.status).json(built.body);
       }
     }
 
@@ -6374,7 +6754,13 @@ app.post('/api/mcp/ask', async (req, res) => {
     if (err instanceof BridgeJobPendingError) {
       return respondAsyncJobAccepted(res, err, { routeKind: 'chat', ctx, workspaceId: wsId });
     }
-    res.status(503).json({ ok: false, message: String(err?.message || 'MCP ask failed') });
+    const built = await buildAiRouteErrorPayload(err, {
+      fallbackMessage: 'MCP ask failed',
+      needsAside: false,
+      canUseScriptFallback: false,
+      ctx,
+    });
+    res.status(built.status).json(built.body);
   }
 });
 
@@ -7768,56 +8154,212 @@ function buildStudioAiComplete(
   };
 }
 
+function normAuditHandle(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^https?:\/\/[^/]+\/@?/i, '')
+    .replace(/^@+/, '')
+    .replace(/\/.*$/, '')
+    .trim()
+    .toLowerCase();
+}
+
+function compactAuditHandle(raw) {
+  return normAuditHandle(raw).replace(/[^a-z0-9]+/g, '');
+}
+
+function canonicalAuditPlatform(raw) {
+  const p = String(raw || '').trim().toLowerCase();
+  if (!p) return '';
+  if (['yt', 'youtube', 'youtube_shorts', 'shorts'].includes(p)) return 'youtube';
+  if (['ig', 'insta', 'instagram', 'reels'].includes(p)) return 'instagram';
+  if (['tt', 'tiktok'].includes(p)) return 'tiktok';
+  if (['fb', 'facebook'].includes(p)) return 'facebook';
+  if (['x', 'twitter'].includes(p)) return 'x';
+  return p;
+}
+
+function dedupeAuditItems(items) {
+  const seen = new Set();
+  const out = [];
+  for (const it of Array.isArray(items) ? items : []) {
+    if (!it || typeof it !== 'object') continue;
+    const plat = canonicalAuditPlatform(it.platform || '') || 'unknown';
+    const sc = String(it.shortCode || it.id || '').trim().toLowerCase();
+    const url = String(it.url || '').split('?')[0].replace(/\/+$/, '').trim().toLowerCase();
+    const title = String(it.title || it.caption || '').trim().slice(0, 80).toLowerCase();
+    const key = sc ? `sc:${plat}:${sc}` : url ? `url:${url}` : `t:${plat}:${title}:${Number(it.plays ?? it.views ?? 0) || 0}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(it);
+  }
+  return out;
+}
+
+function stampSocialItem(it, acc, fallbackPlatform = 'youtube') {
+  const handleClean = normAuditHandle(acc?.handle || acc?.username || '');
+  const plat = canonicalAuditPlatform(it?.platform || acc?.platform || fallbackPlatform) || fallbackPlatform;
+  const displayName = String(it?.creator_name || acc?.creatorName || acc?.name || '').trim();
+  return {
+    ...it,
+    platform: plat,
+    creator_username: String(it?.creator_username || it?.ownerUsername || handleClean).replace(/^@+/, ''),
+    creator_handle: String(it?.creator_handle || handleClean).replace(/^@+/, ''),
+    handle: String(it?.handle || (handleClean ? `@${handleClean}` : '')),
+    ...(displayName ? { creator_name: displayName, accountName: displayName } : {}),
+    _socialRole: String(acc?.role || 'owned'),
+  };
+}
+
+async function loadBundledWorkspaceSocialDocs(workspaceId = 'aisimple') {
+  const wsId = safeWorkspaceId(workspaceId || 'aisimple');
+  const docs = [];
+  try {
+    const socDir = path.join(__dirname, 'data', 'socials');
+    const files = await fs.readdir(socDir);
+    for (const f of files) {
+      if (!f.endsWith('.json') || f.startsWith('history_')) continue;
+      const raw = await fs.readFile(path.join(socDir, f), 'utf8').catch(() => '');
+      if (!raw) continue;
+      try {
+        const doc = JSON.parse(raw);
+        if (!doc || typeof doc !== 'object') continue;
+        const docWs = safeWorkspaceId(doc.workspaceId || 'aisimple');
+        if (docWs !== wsId) continue;
+        docs.push(doc);
+      } catch {}
+    }
+  } catch {}
+  return docs;
+}
+
 async function loadKnownWorkspaceCatalog(workspaceId = 'aisimple') {
   const config = await loadConfig();
   const knownReels = [];
   const knownCreators = [];
+  const seenReelKeys = new Set();
+  const pushReelUnique = (it) => {
+    if (!it || typeof it !== 'object') return;
+    const plat = canonicalAuditPlatform(it.platform || '') || 'unknown';
+    const sc = String(it.shortCode || it.id || '').trim().toLowerCase();
+    const url = String(it.url || '').split('?')[0].replace(/\/+$/, '').trim().toLowerCase();
+    const key = sc ? `sc:${plat}:${sc}` : url ? `url:${url}` : '';
+    if (key && seenReelKeys.has(key)) return;
+    if (key) seenReelKeys.add(key);
+    knownReels.push(it);
+  };
+
   if (Array.isArray(config.singleVideos)) {
     for (const v of config.singleVideos) {
-      if (v && typeof v === 'object') knownReels.push(v);
+      if (v && typeof v === 'object') pushReelUnique(v);
     }
   }
   const creators = Array.isArray(config.creators) ? config.creators : [];
   for (const c of creators) {
     if (c && typeof c === 'object') knownCreators.push(c);
   }
-  // Load synced socials for this workspace if any
+
   const wsId = safeWorkspaceId(workspaceId || 'aisimple');
-  const syncedDoc = await loadDurableDoc('_synced_socials', wsId, { accounts: [] }).catch(() => ({ accounts: [] }));
-  if (Array.isArray(syncedDoc?.accounts)) {
-    for (const acc of syncedDoc.accounts) {
-      if (acc && typeof acc === 'object') {
-        knownCreators.push({
-          handle: acc.handle,
-          name: acc.name || acc.handle,
-          platform: acc.platform || 'youtube',
-          followers: Number(acc.followers || 0) || 0,
-          medianViews: Number(acc.medianViews || 0) || 0,
-          url: acc.url || '',
-        });
-        if (Array.isArray(acc.items)) {
-          for (const it of acc.items) {
-            if (it && typeof it === 'object') knownReels.push(it);
-          }
-        }
-      }
+  const [syncedDoc, bundledSocialDocs] = await Promise.all([
+    loadDurableDoc('_synced_socials', wsId, { accounts: [] }).catch(() => ({ accounts: [] })),
+    loadBundledWorkspaceSocialDocs(wsId),
+  ]);
+
+  // Merge bundled data/socials/*.json + durable _synced_socials by (platform, handle) so a 0-item
+  // synced record NEVER wipes out bundled real videos (e.g. Granny @heywhatsherface 17 YT / @heywhatshername00 15 TT).
+  const ownedAccountMap = new Map();
+  const upsertSocialAccount = (acc, source) => {
+    if (!acc || typeof acc !== 'object') return;
+    const role = String(acc.role || 'owned').toLowerCase();
+    const plat = canonicalAuditPlatform(acc.platform || 'youtube') || 'youtube';
+    const hKey = normAuditHandle(acc.handle || acc.username || '');
+    const stampedItems = Array.isArray(acc.items)
+      ? acc.items.filter((it) => it && typeof it === 'object').map((it) => stampSocialItem(it, acc, plat))
+      : [];
+    const numFollowers = Number(acc.followerCount ?? acc.followers ?? 0) || 0;
+    const creatorName = String(acc.creatorName || acc.name || '').trim();
+
+    for (const stItem of stampedItems) pushReelUnique(stItem);
+
+    if (hKey) {
+      knownCreators.push({
+        handle: acc.handle || `@${hKey}`,
+        name: creatorName || acc.handle || hKey,
+        creatorName: creatorName || acc.handle || hKey,
+        platform: plat,
+        followers: numFollowers || acc.followers || 0,
+        followerCount: numFollowers,
+        medianViews: Number(acc.medianViews || 0) || 0,
+        url: acc.sourceUrl || acc.url || '',
+        role,
+      });
     }
+
+    if (role !== 'owned' || !hKey) return;
+    const mapKey = `${plat}:${hKey}`;
+    const existing = ownedAccountMap.get(mapKey);
+    if (!existing) {
+      ownedAccountMap.set(mapKey, {
+        workspaceId: wsId,
+        role: 'owned',
+        platform: plat,
+        handle: acc.handle || `@${hKey}`,
+        name: creatorName || acc.handle || hKey,
+        creatorName: creatorName || acc.handle || hKey,
+        followers: numFollowers || acc.followers || 0,
+        followerCount: numFollowers,
+        medianViews: Number(acc.medianViews || 0) || 0,
+        url: acc.sourceUrl || acc.url || '',
+        source,
+        items: stampedItems,
+      });
+      return;
+    }
+    // Prefer richer metadata (never let an empty synced entry wipe bundled items or overwrite real creatorName with a blank/stale one)
+    const mergedItems = dedupeAuditItems(
+      stampedItems.length ? [...stampedItems, ...existing.items] : existing.items
+    );
+    const keepBundledName = source === 'synced' && !stampedItems.length && existing.creatorName;
+    ownedAccountMap.set(mapKey, {
+      ...existing,
+      ...(source === 'synced' && stampedItems.length && creatorName ? { name: creatorName, creatorName } : {}),
+      ...(!keepBundledName && !existing.creatorName && creatorName ? { name: creatorName, creatorName } : {}),
+      followers: Math.max(Number(existing.followerCount || 0), numFollowers) || existing.followers || acc.followers || 0,
+      followerCount: Math.max(Number(existing.followerCount || 0), numFollowers),
+      medianViews: Number(acc.medianViews || 0) > 0 && stampedItems.length ? Number(acc.medianViews) : existing.medianViews,
+      url: acc.sourceUrl || acc.url || existing.url,
+      items: mergedItems,
+    });
+  };
+
+  // Seed bundled data/socials/*.json first, then overlay durable _synced_socials without erasing items
+  for (const doc of bundledSocialDocs) upsertSocialAccount(doc, 'bundled');
+  if (Array.isArray(syncedDoc?.accounts)) {
+    for (const acc of syncedDoc.accounts) upsertSocialAccount(acc, 'synced');
   }
+  const ownedAccounts = [...ownedAccountMap.values()];
+
   // Load local creator JSON snapshots when present (e.g. data/sferro.ai_posts.json)
   try {
     const dataDir = path.join(__dirname, 'data');
     const files = await fs.readdir(dataDir);
-    for (const f of files.filter((n) => n.endsWith('_posts.json')).slice(0, 12)) {
+    for (const f of files.filter((n) => n.endsWith('_posts.json')).slice(0, 60)) {
       const raw = await fs.readFile(path.join(dataDir, f), 'utf8').catch(() => '');
       if (!raw) continue;
       const parsed = JSON.parse(raw);
-      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.posts) ? parsed.posts : [];
+      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.posts) ? parsed.posts : Array.isArray(parsed?.items) ? parsed.items : [];
+      const fallbackHandle = f.replace(/_posts\.json$/, '');
       for (const p of arr.slice(0, 60)) {
-        if (p && typeof p === 'object') knownReels.push(p);
+        if (!p || typeof p !== 'object') continue;
+        const stamped =
+          p.creator_username || p.ownerUsername || p.creator || p.handle
+            ? p
+            : { ...p, creator_username: fallbackHandle, handle: `@${fallbackHandle}` };
+        pushReelUnique(stamped);
       }
     }
   } catch {}
-  return { config, knownReels, knownCreators };
+  return { config, knownReels, knownCreators, ownedAccounts };
 }
 
 app.get('/api/seo/keyword', async (req, res) => {
@@ -7975,30 +8517,260 @@ app.post('/api/research/conversations', async (req, res) => {
   }
 });
 
-app.post('/api/reports/account-audit', async (req, res) => {
+async function handleAccountAudit(req, res) {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const wsId = safeWorkspaceId(body.workspaceId || body.workspace || 'aisimple');
-    let rows = Array.isArray(body.rows) ? body.rows : Array.isArray(body.videos) ? body.videos : [];
+    const rawMeta =
+      body.socialsMeta && typeof body.socialsMeta === 'object'
+        ? body.socialsMeta
+        : body.account && typeof body.account === 'object'
+          ? body.account
+          : {};
+    const wsId = safeWorkspaceId(
+      body.workspaceId ||
+        body.workspace ||
+        rawMeta.workspaceId ||
+        rawMeta.accounts?.[0]?.workspaceId ||
+        'aisimple'
+    );
+    const rawHandle = String(body.handle || rawMeta.handle || rawMeta.username || '').trim();
+    const requestedPlatform = canonicalAuditPlatform(body.platform || rawMeta.platform || '');
+    const targetStr = String(body.target || '').trim();
+    const targetType = String(body.targetType || '').trim().toLowerCase();
+    const bodyHandles = Array.isArray(body.handles)
+      ? body.handles.map((h) => normAuditHandle(h)).filter(Boolean)
+      : [];
+    const isCombinedOwn = Boolean(
+      rawMeta.combined === true ||
+        targetStr === 'own:all' ||
+        targetType === 'own:all' ||
+        targetType === 'own_all' ||
+        targetType === 'all' ||
+        bodyHandles.length > 1 ||
+        rawHandle.includes(',') ||
+        rawHandle.toLowerCase() === 'all my socials' ||
+        (Array.isArray(rawMeta.accounts) && rawMeta.accounts.length > 0 && !requestedPlatform)
+    );
+
+    let rows =
+      (Array.isArray(body.rows) && body.rows.length && body.rows) ||
+      (Array.isArray(body.videos) && body.videos.length && body.videos) ||
+      (Array.isArray(body.items) && body.items.length && body.items) ||
+      (Array.isArray(rawMeta.items) && rawMeta.items.length && rawMeta.items) ||
+      (Array.isArray(rawMeta.posts) && rawMeta.posts.length && rawMeta.posts) ||
+      [];
+    let effectiveMeta = { ...rawMeta };
+    let effectiveHandle = rawHandle || 'creator';
+    let dataSource = rows.length ? 'request_rows' : '';
+
     if (!rows.length) {
-      const { knownReels } = await loadKnownWorkspaceCatalog(wsId);
-      const handle = String(body.handle || '').replace(/^@+/, '').toLowerCase();
-      rows = handle
-        ? knownReels.filter((r) => String(r.creator_username || r.creator || r.handle || '').replace(/^@+/, '').toLowerCase() === handle)
-        : knownReels;
-      if (!rows.length) rows = knownReels;
+      const { knownReels, knownCreators, ownedAccounts } = await loadKnownWorkspaceCatalog(wsId);
+
+      if (isCombinedOwn) {
+        const commaHandles = bodyHandles.length
+          ? bodyHandles
+          : rawHandle
+              .split(',')
+              .map((h) => normAuditHandle(h))
+              .filter(Boolean);
+        let pickedAccounts = ownedAccounts;
+        if (commaHandles.length && ownedAccounts.length) {
+          const matched = ownedAccounts.filter((acc) => {
+            const ah = normAuditHandle(acc.handle);
+            const an = compactAuditHandle(acc.creatorName || acc.name);
+            return commaHandles.some((ch) => ch === ah || (compactAuditHandle(ch) && compactAuditHandle(ch) === an));
+          });
+          if (matched.length) pickedAccounts = matched;
+        }
+        rows = dedupeAuditItems(pickedAccounts.flatMap((a) => (Array.isArray(a.items) ? a.items : [])));
+        effectiveMeta = {
+          ...effectiveMeta,
+          combined: true,
+          accounts: pickedAccounts.map(({ items: _it, ...rest }) => ({
+            ...rest,
+            videoCount: Array.isArray(_it) ? _it.length : 0,
+          })),
+          platforms: [...new Set(pickedAccounts.filter((a) => a.items?.length).map((a) => a.platform))],
+          followers: pickedAccounts.reduce((sum, a) => sum + (Number(a.followerCount || 0) || 0), 0),
+        };
+        dataSource = 'owned_socials_combined';
+        if (!rows.length) {
+          res.set('Cache-Control', 'no-store');
+          return res.status(422).json({
+            ok: false,
+            code: 'no_account_posts',
+            handle: rawHandle || 'All My Socials',
+            postsAnalyzed: 0,
+            message:
+              'No synced videos found across your connected My Socials accounts yet. Go to My Socials and click Sync (or import a YouTube Studio TSV) before running an Account Audit.',
+          });
+        }
+      } else {
+        const wantNorm = normAuditHandle(rawHandle);
+        const wantCompact = compactAuditHandle(rawHandle);
+        const isGenericWorkspaceTarget =
+          !wantNorm ||
+          wantNorm === wsId ||
+          wantCompact === compactAuditHandle(wsId) ||
+          wantNorm === 'all' ||
+          wantNorm === 'workspace' ||
+          wantNorm === 'creator';
+
+        if (!isGenericWorkspaceTarget) {
+          // 1. Check owned social accounts (exact handle/name match first, strictly respecting requestedPlatform if set)
+          const poolByPlat = requestedPlatform
+            ? ownedAccounts.filter((a) => canonicalAuditPlatform(a.platform) === requestedPlatform)
+            : ownedAccounts;
+          const findOwnedMatch = (pool) => {
+            const exact = pool.filter((a) => {
+              const ah = normAuditHandle(a.handle);
+              const an = normAuditHandle(a.creatorName || a.name);
+              return ah === wantNorm || (an && an === wantNorm);
+            });
+            if (exact.length) return exact;
+            const compactHit = pool.filter((a) => {
+              const ah = compactAuditHandle(a.handle);
+              const an = compactAuditHandle(a.creatorName || a.name);
+              return (wantCompact && ah === wantCompact) || (wantCompact && an && an === wantCompact);
+            });
+            if (compactHit.length) return compactHit;
+            return [];
+          };
+
+          const exactOwned = findOwnedMatch(poolByPlat);
+          if (exactOwned.length) {
+            rows = dedupeAuditItems(exactOwned.flatMap((a) => (Array.isArray(a.items) ? a.items : [])));
+            const primary = exactOwned.find((a) => a.items?.length) || exactOwned[0];
+            effectiveMeta = {
+              ...effectiveMeta,
+              handle: primary.handle || effectiveMeta.handle || rawHandle,
+              platform: primary.platform || requestedPlatform || effectiveMeta.platform,
+              // Prefer authoritative bundled/synced creatorName over stale client meta (e.g. stale "Kallaway" label)
+              ...(primary.creatorName ? { name: primary.creatorName, creatorName: primary.creatorName } : {}),
+              ...(Number(primary.followerCount || 0) > 0
+                ? { followers: primary.followerCount, followerCount: primary.followerCount }
+                : {}),
+            };
+            dataSource = 'owned_socials';
+            if (!rows.length) {
+              res.set('Cache-Control', 'no-store');
+              return res.status(422).json({
+                ok: false,
+                code: 'no_account_posts',
+                handle: rawHandle,
+                ...(requestedPlatform ? { platform: requestedPlatform } : {}),
+                postsAnalyzed: 0,
+                message: `No synced videos found for "${rawHandle}"${requestedPlatform ? ` on ${requestedPlatform}` : ''} yet. Go to My Socials and click Sync on this account (or import a YouTube Studio TSV) before running an Account Audit.`,
+              });
+            }
+          } else if (requestedPlatform && (targetStr.startsWith('own:') || targetType.startsWith('own'))) {
+            // Explicit owned platform account with no bundled/synced entry at all -> honest 422
+            res.set('Cache-Control', 'no-store');
+            return res.status(422).json({
+              ok: false,
+              code: 'no_account_posts',
+              handle: rawHandle,
+              platform: requestedPlatform,
+              postsAnalyzed: 0,
+              message: `No synced videos found for "${rawHandle}" on ${requestedPlatform} yet. Go to My Socials and click Sync on this account before running an Account Audit.`,
+            });
+          } else {
+            // 2. Search knownReels (tracked creators + watchlist + owned socials) with strict platform match when requested
+            const reelCandidates = (r) => [
+              r.creator_username,
+              r.ownerUsername,
+              r.creator,
+              r.creator_handle,
+              r.handle,
+              r.channelHandle,
+              r.author,
+              r.creator_name,
+              r.accountName,
+            ];
+            const matchesPlat = (r) =>
+              !requestedPlatform || canonicalAuditPlatform(r.platform || '') === requestedPlatform;
+
+            let matched = knownReels.filter(
+              (r) => matchesPlat(r) && reelCandidates(r).some((c) => c && normAuditHandle(c) === wantNorm)
+            );
+            if (!matched.length && wantCompact) {
+              matched = knownReels.filter(
+                (r) => matchesPlat(r) && reelCandidates(r).some((c) => c && compactAuditHandle(c) === wantCompact)
+              );
+            }
+            if (!matched.length && wantCompact.length >= 4) {
+              matched = knownReels.filter(
+                (r) =>
+                  matchesPlat(r) &&
+                  reelCandidates(r).some((c) => {
+                    const cc = compactAuditHandle(c);
+                    return cc && (cc.includes(wantCompact) || (cc.length >= 4 && wantCompact.includes(cc)));
+                  })
+              );
+            }
+            rows = dedupeAuditItems(matched);
+            dataSource = rows.length ? 'workspace_catalog' : '';
+
+            // Enrich socialsMeta from matching knownCreators if available
+            const crHit = knownCreators.find((c) => {
+              if (requestedPlatform && c.platform && canonicalAuditPlatform(c.platform) !== requestedPlatform) return false;
+              const ch = compactAuditHandle(c.handle || c.username || '');
+              const cn = compactAuditHandle(c.creatorName || c.name || '');
+              return (wantCompact && ch === wantCompact) || (wantCompact && cn === wantCompact);
+            });
+            if (crHit && rows.length) {
+              effectiveMeta = {
+                ...crHit,
+                ...effectiveMeta,
+                ...(crHit.creatorName ? { creatorName: crHit.creatorName, name: crHit.creatorName } : {}),
+                ...(Number(crHit.followerCount || crHit.followers || 0) > 0 && !Number(effectiveMeta.followerCount || effectiveMeta.followers || 0)
+                  ? { followers: Number(crHit.followerCount || crHit.followers) }
+                  : {}),
+              };
+            }
+
+            if (!rows.length) {
+              res.set('Cache-Control', 'no-store');
+              return res.status(422).json({
+                ok: false,
+                code: 'no_account_posts',
+                handle: rawHandle,
+                ...(requestedPlatform ? { platform: requestedPlatform } : {}),
+                postsAnalyzed: 0,
+                message: `No synced videos found for "${rawHandle}"${requestedPlatform ? ` on ${requestedPlatform}` : ''} yet. Go to My Socials and click Sync on this account (or import a YouTube Studio TSV) before running an Account Audit.`,
+              });
+            }
+          }
+        } else {
+          rows = knownReels;
+          dataSource = 'workspace_all';
+        }
+      }
     }
+
     const result = computeAccountAudit({
       rows,
-      handle: String(body.handle || 'creator'),
-      socialsMeta: body.socialsMeta || body.account || null,
+      handle: effectiveHandle,
+      socialsMeta: effectiveMeta,
     });
     res.set('Cache-Control', 'no-store');
-    res.json(result);
+    if (!result.ok) {
+      return res.status(422).json(result);
+    }
+    return res.json({
+      ...result,
+      workspaceId: wsId,
+      dataSource: dataSource || 'request_rows',
+      ...(requestedPlatform ? { platform: requestedPlatform } : {}),
+      ...(effectiveMeta?.creatorName ? { creatorName: effectiveMeta.creatorName } : {}),
+    });
   } catch (err) {
     res.status(500).json({ ok: false, message: String(err?.message || 'Account audit failed') });
   }
-});
+}
+
+app.post('/api/reports/account-audit', handleAccountAudit);
+app.post('/api/research/account-audit', handleAccountAudit);
 
 async function handleGlobalPublicSearch(req, res) {
   try {
@@ -8100,17 +8872,56 @@ app.post('/api/socials/sync', async (req, res) => {
         discoverCreators({ query: cleanHandle, platform, mode: 'search', limit: 5, knownCreators }).catch(() => ({ creators: [] })),
       ]);
       const matchedCreator = (discRes?.creators || []).find(
-        (c) => String(c.handle || '').replace(/^@+/, '').toLowerCase() === cleanHandle.toLowerCase()
-      ) || (discRes?.creators || [])[0];
+        (c) => normAuditHandle(c?.handle || c?.username || '') === normAuditHandle(cleanHandle)
+      );
       if (matchedCreator) {
-        profileFollowers = Number(matchedCreator.followers || 0) || 0;
-        displayName = String(matchedCreator.name || cleanHandle);
+        profileFollowers = Number(matchedCreator.followerCount ?? matchedCreator.followers ?? 0) || 0;
+        displayName = String(matchedCreator.creatorName || matchedCreator.name || cleanHandle);
       }
       items = (searchRes?.items || []).slice(0, limit).map((it) => ({
         ...it,
         platform: it.platform || platform,
         creator_username: it.creator_username || cleanHandle,
       }));
+    }
+
+    const existingDoc = await loadDurableDoc('_synced_socials', wsId, { accounts: [] }).catch(() => ({ accounts: [] }));
+    const prev = Array.isArray(existingDoc?.accounts) ? existingDoc.accounts : [];
+    const prevExact = prev.find(
+      (a) =>
+        canonicalAuditPlatform(a?.platform) === canonicalAuditPlatform(platform) &&
+        normAuditHandle(a?.handle) === normAuditHandle(cleanHandle)
+    );
+    let preservedCachedItems = false;
+    if (!items.length) {
+      const prevItems = Array.isArray(prevExact?.items) ? prevExact.items : [];
+      if (prevItems.length) {
+        items = prevItems;
+        preservedCachedItems = true;
+      } else {
+        const bundledDocs = await loadBundledWorkspaceSocialDocs(wsId);
+        const bundledMatch = bundledDocs.find(
+          (d) =>
+            canonicalAuditPlatform(d?.platform) === canonicalAuditPlatform(platform) &&
+            normAuditHandle(d?.handle) === normAuditHandle(cleanHandle) &&
+            Array.isArray(d.items) &&
+            d.items.length > 0
+        );
+        if (bundledMatch) {
+          items = bundledMatch.items;
+          preservedCachedItems = true;
+          if (!profileFollowers) profileFollowers = Number(bundledMatch.followerCount || 0) || 0;
+          if (bundledMatch.creatorName && displayName === cleanHandle) displayName = String(bundledMatch.creatorName);
+        }
+      }
+      if (preservedCachedItems) {
+        if (!profileFollowers && Number(prevExact?.followers || prevExact?.followerCount || 0) > 0) {
+          profileFollowers = Number(prevExact.followerCount || prevExact.followers) || 0;
+        }
+        if (displayName === cleanHandle && (prevExact?.creatorName || prevExact?.name)) {
+          displayName = String(prevExact.creatorName || prevExact.name);
+        }
+      }
     }
 
     const playsList = items.map((i) => Number(i.plays || i.views || 0) || 0).filter((n) => n > 0).sort((a, b) => a - b);
@@ -8121,8 +8932,10 @@ app.post('/api/socials/sync', async (req, res) => {
       platform,
       handle: `@${cleanHandle}`,
       name: displayName,
+      creatorName: displayName,
       role,
       followers: profileFollowers,
+      followerCount: profileFollowers,
       medianViews,
       totalViews,
       videoCount: items.length,
@@ -8130,8 +8943,6 @@ app.post('/api/socials/sync', async (req, res) => {
       items,
     };
 
-    const existingDoc = await loadDurableDoc('_synced_socials', wsId, { accounts: [] }).catch(() => ({ accounts: [] }));
-    const prev = Array.isArray(existingDoc?.accounts) ? existingDoc.accounts : [];
     const nextAccounts = [
       account,
       ...prev.filter((a) => !(String(a.platform || '').toLowerCase() === platform && String(a.handle || '').replace(/^@+/, '').toLowerCase() === cleanHandle.toLowerCase())),
@@ -8145,7 +8956,10 @@ app.post('/api/socials/sync', async (req, res) => {
       account,
       items,
       count: items.length,
-      message: `Synced @${cleanHandle} on ${platform} (${items.length} videos).`,
+      preservedCachedItems,
+      message: preservedCachedItems
+        ? `Live refresh returned 0 new videos for @${cleanHandle} on ${platform} — preserved ${items.length} existing synced videos.`
+        : `Synced @${cleanHandle} on ${platform} (${items.length} videos).`,
     });
   } catch (err) {
     res.status(500).json({ ok: false, items: [], message: String(err?.message || 'Social account sync failed') });

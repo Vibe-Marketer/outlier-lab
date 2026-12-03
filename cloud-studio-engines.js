@@ -4674,38 +4674,71 @@ function gradeForScore(score) {
 }
 
 /**
- * 2D. Forensic 0–100 Account Health Audit (`POST /api/reports/account-audit`).
+ * 2D. Forensic 0–100 Account Health Audit (`POST /api/reports/account-audit` & `/api/research/account-audit`).
  */
 export function computeAccountAudit(arg = {}, legacyHandle = '', legacyMeta = null) {
-  const { rows, handle, socialsMeta } = Array.isArray(arg)
-    ? { rows: arg, handle: legacyHandle, socialsMeta: legacyMeta }
-    : { rows: arg?.rows || [], handle: arg?.handle || '', socialsMeta: arg?.socialsMeta || null };
+  const isArr = Array.isArray(arg);
+  const rawMeta = isArr ? legacyMeta : (arg?.socialsMeta || arg?.account || null);
+  const meta = rawMeta && typeof rawMeta === 'object' ? rawMeta : {};
+  const handle = String((isArr ? legacyHandle : arg?.handle) || meta.handle || meta.username || '').trim();
+  const candidateRows = isArr
+    ? arg
+    : (
+        (Array.isArray(arg?.rows) && arg.rows.length && arg.rows) ||
+        (Array.isArray(arg?.videos) && arg.videos.length && arg.videos) ||
+        (Array.isArray(arg?.items) && arg.items.length && arg.items) ||
+        (Array.isArray(meta.items) && meta.items.length && meta.items) ||
+        (Array.isArray(meta.posts) && meta.posts.length && meta.posts) ||
+        (Array.isArray(meta.accounts)
+          ? meta.accounts.flatMap((a) => (Array.isArray(a?.items) ? a.items : []))
+          : []) ||
+        []
+      );
 
-  const rawRows = Array.isArray(rows) ? rows.filter((r) => r && typeof r === 'object') : [];
+  const rawRows = Array.isArray(candidateRows) ? candidateRows.filter((r) => r && typeof r === 'object') : [];
   if (!rawRows.length) {
     return {
       ok: false,
-      handle: String(handle || ''),
-      message: 'No posts provided for this account audit.',
+      code: 'no_account_posts',
+      handle,
+      postsAnalyzed: 0,
+      message: handle
+        ? `No synced posts found for "${handle}" yet. Sync this account in My Socials (or import a YouTube Studio TSV) before running an Account Audit.`
+        : 'No posts provided for this account audit.',
     };
   }
 
-  const meta = socialsMeta && typeof socialsMeta === 'object' ? socialsMeta : {};
   const nowSec = Math.floor(Date.now() / 1000);
+  const metaPlatform = meta.platform ? canonicalPlatform(meta.platform, '') : '';
+
+  const safeStr = (val) => (typeof val === 'string' || typeof val === 'number' ? String(val).trim() : '');
 
   const items = rawRows.map((r) => {
-    const views = Number(r.plays ?? r.videoPlayCount ?? r.videoViewCount ?? r.views ?? 0) || 0;
-    const likes = Number(r.likes ?? r.likesCount ?? 0) || 0;
-    const comments = Number(r.comments ?? r.commentsCount ?? 0) || 0;
-    const duration = Number(r.duration ?? r.videoDuration ?? 0) || 0;
-    const ts = parseTimestampToEpoch(r.posted_ts ?? r.timestamp ?? r.createdAt ?? r.ts);
-    const caption = String(r.caption || r.title || '').trim();
-    const hook = String(r.hook || caption.split('\n')[0] || '').trim();
-    const transcript = String(r.transcript || r.transcription || '').trim();
-    const platform = String(
-      r.platform || (String(r.url || '').includes('instagram.com') ? 'instagram' : 'unknown')
-    ).toLowerCase();
-    return { views, likes, comments, duration, ts, caption, hook, transcript, platform, url: String(r.url || ''), shortCode: String(r.shortCode || '') };
+    const views = parseCompactNum(
+      r.plays ?? r.videoPlayCount ?? r.videoViewCount ?? r.playCount ?? r.viewCount ?? r.views ?? r.impressions ?? 0
+    );
+    const likes = parseCompactNum(r.likes ?? r.likesCount ?? r.diggCount ?? 0);
+    const comments = parseCompactNum(r.comments ?? r.commentsCount ?? r.commentCount ?? 0);
+    const duration = parseDurationText(r.duration ?? r.videoDuration ?? r.lengthSeconds ?? r.lengthText ?? 0);
+    const ts = parseTimestampToEpoch(
+      r.posted_ts ??
+        r.posted_at ??
+        r.timestamp ??
+        r.publishedAt ??
+        r.published_at ??
+        r.createdAt ??
+        r.createTime ??
+        r.taken_at ??
+        r.date ??
+        r.ts
+    );
+    const caption = safeStr(r.caption || r.title || r.desc || r.description || r.text || '');
+    const hook = safeStr(r.hook || caption.split('\n')[0] || '');
+    const transcript = safeStr(r.transcript || r.transcription || '');
+    const urlStr = safeStr(r.url || '');
+    const rawPlat = safeStr(r.platform || '') || detectPlatformFromUrl(urlStr) || metaPlatform || 'unknown';
+    const platform = rawPlat === 'unknown' ? 'unknown' : canonicalPlatform(rawPlat, 'unknown');
+    return { views, likes, comments, duration, ts, caption, hook, transcript, platform, url: urlStr, shortCode: safeStr(r.shortCode || r.id || '') };
   });
 
   const viewsList = items.map((x) => x.views).filter((v) => v > 0);
@@ -4734,12 +4767,16 @@ export function computeAccountAudit(arg = {}, legacyHandle = '', legacyMeta = nu
     else cadencePts = 3.0;
   }
 
-  const hasHandle = Boolean(handle || meta.handle || rawRows.some((r) => r.ownerUsername || r.creator_username));
+  const hasHandle = Boolean(handle || meta.handle || rawRows.some((r) => r.ownerUsername || r.creator_username || r.handle));
   const hasBio = Boolean(meta.bio || meta.name || meta.creatorName || rawRows.some((r) => r.ownerFullName));
   const captionCov = items.filter((x) => x.caption.length >= 12).length / items.length;
   const completenessPts = (hasHandle ? 2.5 : 0) + (hasBio ? 2.5 : 1.0) + Math.round(captionCov * 20) / 10;
 
-  const followers = Number(meta.followers || meta.followerCount || 0) || 0;
+  const directFollowers = parseCompactNum(meta.followers ?? meta.followerCount ?? meta.subscribers ?? meta.subscriberCount ?? 0);
+  const combinedFollowers = !directFollowers && Array.isArray(meta.accounts)
+    ? meta.accounts.reduce((acc, a) => acc + parseCompactNum(a?.followers ?? a?.followerCount ?? 0), 0)
+    : 0;
+  const followers = directFollowers || combinedFollowers;
   let ftvRatio = 0;
   let ftvPts = 2.0;
   if (followers > 0 && medianViews > 0) {
@@ -4750,8 +4787,12 @@ export function computeAccountAudit(arg = {}, legacyHandle = '', legacyMeta = nu
   }
 
   const platforms = new Set(items.map((x) => x.platform).filter((p) => p && p !== 'unknown'));
+  if (metaPlatform) platforms.add(metaPlatform);
   if (Array.isArray(meta.platforms)) {
-    for (const p of meta.platforms) if (p) platforms.add(String(p).toLowerCase());
+    for (const p of meta.platforms) if (p) platforms.add(canonicalPlatform(p, String(p).toLowerCase()));
+  }
+  if (Array.isArray(meta.accounts)) {
+    for (const a of meta.accounts) if (a?.platform) platforms.add(canonicalPlatform(a.platform, String(a.platform).toLowerCase()));
   }
   const crossPlatPts = Math.min(6.0, 3.0 + Math.max(0, platforms.size - 1) * 1.5);
   const profileScore = clamp(Math.round(cadencePts + completenessPts + ftvPts + crossPlatPts), 0, 30);
