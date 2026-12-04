@@ -493,7 +493,7 @@ try {
 
 window.OL_ZERODRIVE_WIDGET = {
   package: '@7xsystems/zerodrive-widget',
-  version: '0.2.0',
+  version: '0.2.1',
   defaultAppFolder: '_APPS/OutlierLab',
   tags: ZERO_DRIVE_ELEMENT_TAGS,
   ZeroDriveExplorerController,
