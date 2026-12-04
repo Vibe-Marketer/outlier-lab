@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { IS_VERCEL, loadAppDoc, loadDurableDoc, saveDurableDoc } from './bridge-store.js';
+import { IS_VERCEL, isFirestoreQuotaError, loadAppDoc, loadDurableDoc, saveDurableDoc } from './bridge-store.js';
 import {
   classifyConversionIntent,
   classifyPost,
@@ -558,11 +558,103 @@ export function calibrateAnalysisScores({
   };
 }
 
-function makeCodedError(message, statusCode = 400, code = 'coach_error') {
+function makeCodedError(message, statusCode = 400, code = 'coach_error', extra = null) {
   const err = new Error(message);
   err.statusCode = statusCode;
   err.code = code;
+  if (extra && typeof extra === 'object') {
+    Object.assign(err, extra);
+  }
   return err;
+}
+
+const _coachBundleCache = new Map();
+
+function cloneBundleSafe(bundle) {
+  try {
+    return structuredClone(bundle);
+  } catch {
+    return JSON.parse(JSON.stringify(bundle));
+  }
+}
+
+function cacheCoachBundleMem(ws, payload) {
+  if (!ws || !payload) return;
+  _coachBundleCache.set(ws, { bundle: cloneBundleSafe(payload), savedAt: Date.now() });
+  if (_coachBundleCache.size > 40) {
+    const oldestKey = _coachBundleCache.keys().next().value;
+    if (oldestKey) _coachBundleCache.delete(oldestKey);
+  }
+}
+
+function normalizeLoadedCoachBundle(ws, doc, degradedQuota = false) {
+  return {
+    workspaceId: ws,
+    predictions: Array.isArray(doc?.predictions) ? doc.predictions : [],
+    postMortems: Array.isArray(doc?.postMortems) ? doc.postMortems : [],
+    coachMemory: doc?.coachMemory && typeof doc.coachMemory === 'object'
+      ? {
+          ...defaultMemory(ws),
+          ...doc.coachMemory,
+          appliedEvaluations: isPlainObject(doc.coachMemory.appliedEvaluations) ? doc.coachMemory.appliedEvaluations : {},
+        }
+      : defaultMemory(ws),
+    _degradedQuota: Boolean(degradedQuota),
+  };
+}
+
+function ensureBlindSnapshot(pred, memory) {
+  if (isPlainObject(pred?.blindSnapshot)) {
+    const bs = pred.blindSnapshot;
+    if (!isPlainObject(bs.predictedMetrics)) {
+      bs.predictedMetrics = derivePredictedMetrics(bs, memory);
+    }
+    if (!isPlainObject(bs.rubricScores)) {
+      bs.rubricScores = {};
+    }
+    if (!isPlainObject(bs.contentComponents)) {
+      bs.contentComponents = extractContentComponents({ hook: bs.title || '', caption: bs.title || '' });
+    }
+    if (!Number.isFinite(Number(bs.overallScore))) {
+      bs.overallScore = 70;
+    }
+    return bs;
+  }
+  const title = safeText(pred?.title, 'Untitled Reel', 160);
+  const synthesized = {
+    predictionId: safeText(pred?.predictionId, '', 80),
+    blindLockedAt: safeText(pred?.blindLockedAt || pred?.createdAt, new Date().toISOString(), 40),
+    draftId: safeText(pred?.draftId, '', 80),
+    shortCode: safeText(pred?.shortCode, '', 80),
+    platform: safeText(pred?.platform, 'instagram', 30).toLowerCase(),
+    title,
+    version: 1,
+    analysisMode: 'organic',
+    conversionGoal: 'balanced',
+    isBacktest: false,
+    overallScore: clampScore(pred?.overallScore, 70),
+    rubricScores: {},
+    contentComponents: extractContentComponents({ hook: title, caption: title }),
+    predictedMetrics: derivePredictedMetrics(pred || {}, memory),
+    keyHypotheses: [],
+    policyVersion: Number(memory?.policyVersion || 0),
+    nicheSnapshotSummary: null,
+  };
+  if (pred && typeof pred === 'object') {
+    pred.blindSnapshot = synthesized;
+  }
+  return synthesized;
+}
+
+function parseViewsInput(raw) {
+  if (raw === undefined || raw === null || raw === '') return { missing: true, value: NaN };
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return { missing: true, value: NaN };
+    const cleaned = trimmed.replace(/,/g, '');
+    return { missing: false, value: Number(cleaned) };
+  }
+  return { missing: false, value: Number(raw) };
 }
 
 function safeWs(raw) {
@@ -613,19 +705,27 @@ function defaultMemory(wsId) {
 
 async function loadCoachBundle(wsId) {
   const ws = safeWs(wsId);
-  const doc = await loadDurableDoc('_coach_state', ws, null);
-  return {
-    workspaceId: ws,
-    predictions: Array.isArray(doc?.predictions) ? doc.predictions : [],
-    postMortems: Array.isArray(doc?.postMortems) ? doc.postMortems : [],
-    coachMemory: doc?.coachMemory && typeof doc.coachMemory === 'object'
-      ? {
-          ...defaultMemory(ws),
-          ...doc.coachMemory,
-          appliedEvaluations: isPlainObject(doc.coachMemory.appliedEvaluations) ? doc.coachMemory.appliedEvaluations : {},
-        }
-      : defaultMemory(ws),
-  };
+  try {
+    const doc = await loadDurableDoc('_coach_state', ws, null, { throwOnQuota: true });
+    if (doc && typeof doc === 'object') {
+      const normalized = normalizeLoadedCoachBundle(ws, doc, false);
+      cacheCoachBundleMem(ws, {
+        workspaceId: normalized.workspaceId,
+        predictions: normalized.predictions,
+        postMortems: normalized.postMortems,
+        coachMemory: normalized.coachMemory,
+      });
+      return normalized;
+    }
+    return normalizeLoadedCoachBundle(ws, null, false);
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      const cached = _coachBundleCache.get(ws)?.bundle || null;
+      return normalizeLoadedCoachBundle(ws, cached ? cloneBundleSafe(cached) : null, true);
+    }
+    const cached = _coachBundleCache.get(ws)?.bundle || null;
+    return normalizeLoadedCoachBundle(ws, cached ? cloneBundleSafe(cached) : null, false);
+  }
 }
 
 async function saveCoachBundle(wsId, bundle) {
@@ -636,8 +736,21 @@ async function saveCoachBundle(wsId, bundle) {
     postMortems: (bundle.postMortems || []).slice(0, 150),
     coachMemory: { ...defaultMemory(ws), ...(bundle.coachMemory || {}), updatedAt: new Date().toISOString() },
   };
-  await saveDurableDoc('_coach_state', ws, payload);
-  return payload;
+  cacheCoachBundleMem(ws, payload);
+  try {
+    await saveDurableDoc('_coach_state', ws, payload);
+    return { ...payload, _persisted: true, _storageDegraded: false, _persistWarning: '' };
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      return {
+        ...payload,
+        _persisted: false,
+        _storageDegraded: true,
+        _persistWarning: 'Cloud storage quota temporarily throttled — coach updates kept in active session cache.',
+      };
+    }
+    throw err;
+  }
 }
 
 export function normalizeHorizon(raw) {
@@ -837,8 +950,10 @@ function computeSingleCalibration(blindSnapshot, outcome) {
 }
 
 function deterministicPostMortem(blindSnapshot, outcome, cal) {
-  const scores = blindSnapshot?.rubricScores || {};
-  const comps = blindSnapshot?.contentComponents || {};
+  const bs = isPlainObject(blindSnapshot) ? blindSnapshot : {};
+  const scores = isPlainObject(bs.rubricScores) ? bs.rubricScores : {};
+  const comps = isPlainObject(bs.contentComponents) ? bs.contentComponents : {};
+  const overallScore = Number.isFinite(Number(bs.overallScore)) ? Number(bs.overallScore) : 70;
   const direction = cal.outcomeDirection || 'calibrated_hit';
   const logErr = Number(cal.logRatioError || 0);
   const erDelta = Number(cal.erDeltaPct || 0);
@@ -884,7 +999,7 @@ function deterministicPostMortem(blindSnapshot, outcome, cal) {
   const hookType = comps.hookType || 'direct_callout';
   const durBand = comps.durationBand || 'unknown';
   const ctaType = comps.ctaType || 'none';
-  const goal = blindSnapshot?.conversionGoal || 'balanced';
+  const goal = bs.conversionGoal || 'balanced';
   const rules = [];
   let diagnosis = '';
 
@@ -893,7 +1008,7 @@ function deterministicPostMortem(blindSnapshot, outcome, cal) {
     rules.push({
       condition: `When using '${hookType}' hooks in '${durBand}' reels targeting '${goal}'`,
       adjustment: `Require stronger 0-3s visual pattern interrupt and stricter hook threshold before projecting >${predP50.toLocaleString()} views.`,
-      evidence: `Scored ${blindSnapshot.overallScore}/100 blindly but reached ${actualV.toLocaleString()} vs ${predP50.toLocaleString()} forecast (${cal.actualEngRatePct}% ER).`,
+      evidence: `Scored ${overallScore}/100 blindly but reached ${actualV.toLocaleString()} vs ${predP50.toLocaleString()} forecast (${cal.actualEngRatePct}% ER).`,
       confidence: 'medium',
     });
   } else if (direction === 'underpredicted') {
@@ -918,7 +1033,7 @@ function deterministicPostMortem(blindSnapshot, outcome, cal) {
     primaryCause,
     varianceDecomposition: norm,
     diagnosis,
-    blindMissAnalysis: `Blind score ${blindSnapshot.overallScore}/100 (Hook ${Math.round(hookS)}, Pacing ${Math.round(pacingS)}, CTA ${Math.round(ctaS)}) predicted ${predP50.toLocaleString()} views (${cal.horizon}); observed ${actualV.toLocaleString()} views and ${cal.actualEngRatePct}% ER.`,
+    blindMissAnalysis: `Blind score ${overallScore}/100 (Hook ${Math.round(hookS)}, Pacing ${Math.round(pacingS)}, CTA ${Math.round(ctaS)}) predicted ${predP50.toLocaleString()} views (${cal.horizon}); observed ${actualV.toLocaleString()} views and ${cal.actualEngRatePct}% ER.`,
     candidateRules: rules,
     engine: 'deterministic-causal-attribution',
   };
@@ -1106,6 +1221,7 @@ export async function getCoachState(wsId) {
   return {
     ok: true,
     workspaceId: bundle.workspaceId,
+    storageDegraded: Boolean(bundle._degradedQuota),
     calibrationMetrics: computeCalibrationMetrics(bundle.predictions),
     coachMemory: bundle.coachMemory,
     predictions: bundle.predictions.slice(0, 60),
@@ -1113,18 +1229,8 @@ export async function getCoachState(wsId) {
   };
 }
 
-export async function lockBlindPrediction(wsId, payload = {}) {
-  if (payload !== undefined && !isPlainObject(payload)) {
-    throw makeCodedError('Invalid prediction payload: expected a JSON object.', 400, 'invalid_payload');
-  }
-  const body = isPlainObject(payload) ? payload : {};
-  const bundle = await loadCoachBundle(wsId);
-
+function buildBlindPredictionRecord(workspaceId, coachMemory, body = {}) {
   const rawCustomPredId = body.predictionId !== undefined && body.predictionId !== null ? safeText(body.predictionId, '', 80) : '';
-  if (rawCustomPredId && bundle.predictions.some((p) => p.predictionId === rawCustomPredId)) {
-    throw makeCodedError(`Prediction "${rawCustomPredId}" is already locked and immutable.`, 409, 'prediction_already_locked');
-  }
-
   const analysis = isPlainObject(body.analysis) ? body.analysis : {};
   const scores = isPlainObject(body.scores)
     ? body.scores
@@ -1144,13 +1250,13 @@ export async function lockBlindPrediction(wsId, payload = {}) {
       ? body.contentComponents
       : extractContentComponents({ hook: title, caption: title, transcript, duration });
 
-  const predMetrics = derivePredictedMetrics(body, bundle.coachMemory);
+  const predMetrics = derivePredictedMetrics(body, coachMemory);
   const predId = rawCustomPredId || `pred_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const now = new Date().toISOString();
 
-  const record = {
+  return {
     predictionId: predId,
-    workspaceId: bundle.workspaceId,
+    workspaceId,
     status: 'locked_blind',
     blindLockedAt: now,
     blindSnapshot: {
@@ -1175,7 +1281,7 @@ export async function lockBlindPrediction(wsId, payload = {}) {
       contentComponents: components,
       predictedMetrics: predMetrics,
       keyHypotheses: Array.isArray(body.keyHypotheses) ? body.keyHypotheses.slice(0, 4) : [],
-      policyVersion: Number(bundle.coachMemory.policyVersion || 0),
+      policyVersion: Number(coachMemory?.policyVersion || 0),
       nicheSnapshotSummary: isPlainObject(body.nicheBenchmarks) ? body.nicheBenchmarks : null,
     },
     outcomes: [],
@@ -1184,102 +1290,20 @@ export async function lockBlindPrediction(wsId, payload = {}) {
     postMortemId: null,
     updatedAt: now,
   };
-
-  bundle.predictions = [record, ...bundle.predictions.filter((p) => p.predictionId !== predId)].slice(0, 200);
-  await saveCoachBundle(bundle.workspaceId, bundle);
-  return {
-    ok: true,
-    prediction: record,
-    calibrationMetrics: computeCalibrationMetrics(bundle.predictions),
-  };
 }
 
-export async function runPostMortem(wsId, predictionId, { callLlmJsonFn = null } = {}) {
-  const predId = safeText(predictionId, '', 80);
-  if (!predId) throw makeCodedError('Provide a predictionId.', 400, 'missing_prediction_id');
-  const bundle = await loadCoachBundle(wsId);
-  const pred = bundle.predictions.find((p) => p.predictionId === predId);
-  if (!pred) throw makeCodedError(`Prediction "${predId}" not found.`, 404, 'prediction_not_found');
-  if (!pred.latestOutcome) throw makeCodedError(`Prediction "${predId}" has no recorded actual outcome yet.`, 400, 'no_outcome_recorded');
-
-  const bs = pred.blindSnapshot;
-  const cal = pred.calibration || computeSingleCalibration(bs, pred.latestOutcome);
-  let pmBody = deterministicPostMortem(bs, pred.latestOutcome, cal);
-
-  if (typeof callLlmJsonFn === 'function') {
-    try {
-      const prompt = `Unbiased post-mortem comparing BLIND prediction vs ACTUAL outcome. Do NOT rationalize misses.\nBLIND: ${JSON.stringify(bs).slice(0, 2000)}\nACTUAL: ${JSON.stringify(pred.latestOutcome)}\nCALIBRATION: ${JSON.stringify(cal)}\nReturn strict JSON: {"primaryCause":"hook_0_3s_failure|mid_retention_drop|topic_packaging_fit|cta_conversion_friction|timing_distribution_variance|rubric_weight_miscalibration","varianceDecomposition":{},"diagnosis":"...","blindMissAnalysis":"...","candidateRules":[{"condition":"...","adjustment":"...","evidence":"...","confidence":"medium"}]}`;
-      const llm = await callLlmJsonFn(prompt);
-      if (llm && llm.parsed && llm.parsed.diagnosis) {
-        const pc = CAUSAL_BUCKETS.includes(llm.parsed.primaryCause) ? llm.parsed.primaryCause : pmBody.primaryCause;
-        pmBody = {
-          primaryCause: pc,
-          varianceDecomposition: isPlainObject(llm.parsed.varianceDecomposition) ? llm.parsed.varianceDecomposition : pmBody.varianceDecomposition,
-          diagnosis: String(llm.parsed.diagnosis).slice(0, 500),
-          blindMissAnalysis: String(llm.parsed.blindMissAnalysis || pmBody.blindMissAnalysis).slice(0, 400),
-          candidateRules: Array.isArray(llm.parsed.candidateRules) && llm.parsed.candidateRules.length
-            ? llm.parsed.candidateRules.slice(0, 3)
-            : pmBody.candidateRules,
-          engine: llm.engine || 'cloud-llm',
-        };
-      }
-    } catch {}
-  }
-
-  const pmId = `pm_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const pmRecord = {
-    postMortemId: pmId,
-    predictionId: predId,
-    workspaceId: bundle.workspaceId,
-    horizon: cal.horizon || normalizeHorizon(pred.latestOutcome?.horizon || '7d'),
-    title: bs.title || '',
-    createdAt: new Date().toISOString(),
-    outcomeDirection: cal.outcomeDirection,
-    logRatioError: cal.logRatioError,
-    absPctError: cal.absPctError,
-    ...pmBody,
-  };
-
-  bundle.postMortems = [pmRecord, ...bundle.postMortems.filter((x) => x.predictionId !== predId)].slice(0, 150);
-  pred.postMortemId = pmId;
-  pred.updatedAt = new Date().toISOString();
-  bundle.coachMemory = applyMemoryUpdate(bundle.coachMemory, pmRecord, pred);
-  await saveCoachBundle(bundle.workspaceId, bundle);
-
-  return {
-    ok: true,
-    postMortem: pmRecord,
-    coachMemory: bundle.coachMemory,
-    calibrationMetrics: computeCalibrationMetrics(bundle.predictions),
-  };
-}
-
-export async function recordActualOutcome(
-  wsId,
-  predictionId,
-  actuals = {},
-  { horizon = '7d', autoPostMortem = true, callLlmJsonFn = null } = {}
-) {
-  const predId = safeText(predictionId, '', 80);
-  if (!predId) throw makeCodedError('Provide a predictionId.', 400, 'missing_prediction_id');
-  if (!isPlainObject(actuals)) {
-    throw makeCodedError('Invalid actuals payload: expected an object with views/plays.', 400, 'invalid_actuals');
-  }
-  const rawViews = actuals.views !== undefined ? actuals.views : actuals.plays;
-  if (rawViews === undefined || rawViews === null || rawViews === '') {
+function applyOutcomeToPrediction(pred, actuals, horizon, coachMemory) {
+  const bs = ensureBlindSnapshot(pred, coachMemory);
+  const parsed = parseViewsInput(actuals.views !== undefined ? actuals.views : actuals.plays);
+  if (parsed.missing) {
     throw makeCodedError('Provide a valid non-negative views count.', 400, 'missing_views');
   }
-  const parsedViews = Number(rawViews);
-  if (!Number.isFinite(parsedViews) || parsedViews < 0) {
+  if (!Number.isFinite(parsed.value) || parsed.value < 0) {
     throw makeCodedError('Views must be a finite non-negative number.', 400, 'invalid_views');
   }
 
-  const bundle = await loadCoachBundle(wsId);
-  const pred = bundle.predictions.find((p) => p.predictionId === predId);
-  if (!pred) throw makeCodedError(`Prediction "${predId}" not found.`, 404, 'prediction_not_found');
-
   const h = normalizeHorizon(horizon || actuals.horizon || '7d');
-  const views = Math.round(parsedViews);
+  const views = Math.round(parsed.value);
   const likes = Math.round(safeNonNegNum(actuals.likes, 0));
   const comments = Math.round(safeNonNegNum(actuals.comments, 0));
   const shares = Math.round(safeNonNegNum(actuals.shares, 0));
@@ -1300,7 +1324,7 @@ export async function recordActualOutcome(
     avgWatchSec: Math.round(safeNonNegNum(actuals.avgWatchSec, 0) * 100) / 100,
     retentionPct: Math.round(Math.min(300, safeNonNegNum(actuals.retentionPct, 0)) * 10) / 10,
     ctrPct: Math.round(Math.min(100, safeNonNegNum(actuals.ctrPct, 0)) * 100) / 100,
-    shortCode: safeText(actuals.shortCode || pred.blindSnapshot?.shortCode, '', 80),
+    shortCode: safeText(actuals.shortCode || bs.shortCode, '', 80),
     url: safeText(actuals.url, '', 400),
     source: safeText(actuals.source, 'manual', 60),
   };
@@ -1311,22 +1335,219 @@ export async function recordActualOutcome(
   pred.outcomes = nextOutcomes;
   const primary = selectPrimaryOutcome(nextOutcomes) || snap;
   pred.latestOutcome = primary;
-  pred.calibration = computeSingleCalibration(pred.blindSnapshot, primary);
+  pred.calibration = computeSingleCalibration(bs, primary);
   pred.status = 'evaluated';
   pred.updatedAt = new Date().toISOString();
-  await saveCoachBundle(bundle.workspaceId, bundle);
+  return snap;
+}
+
+export async function lockBlindPrediction(wsId, payload = {}) {
+  if (payload !== undefined && !isPlainObject(payload)) {
+    throw makeCodedError('Invalid prediction payload: expected a JSON object.', 400, 'invalid_payload');
+  }
+  const body = isPlainObject(payload) ? payload : {};
+  const bundle = await loadCoachBundle(wsId);
+
+  const rawCustomPredId = body.predictionId !== undefined && body.predictionId !== null ? safeText(body.predictionId, '', 80) : '';
+  if (rawCustomPredId && bundle.predictions.some((p) => p.predictionId === rawCustomPredId)) {
+    throw makeCodedError(`Prediction "${rawCustomPredId}" is already locked and immutable.`, 409, 'prediction_already_locked');
+  }
+
+  const record = buildBlindPredictionRecord(bundle.workspaceId, bundle.coachMemory, body);
+  bundle.predictions = [record, ...bundle.predictions.filter((p) => p.predictionId !== record.predictionId)].slice(0, 200);
+  const saved = await saveCoachBundle(bundle.workspaceId, bundle);
+  return {
+    ok: true,
+    prediction: record,
+    calibrationMetrics: computeCalibrationMetrics(bundle.predictions),
+    persisted: saved._persisted !== false,
+    storageDegraded: Boolean(saved._storageDegraded || bundle._degradedQuota),
+    ...(saved._persistWarning ? { warning: saved._persistWarning } : {}),
+  };
+}
+
+export async function runPostMortem(
+  wsId,
+  predictionId,
+  { callLlmJsonFn = null, actuals = null, horizon = '7d', requireLlm = false } = {}
+) {
+  const predId = safeText(predictionId, '', 80);
+  if (!predId) throw makeCodedError('Provide a predictionId.', 400, 'missing_prediction_id');
+  const bundle = await loadCoachBundle(wsId);
+  const pred =
+    bundle.predictions.find((p) => p.predictionId === predId) ||
+    bundle.predictions.find((p) => String(p?.predictionId || '').trim().toLowerCase() === predId.toLowerCase());
+  if (!pred) {
+    if (bundle._degradedQuota) {
+      throw makeCodedError(
+        'Cloud storage daily quota is temporarily throttled, so locked predictions could not be loaded right now. Retry shortly.',
+        503,
+        'quota_throttled',
+        { degradedQuota: true, predictionId: predId }
+      );
+    }
+    throw makeCodedError(`Prediction "${predId}" not found.`, 404, 'prediction_not_found', { predictionId: predId });
+  }
+
+  const bs = ensureBlindSnapshot(pred, bundle.coachMemory);
+
+  if (!pred.latestOutcome && Array.isArray(pred.outcomes) && pred.outcomes.length) {
+    pred.latestOutcome = selectPrimaryOutcome(pred.outcomes);
+  }
+  if (!pred.latestOutcome && isPlainObject(actuals)) {
+    const rawV = actuals.views !== undefined ? actuals.views : actuals.plays;
+    if (rawV !== undefined && rawV !== null && rawV !== '') {
+      applyOutcomeToPrediction(pred, actuals, horizon, bundle.coachMemory);
+    }
+  }
+  if (!pred.latestOutcome) {
+    throw makeCodedError(
+      `Prediction "${pred.predictionId}" has no recorded actual views yet. Enter actual views and click Save (or click Auto-Match Synced Socials) before running a post-mortem.`,
+      400,
+      'no_outcome_recorded',
+      { needsOutcome: true, predictionId: pred.predictionId }
+    );
+  }
+
+  const cal = pred.calibration || computeSingleCalibration(bs, pred.latestOutcome);
+  pred.calibration = cal;
+  pred.status = 'evaluated';
+  let pmBody = deterministicPostMortem(bs, pred.latestOutcome, cal);
+  let llmUsed = false;
+  let llmFallback = false;
+  let llmFallbackReason = '';
+
+  if (typeof callLlmJsonFn === 'function') {
+    try {
+      const prompt = [
+        'Unbiased post-mortem comparing BLIND prediction vs ACTUAL outcome. Do NOT rationalize misses.',
+        `BLIND: ${JSON.stringify(bs).slice(0, 2000)}`,
+        `ACTUAL: ${JSON.stringify(pred.latestOutcome)}`,
+        `CALIBRATION: ${JSON.stringify(cal)}`,
+        'Return strict JSON: {"primaryCause":"hook_0_3s_failure|mid_retention_drop|topic_packaging_fit|cta_conversion_friction|timing_distribution_variance|rubric_weight_miscalibration","varianceDecomposition":{},"diagnosis":"...","blindMissAnalysis":"...","candidateRules":[{"condition":"...","adjustment":"...","evidence":"...","confidence":"medium"}]}',
+      ].join('\n');
+      const llm = await callLlmJsonFn(prompt);
+      const parsedLlm = llm && isPlainObject(llm.parsed) ? llm.parsed : null;
+      if (parsedLlm && typeof parsedLlm.diagnosis === 'string' && parsedLlm.diagnosis.trim()) {
+        const pc = CAUSAL_BUCKETS.includes(parsedLlm.primaryCause) ? parsedLlm.primaryCause : pmBody.primaryCause;
+        const cleanDecomp = isPlainObject(parsedLlm.varianceDecomposition)
+          ? Object.fromEntries(
+              Object.entries(parsedLlm.varianceDecomposition).filter(([, v]) => Number.isFinite(Number(v)))
+            )
+          : null;
+        const cleanRules = Array.isArray(parsedLlm.candidateRules)
+          ? parsedLlm.candidateRules
+              .filter((r) => isPlainObject(r) && String(r.condition || '').trim() && String(r.adjustment || '').trim())
+              .slice(0, 3)
+          : [];
+        pmBody = {
+          primaryCause: pc,
+          varianceDecomposition: cleanDecomp && Object.keys(cleanDecomp).length ? cleanDecomp : pmBody.varianceDecomposition,
+          diagnosis: parsedLlm.diagnosis.trim().slice(0, 500),
+          blindMissAnalysis: String(parsedLlm.blindMissAnalysis || pmBody.blindMissAnalysis).slice(0, 400),
+          candidateRules: cleanRules.length ? cleanRules : pmBody.candidateRules,
+          engine: llm.engine || 'cloud-llm',
+        };
+        llmUsed = true;
+      } else {
+        llmFallback = true;
+        llmFallbackReason = 'AI returned unstructured post-mortem output — used deterministic causal attribution.';
+      }
+    } catch (llmErr) {
+      if (requireLlm) throw llmErr;
+      llmFallback = true;
+      llmFallbackReason = String(llmErr?.message || 'AI provider unavailable — used deterministic causal attribution.').slice(0, 240);
+    }
+  }
+
+  const pmId = `pm_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const pmRecord = {
+    postMortemId: pmId,
+    predictionId: pred.predictionId,
+    workspaceId: bundle.workspaceId,
+    horizon: cal.horizon || normalizeHorizon(pred.latestOutcome?.horizon || '7d'),
+    title: bs.title || '',
+    createdAt: new Date().toISOString(),
+    outcomeDirection: cal.outcomeDirection,
+    logRatioError: cal.logRatioError,
+    absPctError: cal.absPctError,
+    ...pmBody,
+  };
+
+  bundle.postMortems = [pmRecord, ...bundle.postMortems.filter((x) => x.predictionId !== pred.predictionId)].slice(0, 150);
+  pred.postMortemId = pmId;
+  pred.updatedAt = new Date().toISOString();
+  bundle.coachMemory = applyMemoryUpdate(bundle.coachMemory, pmRecord, pred);
+  const saved = await saveCoachBundle(bundle.workspaceId, bundle);
+
+  return {
+    ok: true,
+    postMortem: pmRecord,
+    coachMemory: bundle.coachMemory,
+    calibrationMetrics: computeCalibrationMetrics(bundle.predictions),
+    llmUsed,
+    llmFallback,
+    llmFallbackReason,
+    bridgeRequired: false,
+    persisted: saved._persisted !== false,
+    storageDegraded: Boolean(saved._storageDegraded || bundle._degradedQuota),
+    ...(saved._persistWarning ? { warning: saved._persistWarning } : {}),
+  };
+}
+
+export async function recordActualOutcome(
+  wsId,
+  predictionId,
+  actuals = {},
+  { horizon = '7d', autoPostMortem = true, callLlmJsonFn = null } = {}
+) {
+  const predId = safeText(predictionId, '', 80);
+  if (!predId) throw makeCodedError('Provide a predictionId.', 400, 'missing_prediction_id');
+  if (!isPlainObject(actuals)) {
+    throw makeCodedError('Invalid actuals payload: expected an object with views/plays.', 400, 'invalid_actuals');
+  }
+  const parsedViewsCheck = parseViewsInput(actuals.views !== undefined ? actuals.views : actuals.plays);
+  if (parsedViewsCheck.missing) {
+    throw makeCodedError('Provide a valid non-negative views count.', 400, 'missing_views');
+  }
+  if (!Number.isFinite(parsedViewsCheck.value) || parsedViewsCheck.value < 0) {
+    throw makeCodedError('Views must be a finite non-negative number.', 400, 'invalid_views');
+  }
+
+  const bundle = await loadCoachBundle(wsId);
+  const pred =
+    bundle.predictions.find((p) => p.predictionId === predId) ||
+    bundle.predictions.find((p) => String(p?.predictionId || '').trim().toLowerCase() === predId.toLowerCase());
+  if (!pred) {
+    if (bundle._degradedQuota) {
+      throw makeCodedError(
+        'Cloud storage daily quota is temporarily throttled, so locked predictions could not be loaded right now. Retry shortly.',
+        503,
+        'quota_throttled',
+        { degradedQuota: true, predictionId: predId }
+      );
+    }
+    throw makeCodedError(`Prediction "${predId}" not found.`, 404, 'prediction_not_found', { predictionId: predId });
+  }
+
+  applyOutcomeToPrediction(pred, actuals, horizon, bundle.coachMemory);
+  const saved = await saveCoachBundle(bundle.workspaceId, bundle);
 
   let pmRes = null;
   if (autoPostMortem) {
-    pmRes = await runPostMortem(bundle.workspaceId, predId, { callLlmJsonFn });
+    pmRes = await runPostMortem(bundle.workspaceId, pred.predictionId, { callLlmJsonFn });
   }
-  const fresh = await loadCoachBundle(bundle.workspaceId);
+  const fresh = pmRes ? await loadCoachBundle(bundle.workspaceId) : bundle;
+  const finalPred = fresh.predictions.find((p) => p.predictionId === pred.predictionId) || pred;
   return {
     ok: true,
-    prediction: fresh.predictions.find((p) => p.predictionId === predId) || pred,
+    prediction: finalPred,
     postMortem: pmRes ? pmRes.postMortem : null,
-    coachMemory: fresh.coachMemory,
-    calibrationMetrics: computeCalibrationMetrics(fresh.predictions),
+    coachMemory: pmRes ? pmRes.coachMemory : fresh.coachMemory,
+    calibrationMetrics: pmRes ? pmRes.calibrationMetrics : computeCalibrationMetrics(fresh.predictions),
+    persisted: saved._persisted !== false && (pmRes ? pmRes.persisted !== false : true),
+    storageDegraded: Boolean(saved._storageDegraded || bundle._degradedQuota || pmRes?.storageDegraded),
+    ...((pmRes?.warning || saved._persistWarning) ? { warning: pmRes?.warning || saved._persistWarning } : {}),
   };
 }
 
@@ -1707,15 +1928,42 @@ export async function runBlindBacktest(
   if (!candidates.length) {
     return {
       ok: false,
+      code: 'no_backtest_videos',
       workspaceId: ws,
       videosBacktested: 0,
-      message: 'No past videos with real view metrics found for Blind Backtest.',
+      message: 'No past videos with real view metrics found for Blind Backtest. Sync an account in My Socials or track a creator first.',
     };
   }
 
   const ordered = [...candidates]
     .sort((a, b) => (parseTimestampEpochSec(a) || 0) - (parseTimestampEpochSec(b) || 0))
     .slice(0, limit);
+
+  // Load bundle ONCE, replace prior synthetic backtest rows idempotently (preserving all real predictions),
+  // run the strictly causal chronological loop in memory, and persist in ONE single durable write (36x fewer writes!).
+  const bundle = await loadCoachBundle(ws);
+  const removedBacktestIds = new Set(
+    bundle.predictions.filter((p) => Boolean(p?.blindSnapshot?.isBacktest)).map((p) => p.predictionId)
+  );
+  const livePredictions = bundle.predictions.filter((p) => !p?.blindSnapshot?.isBacktest);
+  const livePostMortems = bundle.postMortems.filter((pm) => !removedBacktestIds.has(pm.predictionId));
+  const livePmByPred = new Map(livePostMortems.map((pm) => [pm.predictionId, pm]));
+
+  // Rebuild coach memory cleanly from preserved real evaluated predictions so re-running backtest never inflates policyVersion
+  let workingMemory = defaultMemory(ws);
+  const evaluatedLiveChrono = [...livePredictions]
+    .filter((p) => p && p.latestOutcome && p.calibration)
+    .reverse();
+  for (const lp of evaluatedLiveChrono) {
+    const bs = ensureBlindSnapshot(lp, workingMemory);
+    const pm = livePmByPred.get(lp.predictionId) || deterministicPostMortem(bs, lp.latestOutcome, lp.calibration);
+    workingMemory = applyMemoryUpdate(workingMemory, pm, lp);
+  }
+
+  bundle.predictions = livePredictions;
+  bundle.postMortems = livePostMortems;
+  bundle.coachMemory = workingMemory;
+
   const seenPlays = [];
   const results = [];
 
@@ -1737,7 +1985,6 @@ export async function runBlindBacktest(
       platform: safeText(row.platform, 'instagram', 30).toLowerCase(),
     };
 
-    const bundle = await loadCoachBundle(ws);
     const mem = bundle.coachMemory;
     const scored = scoreRowBlind(blindItem, mem);
     const comps = scored.contentComponents;
@@ -1752,7 +1999,7 @@ export async function runBlindBacktest(
     const p25 = Math.max(100, Math.round(p50 * 0.45));
     const p75 = Math.max(p50, Math.round(p50 * 2.15));
 
-    const locked = await lockBlindPrediction(ws, {
+    const predRecord = buildBlindPredictionRecord(ws, mem, {
       title: blindItem.title,
       shortCode: safeText(row.shortCode || row.id, `bt_${i + 1}`, 80),
       platform: blindItem.platform,
@@ -1769,9 +2016,8 @@ export async function runBlindBacktest(
     });
 
     const actualViews = Math.round(safeNonNegNum(row.plays ?? row.views, 0));
-    const outRes = await recordActualOutcome(
-      ws,
-      locked.prediction.predictionId,
+    applyOutcomeToPrediction(
+      predRecord,
       {
         views: actualViews,
         likes: safeNonNegNum(row.likes ?? row.likesCount, 0),
@@ -1783,32 +2029,59 @@ export async function runBlindBacktest(
         url: safeText(row.url, '', 400),
         source: `blind_backtest:${source}`,
       },
-      { horizon: '7d', autoPostMortem: true }
+      '7d',
+      mem
     );
+
+    const pmBody = deterministicPostMortem(predRecord.blindSnapshot, predRecord.latestOutcome, predRecord.calibration);
+    const pmId = `pm_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const pmRecord = {
+      postMortemId: pmId,
+      predictionId: predRecord.predictionId,
+      workspaceId: ws,
+      horizon: '7d',
+      title: predRecord.blindSnapshot.title || '',
+      createdAt: new Date().toISOString(),
+      outcomeDirection: predRecord.calibration.outcomeDirection,
+      logRatioError: predRecord.calibration.logRatioError,
+      absPctError: predRecord.calibration.absPctError,
+      ...pmBody,
+    };
+    predRecord.postMortemId = pmId;
+
+    bundle.predictions = [predRecord, ...bundle.predictions].slice(0, 200);
+    bundle.postMortems = [pmRecord, ...bundle.postMortems].slice(0, 150);
+    bundle.coachMemory = applyMemoryUpdate(bundle.coachMemory, pmRecord, predRecord);
+
     seenPlays.push(Math.max(1, actualViews));
     results.push({
       index: i + 1,
-      predictionId: locked.prediction.predictionId,
+      predictionId: predRecord.predictionId,
       title: blindItem.title.slice(0, 90),
       blindScore: overall,
-      predictedP50: locked.prediction.blindSnapshot.predictedMetrics.viewsP50,
+      predictedP50: predRecord.blindSnapshot.predictedMetrics.viewsP50,
       actualViews,
-      inInterval: outRes.prediction.calibration.inIntervalP25P75,
-      absLogError: outRes.prediction.calibration.absLogError,
-      primaryCause: outRes.postMortem?.primaryCause || null,
+      inInterval: predRecord.calibration.inIntervalP25P75,
+      absLogError: predRecord.calibration.absLogError,
+      primaryCause: pmRecord.primaryCause || null,
     });
   }
 
-  const finalState = await getCoachState(ws);
+  const saved = await saveCoachBundle(ws, bundle);
+  const finalCalMetrics = computeCalibrationMetrics(bundle.predictions);
   return {
     ok: true,
     workspaceId: ws,
     source,
     videosBacktested: results.length,
-    policyVersion: finalState.coachMemory.policyVersion,
-    calibrationMetrics: finalState.calibrationMetrics,
-    coachMemory: finalState.coachMemory,
+    replacedPreviousBacktests: removedBacktestIds.size,
+    policyVersion: bundle.coachMemory.policyVersion,
+    calibrationMetrics: finalCalMetrics,
+    coachMemory: bundle.coachMemory,
     results,
-    message: `Blind Backtest complete on ${results.length} videos (${source}). Bootstrapped Coach Policy v${finalState.coachMemory.policyVersion} · Calibration Score: ${finalState.calibrationMetrics.calibrationScore}/100.`,
+    persisted: saved._persisted !== false,
+    storageDegraded: Boolean(saved._storageDegraded || bundle._degradedQuota),
+    ...(saved._persistWarning ? { warning: saved._persistWarning } : {}),
+    message: `Blind Backtest complete on ${results.length} videos (${source}). Bootstrapped Coach Policy v${bundle.coachMemory.policyVersion} · Calibration Score: ${finalCalMetrics.calibrationScore}/100.`,
   };
 }
