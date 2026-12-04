@@ -917,10 +917,12 @@ export class ZeroDriveStorageAdapter {
 
   async getStatus() {
     const membership = await this._requireMember();
-    const [conn, oauthClientSource] = await Promise.all([
+    const [conn, oauthClientSource, resolvedClient] = await Promise.all([
       getZeroDriveConnection(this.workspaceId),
       getZeroDriveOAuthClientSource(),
+      resolveZeroDriveOAuthClient('', { allowRegister: false }).catch(() => ({ clientId: '' })),
     ]);
+    const publicClientId = String(conn?.oauthClientId || resolvedClient?.clientId || getEnvValue('ZERODRIVE_CLIENT_ID') || '').trim();
     const oauthConfigured = isZeroDriveOAuthConfigured();
     const connected = Boolean(conn && conn.encryptedTokens?.accessToken && conn.status !== 'disconnected');
     const scopeInfo = resolveConnectionScope(connected ? conn : null);
@@ -941,6 +943,7 @@ export class ZeroDriveStorageAdapter {
       connectedAt: conn?.connectedAt || '',
       oauthConfigured,
       oauthClientSource,
+      clientId: publicClientId || null,
       sdkVersion: ZERODRIVE_SDK_VERSION,
       memberCount: membership.memberCount,
       maxMembers: MAX_WORKSPACE_MEMBERS,

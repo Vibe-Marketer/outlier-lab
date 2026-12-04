@@ -22,7 +22,11 @@ import {
 } from 'firebase/firestore';
 import {
   ZERO_DRIVE_ELEMENT_TAGS,
+  ZeroDriveExplorerController,
+  ZeroDrivePopupBlockedError,
+  buildHostedPickerUrl,
   handleZeroDriveStorageError,
+  openHostedPicker,
   parseZeroDriveStorageError,
   registerZeroDriveElements,
 } from '@7xsystems/zerodrive-widget';
@@ -489,8 +493,13 @@ try {
 
 window.OL_ZERODRIVE_WIDGET = {
   package: '@7xsystems/zerodrive-widget',
+  version: '0.2.0',
   defaultAppFolder: '_APPS/OutlierLab',
   tags: ZERO_DRIVE_ELEMENT_TAGS,
+  ZeroDriveExplorerController,
+  ZeroDrivePopupBlockedError,
+  buildHostedPickerUrl,
+  openHostedPicker,
   registerZeroDriveElements,
   parseZeroDriveStorageError,
   handleZeroDriveStorageError,

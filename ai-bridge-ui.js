@@ -1143,6 +1143,40 @@
     const zdAccessMode = (latestZeroDriveStatus && latestZeroDriveStatus.accessMode) || 'full_vault';
     const isFullVault = zdAccessMode === 'full_vault';
     const appFolder = (latestZeroDriveStatus && latestZeroDriveStatus.appFolder) || DEFAULT_ZD_ROOT;
+    const hostedClientId = String(options.clientId || (latestZeroDriveStatus && latestZeroDriveStatus.clientId) || '').trim();
+    const widgetApi = window.OL_ZERODRIVE_WIDGET;
+
+    if (!options.forceLegacyModal && hostedClientId && widgetApi && typeof widgetApi.openHostedPicker === 'function') {
+      const acceptFilter = options.accept || (options.kind === 'video' ? '.mp4,.mov,.m4v,.webm,.mkv,video/*' : '');
+      widgetApi.openHostedPicker({
+        clientId: hostedClientId,
+        appFolder,
+        mode: options.mode === 'folder' ? 'folder' : 'file',
+        multiple: Boolean(options.multiple),
+        accept: acceptFilter,
+      }).then((detail) => {
+        if (!detail || !Array.isArray(detail.items) || detail.items.length === 0) return;
+        const picked = detail.items[0];
+        const ref = {
+          storage: 'zerodrive',
+          drive_id: 'primary',
+          path: picked.path,
+          item_id: picked.item_id || '',
+          revision: picked.revision || '',
+          size: Number(picked.size || 0),
+        };
+        if (typeof options.onSelect === 'function') {
+          options.onSelect(ref, picked, '');
+        }
+      }).catch((err) => {
+        if (err && err.code === 'popup_blocked') {
+          openZeroDrivePicker({ ...options, forceLegacyModal: true });
+          return;
+        }
+        toast(extractMsg(err, 'ZeroDrive picker closed'), 'info');
+      });
+      return;
+    }
 
     let kind = options.kind || 'video';
     let filterText = '';
