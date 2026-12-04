@@ -1358,11 +1358,14 @@
     if (existing) existing.remove();
   }
 
-  function openZeroDrivePicker(options = {}) {
+  async function openZeroDrivePicker(options = {}) {
     ensureStyles();
     closeZeroDrivePicker();
 
     const wsId = options.workspaceId || getActiveWorkspaceId();
+    if (!options.forceLegacyModal && !options.clientId && !(latestZeroDriveStatus && latestZeroDriveStatus.clientId)) {
+      try { await fetchZeroDriveStatus(wsId); } catch (_) {}
+    }
     const zdAccessMode = (latestZeroDriveStatus && latestZeroDriveStatus.accessMode) || 'full_vault';
     const isFullVault = zdAccessMode === 'full_vault';
     const appFolder = (latestZeroDriveStatus && latestZeroDriveStatus.appFolder) || DEFAULT_ZD_ROOT;
